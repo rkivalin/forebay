@@ -54,6 +54,10 @@ const CONNECTION_HEADERS: [HeaderName; 9] = [
 type OwnResponse = (StatusCode, &'static str);
 
 const NO_ROUTE: OwnResponse = (StatusCode::NOT_FOUND, "no route takes this request\n");
+const NO_PURGE: OwnResponse = (
+    StatusCode::METHOD_NOT_ALLOWED,
+    "forebay purges nothing yet\n",
+);
 const NO_TUNNEL: OwnResponse = (StatusCode::NOT_IMPLEMENTED, "forebay opens no tunnel\n");
 const UNKNOWN_CODING: OwnResponse = (
     StatusCode::NOT_IMPLEMENTED,
@@ -108,6 +112,7 @@ impl Handler {
             bytes: 0,
         };
         let response = match route::find(&self.routes, host.as_deref(), &log.path) {
+            _ if request.method().as_str() == "PURGE" => own_response(NO_PURGE),
             _ if request.method() == Method::CONNECT => own_response(NO_TUNNEL),
             Some(route) => match self.pass(request, host, &route.upstream).await {
                 Ok(response) => response.map(|incoming| {

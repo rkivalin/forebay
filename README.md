@@ -6,9 +6,10 @@ origin's headers allow, serves them from there, and keeps them across a
 restart.
 
 It is a prototype, and **it does not cache yet**: it reads its
-configuration, finds the route of a request and passes every request to
-the upstream of that route. [doc/design.md](doc/design.md) has the design,
-with the milestones. Nothing of it is ready for use.
+configuration, finds the route of a request and passes the request to the
+upstream of that route. A `PURGE` is not passed and gets a 405.
+[doc/design.md](doc/design.md) has the design, with the milestones.
+Nothing of it is ready for use.
 
 ## Try it
 

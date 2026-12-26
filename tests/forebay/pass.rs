@@ -421,3 +421,22 @@ async fn an_upstream_that_switches_the_protocol_is_a_502() {
         )
     );
 }
+
+#[tokio::test]
+async fn a_purge_is_a_405_and_does_not_reach_the_upstream() {
+    let forebay = start_for(Origin::start().await.address()).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let mut request = get("/");
+    *request.method_mut() = Method::from_bytes(b"PURGE").unwrap();
+    request
+        .headers_mut()
+        .insert(header::AUTHORIZATION, "Bearer abc".parse().unwrap());
+    let response = client.send(request).await;
+    assert_eq!(
+        status_and_text(response).await,
+        (
+            StatusCode::METHOD_NOT_ALLOWED,
+            "forebay purges nothing yet\n".to_owned()
+        )
+    );
+}
