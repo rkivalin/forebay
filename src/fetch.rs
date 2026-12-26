@@ -253,8 +253,9 @@ impl Fetcher {
 
     /// Removes the object with this key, if there is one, and cuts the fetch
     /// that runs for the key off from it. When this returns, the store has no
-    /// object for the key but one of a fetch that started after that. It goes
-    /// on when it is dropped.
+    /// object for the key, except one of a fetch that started once the object
+    /// was removed. Such a fetch may start, and end, before this returns.
+    /// Dropped before that, this still goes on to its end.
     ///
     /// After an error, which is logged, the object is still there.
     pub async fn purge(&self, key: &Key) -> io::Result<()> {
