@@ -1,0 +1,84 @@
+//! The listener and the connections of clients.
+
+use std::{convert::Infallible, io, net::SocketAddr, sync::Arc, time::Duration};
+
+use hyper::{server::conn::http1, service::service_fn};
+use hyper_util::{rt::TokioIo, server::graceful::GracefulShutdown};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    task::JoinHandle,
+    time::sleep,
+};
+
+use crate::{config::Config, handler::Handler};
+
+/// How long to leave the listener alone when it gives no connection, such as
+/// when the process has no file descriptor left.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+
+/// A forebay that listens.
+pub struct Server {
+    address: SocketAddr,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+/// Listens on the address of `config` and answers requests by it, in the
+/// background.
+pub async fn start(config: Config) -> io::Result<Server> {
+    let listener = TcpListener::bind(config.listen).await?;
+    let address = listener.local_addr()?;
+    let handler = Arc::new(Handler::new(config.routes));
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(serve(listener, handler, stopped));
+    Ok(Server {
+        address,
+        stop,
+        task,
+    })
+}
+
+impl Server {
+    /// The address it listens on, with the port that it got where the
+    /// configuration asks for port 0.
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Stops listening, and returns when the requests in progress have
+    /// finished.
+    pub async fn shutdown(self) {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
+    }
+}
+
+async fn serve(listener: TcpListener, handler: Arc<Handler>, mut stopped: oneshot::Receiver<()>) {
+    let connections = GracefulShutdown::new();
+    loop {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = &mut stopped => break,
+        };
+        match accepted {
+            Ok((stream, _)) => serve_connection(stream, handler.clone(), &connections),
+            Err(error) => {
+                tracing::error!("cannot accept a connection: {error}");
+                sleep(ACCEPT_PAUSE).await;
+            }
+        }
+    }
+    drop(listener);
+    connections.shutdown().await;
+}
+
+fn serve_connection(stream: TcpStream, handler: Arc<Handler>, connections: &GracefulShutdown) {
+    let _ = stream.set_nodelay(true);
+    let service = service_fn(move |request| {
+        let handler = handler.clone();
+        async move { Ok::<_, Infallible>(handler.handle(request).await) }
+    });
+    let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service);
+    tokio::spawn(connections.watch(connection));
+}

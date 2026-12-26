@@ -1,0 +1,104 @@
+use std::{io, net::SocketAddr, time::Duration};
+
+use http_body_util::BodyExt;
+use hyper::{
+    Request, Response,
+    body::{Bytes, Incoming},
+    http::request,
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+
+use crate::{Body, BodySender, in_parts};
+
+/// An origin that a test plays: it hands over each request that it gets, and
+/// the test answers it when and how it wants. Once it is dropped, it closes
+/// the connection of every request without a response.
+pub struct Origin {
+    address: SocketAddr,
+    exchanges: mpsc::UnboundedReceiver<Exchange>,
+}
+
+/// A request that the origin got and has not answered. Dropping it closes
+/// the connection without a response.
+pub struct Exchange {
+    /// The other end of the connection that the request came on.
+    pub peer: SocketAddr,
+    pub request: request::Parts,
+    body: Incoming,
+    answer: oneshot::Sender<Response<Body>>,
+}
+
+impl Origin {
+    pub async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, exchanges) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let (stream, peer) = listener.accept().await.unwrap();
+                let sender = sender.clone();
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let (request, body) = request.into_parts();
+                    let (answer, answered) = oneshot::channel();
+                    let _ = sender.send(Exchange {
+                        peer,
+                        request,
+                        body,
+                        answer,
+                    });
+                    async { answered.await.map_err(io::Error::other) }
+                });
+                tokio::spawn(
+                    http1::Builder::new()
+                        .auto_date_header(false)
+                        .serve_connection(TokioIo::new(stream), service),
+                );
+            }
+        });
+        Self { address, exchanges }
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// The next request, in the order in which they came. The test fails when
+    /// none comes for 10 seconds. With the time paused it may do so at once.
+    pub async fn request(&mut self) -> Exchange {
+        timeout(Duration::from_secs(10), self.exchanges.recv())
+            .await
+            .expect("a request reaches the origin")
+            .unwrap()
+    }
+}
+
+impl Exchange {
+    /// The next part of the body of the request, and `None` at its end.
+    pub async fn part(&mut self) -> Option<Bytes> {
+        let frame = self.body.frame().await?;
+        Some(frame.unwrap().into_data().unwrap())
+    }
+
+    /// What is left of the body of the request, once it has ended.
+    pub async fn rest(&mut self) -> Bytes {
+        (&mut self.body).collect().await.unwrap().to_bytes()
+    }
+
+    pub fn answer(self, response: Response<Body>) {
+        self.answer.send(response).unwrap();
+    }
+
+    /// Answers with a head alone, and gives what sends the body.
+    pub fn answer_in_parts(self, head: Response<()>) -> BodySender {
+        let (sender, body) = in_parts();
+        self.answer(head.map(|()| body));
+        sender
+    }
+}

@@ -9,6 +9,15 @@ repository = "https://github.com/rkivalin/forebay"
 
 [dependencies]
 clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
-hyper = { version = "1.13.1", default-features = false }
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["client-legacy", "http1", "server-graceful", "tokio"] }
 serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.55.0", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }
+
+[dev-dependencies]
+http-body-util = { version = "0.1.5", features = ["channel"] }
+tokio = { version = "1.55.0", features = ["io-util", "test-util"] }

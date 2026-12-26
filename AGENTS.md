@@ -29,7 +29,14 @@ from them, it says so, and the design holds.
 - `src/main.rs` is the command line, and `src/lib.rs` the library, which
   holds everything else.
 - `src/config.rs` reads the configuration file.
+- `src/server.rs` has the listener, the connections of clients and the
+  shutdown. A test starts forebay with its `start`.
 - `src/route.rs` finds the route of a request.
+- `src/handler.rs` answers one request. It passes each to the upstream of
+  its route.
+- `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is
+  the origin that a test scripts, `client.rs` one connection of a client,
+  and `main.rs` starts forebay between the two.
 - `.github/workflows/ci.yml` runs the checks below on GitHub.
 
 ## Build and test
@@ -39,6 +46,10 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+`cargo run -- --config forebay.toml` runs forebay with a configuration by
+§4 of the design, such as the one in `README.md`. Without `--config` it
+reads `/etc/forebay/forebay.toml`.
 
 - A test waits for nothing: it moves the clock that forebay was handed
   (§3 of the design) and tokio's paused time.

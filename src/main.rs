@@ -1,7 +1,8 @@
-use std::{path::PathBuf, process::ExitCode};
+use std::{io, path::PathBuf, process::ExitCode};
 
 use clap::Parser;
-use forebay::config::Config;
+use forebay::{config::Config, server};
+use tokio::signal::unix::{SignalKind, signal};
 
 /// A caching reverse proxy.
 #[derive(Parser)]
@@ -12,11 +13,31 @@ struct Options {
     config: PathBuf,
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let options = Options::parse();
-    if let Err(error) = Config::load(&options.config) {
-        eprintln!("forebay: {error}");
-        return ExitCode::FAILURE;
+    tracing_subscriber::fmt().with_writer(io::stderr).init();
+    match run(options).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("forebay: {error}");
+            ExitCode::FAILURE
+        }
     }
-    ExitCode::SUCCESS
+}
+
+async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::load(&options.config)?;
+    let listen = config.listen;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let server = server::start(config)
+        .await
+        .map_err(|error| format!("cannot listen on {listen}: {error}"))?;
+    tokio::select! {
+        _ = terminate.recv() => {}
+        _ = interrupt.recv() => {}
+    }
+    server.shutdown().await;
+    Ok(())
 }
