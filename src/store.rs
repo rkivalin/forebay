@@ -2,7 +2,7 @@
 
 use std::{
     array,
-    fs::{self, File, FileType},
+    fs::{self, File, FileType, TryLockError},
     hash::{BuildHasher, RandomState},
     io, mem,
     ops::Deref,
@@ -53,7 +53,8 @@ const MAX_META_LENGTH: usize = 1 << 20;
 /// The most that a reader gives at once.
 const MAX_PART_LENGTH: u64 = 64 << 10;
 
-/// The file that marks a directory as a cache of forebay.
+/// The file that marks a directory as a cache of forebay. A store holds the
+/// lock on it as long as it is open.
 const MARK: &str = "forebay";
 
 /// What is written into the mark, for a person who finds it.
@@ -73,9 +74,13 @@ pub struct Head {
 /// Its methods that are `async`, and those of what they give, do their work
 /// on files in threads where they may block, and so does the last to be
 /// dropped of those who have a file open. They need a tokio runtime.
+///
+/// It is closed when its last clone is dropped, or by [`close`](Self::close).
+/// Until then no other store opens in the directory.
 #[derive(Clone)]
 pub struct Store {
     files: Arc<Files>,
+    _closer: Arc<Closer>,
 }
 
 impl Store {
@@ -83,7 +88,7 @@ impl Store {
     ///
     /// The file `forebay` marks the directory. It is written into one that is
     /// empty. One that has anything else and no such file is refused, with an
-    /// error, and stays as it was.
+    /// error, and stays as it was. So is one where another store is open.
     ///
     /// It reads the head of every object, and removes what an earlier
     /// forebay did not finish, every file that is not an object of this
@@ -92,12 +97,12 @@ impl Store {
     /// logged and left alone, and is not in the store. At the end it logs
     /// what it found. It blocks until all of this is done.
     pub fn open(dir: &Path, now: SystemTime) -> io::Result<Self> {
-        check_mark(dir)?;
+        let lock = lock(dir)?;
         let files = Files {
             objects: dir.join("objects"),
             tmp: dir.join("tmp"),
             index: Index::default(),
-            names: Mutex::default(),
+            names: Mutex::new(Some(lock)),
         };
         for dir in [&files.objects, &files.tmp] {
             fs::create_dir_all(dir).map_err(|error| about("make", dir, error))?;
@@ -110,9 +115,25 @@ impl Store {
             removed = left_over + removed,
             "opened the store"
         );
+        let files = Arc::new(files);
         Ok(Self {
-            files: Arc::new(files),
+            _closer: Arc::new(Closer(files.clone())),
+            files,
         })
+    }
+
+    /// Closes the store for all of its clones: when this returns, another can
+    /// open in the directory. It waits for no writer and no reader.
+    ///
+    /// Readers go on to read. A writer that ends and a removal get an error
+    /// from then on, and leave the objects in the directory as they are.
+    pub async fn close(&self) {
+        let files = self.files.clone();
+        let closed = blocking(move || {
+            files.close();
+            Ok(())
+        });
+        let _ = closed.await;
     }
 
     /// The times of the object with this key, or `None` when there is none.
@@ -179,6 +200,15 @@ impl Store {
     }
 }
 
+/// Closes the store when it is dropped.
+struct Closer(Arc<Files>);
+
+impl Drop for Closer {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 /// Writes the body of an object.
 ///
 /// Dropped before [`end`](Self::end), it removes its file, its readers get
@@ -223,7 +253,8 @@ impl Writer {
     ///
     /// The readers learn first that the body is complete, so an error here
     /// is none to them. After one the store is as it was. Once this has been
-    /// polled, it goes on when it is dropped.
+    /// polled, it goes on when it is dropped. When the store is closed, it
+    /// gives an error.
     pub async fn end(self, now: SystemTime) -> io::Result<()> {
         self.check()?;
         self.file.progress.send_modify(|progress| {
@@ -351,8 +382,9 @@ struct Files {
     tmp: PathBuf,
     index: Index,
     /// Held to give a file its name or to take the name away, and to tell
-    /// the index, so that the index always learns of these in their order.
-    names: Mutex<()>,
+    /// the index, so that the index always learns of these in their order. It
+    /// has the lock on the directory, and nothing once the store is closed.
+    names: Mutex<Option<File>>,
 }
 
 impl Files {
@@ -361,8 +393,20 @@ impl Files {
         self.objects.join(&name[..2]).join(name)
     }
 
-    fn lock_names(&self) -> MutexGuard<'_, ()> {
-        self.names.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Gives an error when the store is closed.
+    fn lock_names(&self) -> io::Result<MutexGuard<'_, Option<File>>> {
+        let names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
+        if names.is_none() {
+            return Err(io::Error::other("the store is closed"));
+        }
+        Ok(names)
+    }
+
+    /// Gives the lock on the directory back. No name in it changes after
+    /// that.
+    fn close(&self) {
+        let mut names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
+        *names = None;
     }
 
     /// Gives how many files it removed, where a directory counts as one.
@@ -432,7 +476,7 @@ impl Files {
             opened => return opened,
         }
         // Another object may have got the name since.
-        let _names = self.lock_names();
+        let _names = self.lock_names()?;
         match ObjectFile::open(&path) {
             Err(error) if is_gone(&error) => {
                 self.index.remove(id);
@@ -443,7 +487,7 @@ impl Files {
     }
 
     fn remove(&self, id: u128) -> io::Result<()> {
-        let _names = self.lock_names();
+        let _names = self.lock_names()?;
         match fs::remove_file(self.path(id)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => {
@@ -512,7 +556,7 @@ impl UnfinishedFile {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let _names = self.files.lock_names();
+        let _names = self.files.lock_names()?;
         fs::rename(&self.tmp_path, path)?;
         self.is_named = true;
         self.files.index.insert(
@@ -716,22 +760,33 @@ fn time(nanoseconds: i128) -> Option<SystemTime> {
     }
 }
 
-/// Makes `dir` if there is none, and marks it if nothing is in it. The error
-/// for one that has something and no mark says what to do about it.
-fn check_mark(dir: &Path) -> io::Result<()> {
+/// Makes `dir` if there is none, marks it if nothing is in it, and takes the
+/// lock on its mark, which is held as long as the file that this gives is
+/// open. The error for a directory that has something and no mark says what to
+/// do about it.
+fn lock(dir: &Path) -> io::Result<File> {
     fs::create_dir_all(dir).map_err(|error| about("make", dir, error))?;
     let mark = dir.join(MARK);
     let entries = list(dir)?;
     if entries.is_empty() {
-        return fs::write(&mark, MARK_TEXT).map_err(|error| about("write", &mark, error));
-    }
-    let is_mark = |(path, file_type): &(PathBuf, FileType)| *path == mark && file_type.is_file();
-    if !entries.iter().any(is_mark) {
+        fs::write(&mark, MARK_TEXT).map_err(|error| about("write", &mark, error))?;
+    } else if !entries
+        .iter()
+        .any(|(path, file_type)| *path == mark && file_type.is_file())
+    {
         let why = "it is not empty and has no file forebay, which marks a cache. \
                    If it is the right directory, write an empty file forebay into it";
         return Err(about("use", dir, io::Error::other(why)));
     }
-    Ok(())
+    let file = File::open(&mark).map_err(|error| about("open", &mark, error))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            let why = io::Error::other("another forebay runs on it");
+            Err(about("use", dir, why))
+        }
+        Err(TryLockError::Error(error)) => Err(about("lock", &mark, error)),
+    }
 }
 
 fn list(dir: &Path) -> io::Result<Vec<(PathBuf, FileType)>> {
@@ -1006,7 +1061,8 @@ mod tests {
         for (name, head, parts) in &cases {
             put(&store, &key(name), head.clone(), parts).await;
         }
-        for (when, store) in [("at once", store), ("after a start", open(&dir))] {
+        for (when, store) in [("at once", Some(store)), ("after a start", None)] {
+            let store = store.unwrap_or_else(|| open(&dir));
             for (name, head, parts) in &cases {
                 assert_eq!(store.times(&key(name)), Some(head.times), "{name} {when}");
                 let reader = store.read(&key(name), *NOW).await.unwrap();
@@ -1045,6 +1101,7 @@ mod tests {
             last_used: head().times.born,
             ..object
         };
+        drop(store);
         assert_eq!(open(&dir).files.index.get(id), Some(born));
     }
 
@@ -1111,7 +1168,7 @@ mod tests {
         let source = writer.source();
         let early = source.reader();
 
-        let names = store.files.lock_names();
+        let names = store.files.lock_names().unwrap();
         let end = tokio::spawn(writer.end(*NOW));
         assert_eq!(body(early).await, b"new");
         let late = source.reader();
@@ -1295,12 +1352,14 @@ mod tests {
         assert_eq!(files_in(dir.path()), BTreeSet::new());
     }
 
-    /// How many files under `dir` this process has open.
+    /// How many files under `dir` this process has open, without its mark.
     fn open_files(dir: &Path) -> usize {
         list(Path::new("/proc/self/fd"))
             .unwrap()
             .iter()
-            .filter(|(fd, _)| fs::read_link(fd).is_ok_and(|file| file.starts_with(dir)))
+            .filter(|(fd, _)| {
+                fs::read_link(fd).is_ok_and(|file| file.starts_with(dir) && file != dir.join(MARK))
+            })
             .count()
     }
 
@@ -1472,6 +1531,7 @@ mod tests {
         };
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(files_in(dir.path()).len(), 1);
+        drop(store);
         assert_eq!(stored(&open(&dir), &key("/")).await.unwrap(), b"body");
     }
 
@@ -1551,6 +1611,67 @@ mod tests {
         open(&dir);
         expected.extend([(path("objects"), None), (path("tmp"), None)]);
         assert_eq!(tree(dir.path()), expected);
+    }
+
+    /// Checks that no store opens in `dir`, and that the try changes nothing.
+    #[track_caller]
+    fn assert_taken(dir: &Path) {
+        let before = tree(dir);
+        let Err(error) = Store::open(dir, *NOW) else {
+            panic!("a second store opens");
+        };
+        let expected = format!("cannot use {}: another forebay runs on it", dir.display());
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(tree(dir), before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_directory_has_one_store_until_its_last_clone_is_dropped() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"old"]).await;
+        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        writer.write("new".into()).await.unwrap();
+        fs::write(dir.path().join("objects/stray"), "").unwrap();
+        assert_eq!(files_in(&store.files.tmp).len(), 1);
+        assert_taken(dir.path());
+
+        let clone = store.clone();
+        drop(store);
+        assert_taken(dir.path());
+        drop(clone);
+        // The writer is still there.
+        let store = open(&dir);
+        assert!(writer.end(*NOW).await.is_err());
+        assert_eq!(stored(&store, &key("/")).await.unwrap(), b"old");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_is_closed_leaves_the_directory_to_the_next() {
+        let dir = TempDir::new().unwrap();
+        let closed = open(&dir);
+        put(&closed, &key("/"), head(), &[b"old"]).await;
+        let old = closed.read(&key("/"), *NOW).await.unwrap().unwrap();
+        let mut writer = closed.write(&key("/"), head()).await.unwrap();
+        writer.write("late".into()).await.unwrap();
+        let late = writer.source().reader();
+        closed.close().await;
+
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"new"]).await;
+        let before = tree(dir.path());
+        for error in [
+            writer.end(*NOW).await.unwrap_err(),
+            closed.remove(&key("/")).await.unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), "the store is closed");
+        }
+        drop(closed);
+        assert_taken(dir.path());
+        assert_eq!(tree(dir.path()), before);
+        assert_eq!(stored(&store, &key("/")).await.unwrap(), b"new");
+        assert_eq!(body(old).await, b"old");
+        assert_eq!(body(late).await, b"late");
     }
 
     #[test]
@@ -1660,6 +1781,7 @@ mod tests {
         fs::create_dir_all(link.parent().unwrap()).unwrap();
         symlink(&elsewhere, &link).unwrap();
 
+        drop(store);
         let store = open(&dir);
         for (name, key) in &damaged {
             assert!(!path(&store, key).exists(), "{name} is removed");

@@ -1,9 +1,16 @@
 use std::{fs, net::SocketAddr};
 
+use hyper::Response;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
-use crate::{TestClock, files, try_start};
+use crate::{
+    TestClock, cache_status,
+    client::{Client, part, status_and_text},
+    files, get,
+    origin::Origin,
+    start_for, try_start,
+};
 
 const ROUTE: &str = r#"route = [{ upstream = "192.0.2.10:8080" }]"#;
 
@@ -49,4 +56,35 @@ async fn a_directory_of_another_program_is_an_error_of_the_start() {
     assert_eq!(error, expected);
     assert_eq!(files(dir.path()), [dir.path().join("tmp")]);
     assert_eq!(files(&tmp), [tmp.join("file")]);
+}
+
+#[tokio::test]
+async fn a_second_forebay_on_a_directory_does_not_start_and_costs_the_first_nothing() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let head = Response::builder().header("cache-control", "max-age=60");
+    let (mut response, mut body) = tokio::join!(client.send(get("/")), async {
+        let head = head.body(()).unwrap();
+        origin.request().await.answer_in_parts(head)
+    });
+    body.send_data("some ".into()).await.unwrap();
+    assert_eq!(part(&mut response).await, "some ");
+
+    let dir = forebay.dir.path();
+    let unfinished = files(&dir.join("tmp"));
+    assert_eq!(unfinished.len(), 1);
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let started = try_start(listen, dir, &forebay.clock, ROUTE).await;
+    let error = started.err().expect("the start fails").to_string();
+    let expected = format!("cannot use {}: another forebay runs on it", dir.display());
+    assert_eq!(error, expected);
+    assert_eq!(files(&dir.join("tmp")), unfinished);
+
+    body.send_data("text".into()).await.unwrap();
+    drop(body);
+    assert_eq!(status_and_text(response).await.1, "text");
+    let response = forebay.get_after_fetch("/").await;
+    assert_eq!(cache_status(&response), "forebay; hit; ttl=60");
+    assert_eq!(status_and_text(response).await.1, "some text");
 }

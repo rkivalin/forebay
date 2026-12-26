@@ -70,6 +70,9 @@ own with a `lost+found`, write an empty file into it:
 touch /var/cache/forebay/forebay
 ```
 
+forebay holds a lock on that file while it runs, so a second one does not
+start on the same directory.
+
 The first route that matches takes a request, and a request that no route
 takes gets a 404. §4 of the design has the rest.
 

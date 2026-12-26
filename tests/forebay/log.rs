@@ -185,6 +185,7 @@ async fn a_start_names_a_file_that_it_cannot_read_and_leaves_it_alone() {
     );
 
     fs::set_permissions(&files[0], Permissions::from_mode(0o600)).unwrap();
+    drop(store);
     let store = Store::open(dir.path(), now).unwrap();
     assert!(store.times(&key).is_some());
 }
@@ -207,6 +208,7 @@ async fn a_start_says_what_it_found() {
         fs::write(dir.path().join(name), "left").unwrap();
     }
 
+    drop(store);
     Store::open(dir.path(), now).unwrap();
     let lines = lines();
     let expected = [

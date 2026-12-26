@@ -21,6 +21,7 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 pub struct Server {
     address: SocketAddr,
     handler: Arc<Handler>,
+    store: Store,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
@@ -40,12 +41,13 @@ pub async fn start(config: Config, clock: Clock) -> io::Result<Server> {
         )
     })?;
     let address = listener.local_addr()?;
-    let handler = Arc::new(Handler::new(config.routes, store, clock));
+    let handler = Arc::new(Handler::new(config.routes, store.clone(), clock));
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(serve(listener, handler.clone(), stopped));
     Ok(Server {
         address,
         handler,
+        store,
         stop,
         task,
     })
@@ -66,10 +68,12 @@ impl Server {
     }
 
     /// Stops listening, and returns when the requests in progress have
-    /// finished.
+    /// finished and another forebay can start on the directory. It waits for
+    /// no fetch, and one that still runs stores nothing any more.
     pub async fn shutdown(self) {
         let _ = self.stop.send(());
         let _ = self.task.await;
+        self.store.close().await;
     }
 }
 
