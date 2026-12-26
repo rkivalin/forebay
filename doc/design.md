@@ -277,9 +277,10 @@ connection that forebay kept just as the request was written to it, and
 forebay cannot tell that from an upstream that broke off over the request.
 A fetch is a GET without a body, so asking twice does no harm. Nothing
 else is tried again: not a connection that does not open, not a head that
-is late, and not the second request. A pass is sent again only when
-nothing of it was written yet. The upstream's timeouts are the only limit
-on how long a request waits for a fetch.
+is late, and not the second request. A pass that is a GET or a HEAD without
+a body is sent once more in the same way. Any other pass is sent again only
+when nothing of it was written yet. The upstream's timeouts are the only
+limit on how long a request waits for a fetch.
 
 ## 8. The store
 

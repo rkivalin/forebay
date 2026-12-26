@@ -236,7 +236,7 @@ impl Fetcher {
             .filter(|_| !conditions.is_empty())
             .map(|object| &object.head().headers);
         request.headers_mut().extend(conditions);
-        let answer = match self.send_fetch(request, to, revalidated).await {
+        let answer = match self.send_repeatable(request, to, revalidated).await {
             Ok(answer) => answer,
             Err(why) => {
                 let stale = self.fail(key, object, None);
@@ -414,11 +414,11 @@ impl Fetcher {
         }
     }
 
-    /// Sends the request of a fetch, and once more on a new connection when the
-    /// first one breaks before the head of a response has arrived.
-    /// `revalidated` are the headers of the object that the conditions of the
-    /// request are about, if it has any.
-    async fn send_fetch(
+    /// Sends a request that may reach the upstream twice, and once more on a new
+    /// connection when the first one breaks before the head of a response has
+    /// arrived. `revalidated` are the headers of the object that the conditions
+    /// of a fetch are about, if it has any.
+    async fn send_repeatable(
         &self,
         request: Request<()>,
         to: &Destination,
@@ -435,13 +435,19 @@ impl Fetcher {
         }
     }
 
-    /// Sends a request to its upstream, with a body if it has one, and
-    /// without the headers of the connection.
+    /// Sends a request of a client to its upstream, with its body if it has
+    /// one, and without the headers of the connection. A GET or a HEAD without
+    /// a body is sent once more, on a new connection, when the first one breaks
+    /// before the head of a response has arrived.
     pub async fn send(
         &self,
-        request: Request<Option<Incoming>>,
+        request: Request<Incoming>,
         to: &Destination,
     ) -> Result<Answer, NoResponse> {
+        if policy::is_repeatable(request.method(), request.headers()) {
+            return self.send_repeatable(request.map(|_| ()), to, None).await;
+        }
+        let request = request.map(Some);
         self.send_with(&self.client, request, to, None).await
     }
 

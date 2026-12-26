@@ -8,14 +8,18 @@ use hyper::{
         ACCEPT_ENCODING, AGE, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, ETAG, HOST, HeaderMap,
         HeaderValue, TRANSFER_ENCODING, UPGRADE,
     },
+    http::request::Parts,
 };
-use tokio::time::{Instant, advance, pause, resume};
+use tokio::{
+    task::JoinHandle,
+    time::{Instant, advance, pause, resume},
+};
 
 use crate::{
     Body, Forebay, cache_status,
     client::{self, Client, part, status_and_text},
     exchange, files, fresh, get, head, headers, in_time, log, no_upstream, object_files,
-    origin::{Origin, start_raw, start_raw_told},
+    origin::{Exchange, Origin, start_raw, start_raw_told},
     passed, route_to, send_all, start_for, store, whole,
 };
 
@@ -84,6 +88,35 @@ async fn while_dropped<F: Future>(origin: &mut Origin, future: F) -> (F::Output,
     };
     origin.got_nothing();
     (output, requests)
+}
+
+/// Checks that `second` is the request `first`, which came from `peer`, once
+/// more, on a connection that is neither that one nor one of `kept`.
+#[track_caller]
+fn check_second(second: &Exchange, first: &Parts, peer: SocketAddr, kept: &[SocketAddr]) {
+    assert_ne!(second.peer, peer);
+    assert!(
+        !kept.contains(&second.peer),
+        "the second request came on a connection that was kept"
+    );
+    assert_eq!(second.request.method, first.method);
+    assert_eq!(second.request.uri, first.uri);
+    assert_eq!(second.request.headers, first.headers);
+}
+
+/// The body that a client gets for a request with this method when a GET gets
+/// `text`.
+fn text_for(method: &Method, text: &'static str) -> &'static str {
+    if method == Method::HEAD { "" } else { text }
+}
+
+/// Checks that the response to a request with this method is the 502 for an
+/// upstream that gave none.
+async fn check_no_response(method: &Method, response: Response<Incoming>) {
+    assert_eq!(cache_status(&response), "");
+    let (status, text) = status_and_text(response).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(text, text_for(method, "the upstream gave no response\n"));
 }
 
 #[tokio::test]
@@ -360,14 +393,7 @@ async fn everyone_gets_the_502_when_the_connection_breaks_and_the_object_stays()
     .await;
     assert_eq!(requests, 2);
     for response in responses {
-        assert_eq!(cache_status(&response), "");
-        assert_eq!(
-            status_and_text(response).await,
-            (
-                StatusCode::BAD_GATEWAY,
-                "the upstream gave no response\n".to_owned()
-            )
-        );
+        check_no_response(&Method::GET, response).await;
     }
     check_stays(&forebay);
 
@@ -396,14 +422,7 @@ async fn a_fetch_that_the_origin_drops_is_sent_once_more_on_a_new_connection() {
             drop(first);
         }
         let second = origin.request().await;
-        assert_ne!(second.peer, peer);
-        assert!(
-            !peers.contains(&second.peer),
-            "the second request came on a connection that was kept"
-        );
-        assert_eq!(second.request.method, request.method);
-        assert_eq!(second.request.uri, request.uri);
-        assert_eq!(second.request.headers, request.headers);
+        check_second(&second, &request, peer, &peers);
         second.answer(fresh("some text"));
 
         for (at, response) in waiting.into_iter().enumerate() {
@@ -482,16 +501,182 @@ async fn the_second_request_of_a_fetch_has_60_seconds_of_its_own() {
     check_stays(&forebay);
 }
 
+/// Requests without a body that are passed when nothing is stored, each with
+/// the member of `Cache-Status` that a 200 for it gets.
+fn passes_without_a_body() -> [(Request<Body>, &'static str); 3] {
+    let mut partial = passed("/a?b=c");
+    partial.headers_mut().extend(headers(&[
+        ("range", "bytes=0-4"),
+        ("if-range", "\"a\""),
+        ("if-none-match", "\"b\""),
+        ("if-modified-since", "Tue, 01 Dec 2026 10:00:00 GMT"),
+        ("accept-encoding", "gzip"),
+        ("content-length", "0"),
+        ("x-forwarded-for", "192.0.2.1"),
+        ("x-forwarded-for", "192.0.2.2"),
+    ]));
+    let mut named = get("/");
+    let lines = [("connection", "x-named"), ("x-named", "1")];
+    named.headers_mut().extend(headers(&lines));
+    [
+        (
+            partial,
+            "forebay; fwd=bypass; fwd-status=200; detail=authorization",
+        ),
+        (
+            named,
+            "forebay; fwd=bypass; fwd-status=200; detail=connection",
+        ),
+        (head("/"), "forebay; fwd=uri-miss; fwd-status=200"),
+    ]
+}
+
 #[tokio::test]
-async fn a_pass_that_the_origin_drops_is_not_sent_again() {
+async fn a_pass_without_a_body_that_the_origin_drops_is_sent_once_more_on_a_new_connection() {
+    for kept in [0, 1, 3] {
+        for (request, expected) in passes_without_a_body() {
+            let mut origin = Origin::start().await;
+            let forebay = start_for(origin.address()).await;
+            let peers = keep_connections(&forebay, &mut origin, kept).await;
+            let logged = log::lines().len();
+            let method = request.method().clone();
+            let mut sent = request.headers().clone();
+            sent.remove(CONNECTION);
+            sent.remove("x-named");
+            let mut client = Client::connect(forebay.address()).await;
+            let (response, ()) = tokio::join!(client.send(request), async {
+                let first = origin.request().await;
+                assert_eq!(peers.contains(&first.peer), kept > 0, "{kept} are kept");
+                let (peer, request) = (first.peer, first.request.clone());
+                assert_eq!(request.method, method);
+                assert_eq!(request.headers, sent);
+                drop(first);
+                let second = origin.request().await;
+                check_second(&second, &request, peer, &peers);
+                second.answer(Response::new(whole("second")));
+            });
+            assert_eq!(cache_status(&response), expected);
+            assert_eq!(response.status(), StatusCode::OK);
+            let text = text_for(&method, "second");
+            assert_eq!(status_and_text(response).await.1, text);
+            origin.got_nothing();
+            assert_eq!(log::lines().len(), logged + 1, "{:#?}", log::lines());
+        }
+    }
+}
+
+/// Has a request for `/` wait for a fetch of another that is not stored, and
+/// gives its response once the origin has what the fetch asked for.
+async fn wait_for_a_fetch(
+    forebay: &Forebay,
+    origin: &mut Origin,
+) -> JoinHandle<Response<Incoming>> {
+    let mut waiting = send_all(forebay, [get("/"), marked(Method::GET)]).await;
+    let fetch = origin.request().await;
+    assert!(is_of_a_fetch(&fetch.request.headers));
+    origin.got_nothing();
+    fetch.answer(Response::new(whole("first")));
+    let first = waiting.remove(0).await.unwrap();
+    assert_eq!(status_and_text(first).await.1, "first");
+    waiting.remove(0)
+}
+
+#[tokio::test]
+async fn a_request_that_waited_and_that_the_origin_drops_is_sent_once_more() {
+    for kept in [0, 3] {
+        let mut origin = Origin::start().await;
+        let forebay = start_for(origin.address()).await;
+        let peers = keep_connections(&forebay, &mut origin, kept).await;
+        let waiting = wait_for_a_fetch(&forebay, &mut origin).await;
+        let first = origin.request().await;
+        assert!(!is_of_a_fetch(&first.request.headers), "it is passed");
+        let (peer, request) = (first.peer, first.request.clone());
+        drop(first);
+        let second = origin.request().await;
+        check_second(&second, &request, peer, &peers);
+        second.answer(Response::new(whole("second")));
+        let response = waiting.await.unwrap();
+        assert_eq!(
+            cache_status(&response),
+            "forebay; fwd=uri-miss; fwd-status=200; detail=no-lifetime"
+        );
+        assert_eq!(status_and_text(response).await.1, "second");
+        origin.got_nothing();
+    }
+}
+
+#[tokio::test]
+async fn a_pass_without_a_body_that_the_origin_drops_twice_is_a_502() {
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
     for kept in [0, 1] {
+        for (request, _) in passes_without_a_body() {
+            keep_connections(&forebay, &mut origin, kept).await;
+            let method = request.method().clone();
+            let mut client = Client::connect(forebay.address()).await;
+            let (response, requests) = while_dropped(&mut origin, client.send(request)).await;
+            assert_eq!(requests, 2);
+            check_no_response(&method, response).await;
+        }
         keep_connections(&forebay, &mut origin, kept).await;
+        let waiting = wait_for_a_fetch(&forebay, &mut origin).await;
+        let (response, requests) = while_dropped(&mut origin, waiting).await;
+        assert_eq!(requests, 2);
+        check_no_response(&Method::GET, response.unwrap()).await;
+    }
+}
+
+#[tokio::test]
+async fn any_other_pass_that_the_origin_drops_is_not_sent_again() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    for kept in [0, 1] {
+        for (method, text, is_chunked) in [
+            (Method::POST, "", false),
+            (Method::POST, "some text", false),
+            (Method::DELETE, "", false),
+            (Method::GET, "some text", false),
+            (Method::GET, "some text", true),
+            (Method::HEAD, "some text", false),
+        ] {
+            keep_connections(&forebay, &mut origin, kept).await;
+            let mut request = get("/");
+            *request.method_mut() = method.clone();
+            *request.body_mut() = whole(text);
+            if is_chunked {
+                let chunked = HeaderValue::from_static("chunked");
+                request.headers_mut().insert(TRANSFER_ENCODING, chunked);
+            } else if !text.is_empty() {
+                request
+                    .headers_mut()
+                    .insert(CONTENT_LENGTH, text.len().into());
+            }
+            let mut client = Client::connect(forebay.address()).await;
+            let (response, requests) = while_dropped(&mut origin, client.send(request)).await;
+            assert_eq!(requests, 1, "{method} {text:?} {is_chunked}");
+            check_no_response(&method, response).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_that_does_not_open_is_not_tried_again() {
+    // Each takes the time so often until the first try is over.
+    for (request, times) in [(get("/"), 3), (passed("/"), 1)] {
+        let (socket, upstream) = no_upstream();
+        let forebay = start_for(upstream).await;
         let mut client = Client::connect(forebay.address()).await;
-        let (response, requests) = while_dropped(&mut origin, client.send(passed("/"))).await;
-        assert_eq!(requests, 1);
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let held = forebay.clock.hold(times);
+        let response = tokio::spawn(async move { client.send(request).await });
+        let held = held.await;
+        // From here on a connection opens.
+        let listener = socket.listen(1).unwrap();
+        drop(held);
+        let response = tokio::select! {
+            response = response => response.unwrap(),
+            _ = listener.accept() => panic!("forebay opened a second connection"),
+        };
+        check_no_response(&Method::GET, response).await;
     }
 }
 
@@ -538,25 +723,21 @@ async fn a_fetch_uses_no_connection_that_the_origin_has_closed() {
     store(&forebay, &mut origin, fresh("new")).await;
 }
 
-/// Checks that a fetch is a 502 after so many requests, each on a connection
-/// of its own, when `answer` is all that comes on each before it closes.
+/// Checks that a fetch and a pass are a 502 after so many requests, each on a
+/// connection of its own, when `answer` is all that comes on each before it
+/// closes.
 async fn check_requests(answer: &'static str, requests: usize) {
     let (upstream, mut peers) = start_raw_told(answer).await;
     let forebay = start_for(upstream).await;
     let mut client = Client::connect(forebay.address()).await;
-    let response = client.send(get("/")).await;
-    assert_eq!(
-        status_and_text(response).await,
-        (
-            StatusCode::BAD_GATEWAY,
-            "the upstream gave no response\n".to_owned()
-        )
-    );
-    let start: String = answer.chars().take(50).collect();
-    assert_eq!(peers.len(), requests, "requests that got {start:?}");
-    let mut different = HashSet::new();
-    while let Ok(peer) = peers.try_recv() {
-        assert!(different.insert(peer), "{peer} sent two requests");
+    for request in [get("/"), passed("/")] {
+        check_no_response(&Method::GET, client.send(request).await).await;
+        let start: String = answer.chars().take(50).collect();
+        assert_eq!(peers.len(), requests, "requests that got {start:?}");
+        let mut different = HashSet::new();
+        while let Ok(peer) = peers.try_recv() {
+            assert!(different.insert(peer), "{peer} sent two requests");
+        }
     }
 }
 

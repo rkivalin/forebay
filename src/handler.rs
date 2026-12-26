@@ -276,7 +276,7 @@ impl Handler {
         if has_unknown_coding(request.headers()) {
             return Err(UNKNOWN_CODING);
         }
-        let answer = self.fetcher.send(request.map(Some), to).await;
+        let answer = self.fetcher.send(request, to).await;
         answer.map_err(no_response)
     }
 }

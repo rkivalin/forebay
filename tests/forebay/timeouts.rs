@@ -78,6 +78,7 @@ async fn a_head_that_is_late_is_a_504_after_60_seconds() {
         )
     );
     drop(exchange);
+    origin.got_nothing();
 }
 
 #[tokio::test]

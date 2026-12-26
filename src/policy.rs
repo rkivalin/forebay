@@ -254,7 +254,7 @@ pub fn decide_request(
     uri: &Uri,
     headers: &HeaderMap,
 ) -> RequestDecision {
-    if method != Method::GET && method != Method::HEAD {
+    if !is_get_or_head(method) {
         return RequestDecision::Pass(PassReason::Method);
     }
     if headers.contains_key(header::AUTHORIZATION) {
@@ -268,6 +268,19 @@ pub fn decide_request(
     }
     let path_and_query = uri.path_and_query().map_or("", |path| path.as_str());
     RequestDecision::LookUp(Key::new(host, path_and_query))
+}
+
+/// Whether a request may reach the upstream twice: it is a GET or a HEAD
+/// without a body.
+///
+/// `headers` are those that came from the client, before the headers of the
+/// connection are removed.
+pub fn is_repeatable(method: &Method, headers: &HeaderMap) -> bool {
+    is_get_or_head(method) && !has_body(headers)
+}
+
+fn is_get_or_head(method: &Method) -> bool {
+    method == Method::GET || method == Method::HEAD
 }
 
 fn has_body(headers: &HeaderMap) -> bool {
@@ -896,6 +909,35 @@ mod tests {
                 panic!("{method} {uri} {lines:?} is {decision:?}");
             };
             assert_eq!(found.as_str(), key, "{method} {uri} {lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_get_and_a_head_without_a_body_may_be_repeated() {
+        let cases: &[(&str, &[&str], bool)] = &[
+            ("GET", &[], true),
+            ("HEAD", &[], true),
+            ("GET", &["content-length: 0"], true),
+            ("GET", &["authorization: Basic YTpi"], true),
+            ("GET", &["connection: cookie", "cookie: a=b"], true),
+            ("GET", &["content-length: 1"], false),
+            ("HEAD", &["content-length: 1"], false),
+            ("GET", &["transfer-encoding: chunked"], false),
+            ("HEAD", &["transfer-encoding: chunked"], false),
+            (
+                "GET",
+                &["connection: content-length", "content-length: 1"],
+                false,
+            ),
+            ("POST", &[], false),
+            ("PUT", &[], false),
+            ("DELETE", &[], false),
+            ("OPTIONS", &[], false),
+            ("get", &[], false),
+        ];
+        for &(method, lines, expected) in cases {
+            let is_repeatable = is_repeatable(&method.parse().unwrap(), &headers(lines));
+            assert_eq!(is_repeatable, expected, "{method} {lines:?}");
         }
     }
 

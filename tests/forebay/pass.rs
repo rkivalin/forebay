@@ -332,17 +332,6 @@ async fn a_refused_connection_is_a_502() {
 }
 
 #[tokio::test]
-async fn a_connection_that_breaks_before_the_head_is_a_502() {
-    let mut origin = Origin::start().await;
-    let forebay = start_for(origin.address()).await;
-    let mut client = Client::connect(forebay.address()).await;
-    let (response, ()) = tokio::join!(client.send(passed("/")), async {
-        drop(origin.request().await);
-    });
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-}
-
-#[tokio::test]
 async fn a_request_with_an_unknown_transfer_coding_is_a_501() {
     let forebay = start_for(Origin::start().await.address()).await;
     for codings in [
