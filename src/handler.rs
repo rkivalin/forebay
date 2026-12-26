@@ -247,12 +247,12 @@ impl Handler {
         let fetched = waiting.fetched().await.map_err(no_response)?;
         let now = (self.clock)();
         let (reader, member) = match fetched {
-            Fetched::Stored { object, is_purged } => {
-                let mut member = Member::stored(fwd, object.head().status, has_joined);
-                if is_purged {
-                    member.is_stored = false;
-                    member.detail = Some("purged");
-                }
+            Fetched::Stored { object, detail } => {
+                let member = Member {
+                    is_stored: detail.is_none(),
+                    detail,
+                    ..Member::stored(fwd, object.head().status, has_joined)
+                };
                 (object, member)
             }
             Fetched::Refreshed(reader) => {

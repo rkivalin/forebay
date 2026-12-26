@@ -9,6 +9,7 @@ mod eviction;
 mod fetch;
 mod hit;
 mod host;
+mod limit;
 mod log;
 mod origin;
 mod pass;
@@ -370,7 +371,7 @@ async fn try_start(
     clock: &TestClock,
     routes: &str,
 ) -> io::Result<Server> {
-    try_start_with_size(listen, dir, clock, "10MB", routes).await
+    try_start_with_size(listen, dir, clock, "20MB", routes).await
 }
 
 async fn try_start_with_size(

@@ -31,7 +31,7 @@ use tokio::{
 
 use crate::{
     Clock,
-    policy::{self, CONNECTION_HEADERS, FetchDecision, Key, ObjectState, Times},
+    policy::{self, CONNECTION_HEADERS, FetchDecision, Key, NotStoredReason, ObjectState, Times},
     store::{CopyError, Head, Reader, Source, Store, Writer},
 };
 
@@ -127,9 +127,10 @@ pub enum Fetched {
     /// The object, which may still be written.
     Stored {
         object: Reader,
-        /// Whether a purge cut the fetch off, so that this is not in the
-        /// store, or not for long.
-        is_purged: bool,
+        /// Why it is not in the store, or not for long, as a token of
+        /// `Cache-Status`: its body is too large, or a purge cut the fetch
+        /// off. `None` as long as neither is known.
+        detail: Option<&'static str>,
     },
     /// The object that a 304 refreshed, which may still be written.
     Refreshed(Reader),
@@ -154,6 +155,8 @@ pub struct Fetcher {
     /// Opens a connection for each request, and keeps none.
     unpooled: Client<HttpConnector, RequestBody>,
     store: Store,
+    /// The length of the largest body that is stored.
+    largest_body: u64,
     clock: Clock,
     running: Arc<Running>,
 }
@@ -172,6 +175,7 @@ impl Fetcher {
         Self {
             client,
             unpooled,
+            largest_body: policy::largest_body(store.size()),
             store,
             clock,
             running: Arc::default(),
@@ -309,7 +313,8 @@ impl Fetcher {
         if let FetchDecision::Stored(times) = decision {
             if let Some(writer) = self.write_head(key, times, &response).await {
                 waiters.tell(Outcome::Stored(writer.source()));
-                return self.write_body(place, writer, response.into_body()).await;
+                let body = response.into_body();
+                return self.write_body(place, writer, body, waiters).await;
             }
             detail = Some("store-error");
         }
@@ -475,11 +480,27 @@ impl Fetcher {
 
     /// Writes the body as it arrives and puts the object into the store, unless
     /// the fetch is cut off. When the body does not come to its end, the store
-    /// stays as it was.
-    async fn write_body(&self, place: Place, mut writer: Writer, mut body: UpstreamBody) {
+    /// stays as it was. When it grows too large to be stored, `waiters` learn
+    /// so, and the object that was there is removed at the end.
+    async fn write_body(
+        &self,
+        place: Place,
+        mut writer: Writer,
+        mut body: UpstreamBody,
+        waiters: Waiters,
+    ) {
+        let mut length = 0;
+        let mut is_too_large = false;
         while let Some(frame) = body.frame().await {
             let written = match frame.map(Frame::into_data) {
-                Ok(Ok(part)) => writer.write(part).await,
+                Ok(Ok(part)) => {
+                    length += part.len() as u64;
+                    if !is_too_large && length > self.largest_body {
+                        is_too_large = true;
+                        waiters.tell(Outcome::TooLarge(writer.source()));
+                    }
+                    writer.write(part).await
+                }
                 // Trailers are not stored.
                 Ok(Err(_)) => Ok(()),
                 Err(_) => {
@@ -495,7 +516,15 @@ impl Fetcher {
                 return;
             }
         }
-        self.end(&place, writer).await;
+        if !is_too_large {
+            return self.end(&place, writer).await;
+        }
+        // Before the readers learn of the end: a shutdown waits for them, and
+        // not for a removal that comes after it.
+        self.remove(&place).await;
+        if let Err(error) = writer.end_without_storing() {
+            log_not_stored(&place.key, &error);
+        }
     }
 
     /// The client for the first try of a request with this method. A connection
@@ -727,6 +756,8 @@ impl Link {
 enum Outcome {
     /// The object is written, or it was.
     Stored(Source),
+    /// It is written, or it was, and its body is too large to be stored.
+    TooLarge(Source),
     /// The object that a 304 refreshed is written, or it was.
     Refreshed(Source),
     /// The fetch failed, and the object that was there may be served. The
@@ -752,7 +783,7 @@ struct Waiters {
 }
 
 impl Waiters {
-    fn tell(self, outcome: Outcome) {
+    fn tell(&self, outcome: Outcome) {
         self.outcome.send_replace(Some(outcome));
     }
 
@@ -790,7 +821,11 @@ impl Waiting {
         match outcome {
             Some(Outcome::Stored(source)) => Ok(Fetched::Stored {
                 object: source.reader(),
-                is_purged,
+                detail: is_purged.then_some("purged"),
+            }),
+            Some(Outcome::TooLarge(source)) => Ok(Fetched::Stored {
+                object: source.reader(),
+                detail: Some(NotStoredReason::TooLarge.token()),
             }),
             Some(Outcome::Refreshed(_) | Outcome::Stale { .. }) if is_purged => {
                 Ok(Fetched::Nothing)
@@ -1019,7 +1054,8 @@ mod tests {
         let object = writer.source();
         let status = Some(StatusCode::BAD_GATEWAY);
         for (outcome, before, after) in [
-            (Outcome::Stored(object.clone()), "stored", "stored, purged"),
+            (Outcome::Stored(object.clone()), "stored", "purged"),
+            (Outcome::TooLarge(object.clone()), "too-large", "too-large"),
             (Outcome::Refreshed(object.clone()), "refreshed", "nothing"),
             (Outcome::Stale { object, status }, "stale", "nothing"),
             (Outcome::Nothing, "nothing", "nothing"),
@@ -1036,8 +1072,7 @@ mod tests {
                     own: None,
                 };
                 let got = match waiting.fetched().await {
-                    Ok(Fetched::Stored { is_purged, .. }) if is_purged => "stored, purged",
-                    Ok(Fetched::Stored { .. }) => "stored",
+                    Ok(Fetched::Stored { detail, .. }) => detail.unwrap_or("stored"),
                     Ok(Fetched::Refreshed(_)) => "refreshed",
                     Ok(Fetched::Stale { .. }) => "stale",
                     Ok(Fetched::Nothing) => "nothing",

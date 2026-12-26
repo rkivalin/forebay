@@ -164,6 +164,11 @@ impl Store {
         let _ = closed.await;
     }
 
+    /// The size in bytes that the objects together may have.
+    pub fn size(&self) -> u64 {
+        self.files.size
+    }
+
     /// The times of the object with this key and the last failure of a fetch
     /// for it, or `None` when there is none. It reads no file.
     pub fn state(&self, key: &Key) -> Option<ObjectState> {

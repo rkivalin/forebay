@@ -335,6 +335,8 @@ pub enum NotStoredReason {
     /// It could not be used again: its keep time would not be after the time
     /// when its head arrived.
     NotReusable,
+    /// Its body is longer than the [`largest_body`].
+    TooLarge,
 }
 
 impl NotStoredReason {
@@ -350,8 +352,15 @@ impl NotStoredReason {
             Self::Vary => "vary",
             Self::NoLifetime => "no-lifetime",
             Self::NotReusable => "not-reusable",
+            Self::TooLarge => "too-large",
         }
     }
+}
+
+/// The length of the largest body that is stored in a cache of this size, in
+/// bytes like the size.
+pub fn largest_body(size: u64) -> u64 {
+    size / 10
 }
 
 /// Says whether the response to a fetch is stored, and with which times.
@@ -1104,6 +1113,19 @@ mod tests {
         for &(lines, reason) in cases {
             let expected = ResponseDecision::NotStored(reason);
             assert_eq!(decide(lines), expected, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn the_largest_body_is_a_tenth_of_the_size_rounded_down() {
+        for (size, expected) in [
+            (0, 0),
+            (9, 0),
+            (10, 1),
+            (19, 1),
+            (5_000_000_000, 500_000_000),
+        ] {
+            assert_eq!(largest_body(size), expected, "{size}");
         }
     }
 

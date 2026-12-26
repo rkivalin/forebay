@@ -269,6 +269,11 @@ the clients that read it lose their connection: the response that they
 were promised cannot be completed. It is a failure like the others, and
 the object that was there stays.
 
+A body without a `Content-Length` that grows larger than a tenth of `size`
+is still written to its end, for those who read it. Then its file is
+removed and nothing is stored, and the object that was there is removed, as
+for a response that may not be stored.
+
 After a failure no new fetch starts for that key for 10 seconds if the
 object may still be served by its if-error time: requests get the object
 at once. Without this every request would wait for an origin that is down

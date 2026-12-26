@@ -1,11 +1,11 @@
-use hyper::{Response, StatusCode, header::CACHE_CONTROL};
+use hyper::{Response, header::CACHE_CONTROL};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
 use crate::{
     Body, Forebay, TestClock, cache_status,
     client::{self, Client},
-    exchange, files, get, object_files,
+    exchange, get, object_files,
     origin::Origin,
     route_to, try_start_with_size, whole,
 };
@@ -70,53 +70,23 @@ async fn is_hit(forebay: &Forebay, origin: &mut Origin, uri: &str) -> bool {
 }
 
 #[tokio::test]
-async fn an_object_that_was_hit_stays_when_another_makes_room() {
-    let mut origin = Origin::start().await;
-    let forebay = start(TempDir::new().unwrap(), TestClock::new(), "40kB", &origin).await;
-    for uri in ["/a", "/b", "/c"] {
-        store(&forebay, &mut origin, uri).await;
-    }
-    assert_eq!(object_files(forebay.dir.path()).len(), 3);
-    forebay.clock.advance(1);
-    assert!(is_hit(&forebay, &mut origin, "/a").await);
-    store(&forebay, &mut origin, "/d").await;
-    let forebay = restart(forebay, "1MB", &origin).await;
-    assert_eq!(object_files(forebay.dir.path()).len(), 3);
-    for (uri, expected) in [("/a", true), ("/b", false), ("/c", true), ("/d", true)] {
-        assert_eq!(is_hit(&forebay, &mut origin, uri).await, expected, "{uri}");
-    }
-}
-
-#[tokio::test]
-async fn an_object_larger_than_the_size_reaches_its_clients_whole_and_is_gone() {
-    static LARGE: [u8; 200_000] = [b'b'; 200_000];
+async fn an_object_that_was_hit_stays_when_others_make_room() {
     let mut origin = Origin::start().await;
     let forebay = start(TempDir::new().unwrap(), TestClock::new(), "100kB", &origin).await;
-    store(&forebay, &mut origin, "/small").await;
-    forebay.clock.advance(1);
-    let mut first = Client::connect(forebay.address()).await;
-    let mut second = Client::connect(forebay.address()).await;
-    let answered = async {
-        let exchange = origin.request().await;
-        forebay.has_seen_all().await;
-        exchange.answer(lasting(&LARGE));
-    };
-    let (first, second, ()) = tokio::join!(
-        first.send(get("/large")),
-        second.send(get("/large")),
-        answered
-    );
-    for response in [first, second] {
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(client::body(response).await.unwrap() == LARGE[..]);
+    for number in 0..9 {
+        store(&forebay, &mut origin, &format!("/{number}")).await;
     }
-    forebay.no_fetch_runs().await;
+    assert_eq!(object_files(forebay.dir.path()).len(), 9);
+    forebay.clock.advance(1);
+    assert!(is_hit(&forebay, &mut origin, "/0").await);
+    store(&forebay, &mut origin, "/9").await;
     let forebay = restart(forebay, "1MB", &origin).await;
-    let dir = forebay.dir.path();
-    assert!(object_files(dir).is_empty());
-    assert!(files(&dir.join("tmp")).is_empty());
-    assert!(!is_hit(&forebay, &mut origin, "/large").await);
-    assert!(!is_hit(&forebay, &mut origin, "/small").await);
+    assert_eq!(object_files(forebay.dir.path()).len(), 8);
+    for number in 0..10 {
+        let expected = ![1, 2].contains(&number);
+        let uri = format!("/{number}");
+        assert_eq!(is_hit(&forebay, &mut origin, &uri).await, expected, "{uri}");
+    }
 }
 
 #[tokio::test]

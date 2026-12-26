@@ -20,7 +20,7 @@ use crate::{
 
 /// The configuration of a forebay whose token file holds `text`, with that
 /// file, which has to be there when forebay starts.
-fn with_token(text: &str, routes: &str) -> (NamedTempFile, String) {
+pub fn with_token(text: &str, routes: &str) -> (NamedTempFile, String) {
     let mut file = NamedTempFile::new().unwrap();
     file.write_all(text.as_bytes()).unwrap();
     let config = format!("purge = {{ token_file = {:?} }}\n{routes}", file.path());
@@ -60,7 +60,7 @@ async fn check_purged(response: Response<Incoming>) {
 }
 
 /// Purges `uri` on a connection of its own.
-async fn send_purge(forebay: &Forebay, uri: &str) {
+pub async fn send_purge(forebay: &Forebay, uri: &str) {
     let mut client = Client::connect(forebay.address()).await;
     check_purged(client.send(purge(uri)).await).await;
 }
@@ -93,7 +93,7 @@ async fn check_hit(forebay: &Forebay, text: &str) {
 
 /// Returns when so many files are under `tmp/`. A fetch that was cut off is
 /// over when its file is gone.
-async fn has_unfinished(forebay: &Forebay, count: usize) {
+pub async fn has_unfinished(forebay: &Forebay, count: usize) {
     let tmp = forebay.dir.path().join("tmp");
     in_time(async {
         while files(&tmp).len() != count {
@@ -105,7 +105,7 @@ async fn has_unfinished(forebay: &Forebay, count: usize) {
 
 /// Sends a GET for `/`, which starts a fetch although another one still runs
 /// that was cut off, and gives what the origin gets.
-async fn start_new_fetch(
+pub async fn start_new_fetch(
     forebay: &Forebay,
     origin: &mut Origin,
 ) -> (JoinHandle<Response<Incoming>>, Exchange) {
@@ -119,7 +119,7 @@ async fn start_new_fetch(
 
 /// Checks what the new fetch of `start_new_fetch` gives when its response is
 /// `answer`.
-async fn check_new_fetch(
+pub async fn check_new_fetch(
     forebay: &Forebay,
     (waiting, exchange): (JoinHandle<Response<Incoming>>, Exchange),
     answer: Response<Body>,
