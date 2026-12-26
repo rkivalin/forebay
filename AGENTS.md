@@ -27,7 +27,7 @@ from them, it says so, and the design holds.
   line here when it exists, and so does every file that a change adds
   outside them.
 - `src/main.rs` is the command line, and `src/lib.rs` the library, which
-  holds everything else.
+  holds everything else, and the type of the clock.
 - `src/config.rs` reads the configuration file.
 - `src/server.rs` has the listener, the connections of clients and the
   shutdown. A test starts forebay with its `start`.
@@ -39,11 +39,12 @@ from them, it says so, and the design holds.
 - `src/index.rs` keeps in memory what is stored: the size of each object,
   its times and when it was last used.
 - `src/fetch.rs` sends the requests to the upstreams.
-- `src/handler.rs` answers one request: it passes it to the upstream of its
-  route or refuses it, and logs it.
+- `src/handler.rs` answers one request: from an object, from the upstream
+  of its route or with a refusal, and logs it.
 - `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is
   the origin that a test scripts, `client.rs` one connection of a client,
-  and `main.rs` starts forebay between the two.
+  and `main.rs` starts forebay between the two, with a clock that the test
+  moves and a cache directory of its own.
 - `.github/workflows/ci.yml` runs the checks below on GitHub.
 
 ## Build and test

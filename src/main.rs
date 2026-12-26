@@ -2,6 +2,8 @@ use std::{
     io::{self, Write},
     path::PathBuf,
     process::ExitCode,
+    sync::Arc,
+    time::SystemTime,
 };
 
 use clap::Parser;
@@ -38,12 +40,9 @@ async fn main() -> ExitCode {
 
 async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::load(&options.config)?;
-    let listen = config.listen;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let server = server::start(config)
-        .await
-        .map_err(|error| format!("cannot listen on {listen}: {error}"))?;
+    let server = server::start(config, Arc::new(SystemTime::now)).await?;
     tokio::select! {
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}

@@ -2,14 +2,23 @@
 //! and a client.
 
 mod client;
+mod hit;
 mod host;
 mod log;
 mod origin;
 mod pass;
 mod shutdown;
+mod start;
 mod timeouts;
 
-use std::{convert::Infallible, net::SocketAddr};
+use std::{
+    convert::Infallible,
+    io,
+    net::SocketAddr,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use forebay::{
     config::Config,
@@ -21,6 +30,7 @@ use hyper::{
     body::Bytes,
     header::{HOST, HeaderName},
 };
+use tempfile::TempDir;
 
 /// A body that a test sends, as a client or as an origin.
 type Body = BoxBody<Bytes, Infallible>;
@@ -53,22 +63,85 @@ fn get(uri: &str) -> Request<Body> {
         .unwrap()
 }
 
+/// The time of day. It starts at Tue, 01 Dec 2026 10:00:00 GMT, and stands
+/// still until the test moves it.
+#[derive(Clone)]
+struct TestClock(Arc<Mutex<SystemTime>>);
+
+impl TestClock {
+    fn new() -> Self {
+        let start = UNIX_EPOCH + Duration::from_secs(1_796_119_200);
+        Self(Arc::new(Mutex::new(start)))
+    }
+
+    fn now(&self) -> SystemTime {
+        *self.0.lock().unwrap()
+    }
+
+    fn advance(&self, seconds: u64) {
+        *self.0.lock().unwrap() += Duration::from_secs(seconds);
+    }
+}
+
+/// A forebay with a cache directory of its own.
+struct Forebay {
+    server: Server,
+    clock: TestClock,
+    _dir: TempDir,
+}
+
+impl Forebay {
+    fn address(&self) -> SocketAddr {
+        self.server.address()
+    }
+
+    async fn shutdown(self) {
+        self.server.shutdown().await;
+    }
+}
+
 /// Starts forebay with `routes`, in TOML, on a free port of the loopback.
-async fn start(routes: &str) -> Server {
+async fn start(routes: &str) -> Forebay {
+    start_in(TempDir::new().unwrap(), TestClock::new(), routes).await
+}
+
+/// Starts forebay with one route, which takes every request to `upstream`.
+async fn start_for(upstream: SocketAddr) -> Forebay {
+    start(&route_to(upstream)).await
+}
+
+/// One route, which takes every request to `upstream`.
+fn route_to(upstream: SocketAddr) -> String {
+    format!("route = [{{ upstream = \"{upstream}\" }}]")
+}
+
+/// Starts forebay on a directory that may have objects.
+async fn start_in(dir: TempDir, clock: TestClock, routes: &str) -> Forebay {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let server = try_start(listen, dir.path(), &clock, routes).await.unwrap();
+    Forebay {
+        server,
+        clock,
+        _dir: dir,
+    }
+}
+
+async fn try_start(
+    listen: SocketAddr,
+    dir: &Path,
+    clock: &TestClock,
+    routes: &str,
+) -> io::Result<Server> {
     let config: Config = format!(
         r#"
-        listen = "127.0.0.1:0"
-        cache = {{ dir = "/nonexistent", size = "1MB" }}
+        listen = "{listen}"
+        cache = {{ dir = {dir:?}, size = "1MB" }}
         {routes}
         "#
     )
     .parse()
     .unwrap();
     log::collect();
-    server::start(config).await.unwrap()
-}
-
-/// Starts forebay with one route, which takes every request to `upstream`.
-async fn start_for(upstream: SocketAddr) -> Server {
-    start(&format!("route = [{{ upstream = \"{upstream}\" }}]")).await
+    let clock = clock.clone();
+    server::start(config, Arc::new(move || clock.now())).await
 }

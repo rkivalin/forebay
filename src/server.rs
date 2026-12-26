@@ -7,11 +7,11 @@ use hyper_util::{rt::TokioIo, server::graceful::GracefulShutdown};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::oneshot,
-    task::JoinHandle,
+    task::{JoinHandle, spawn_blocking},
     time::sleep,
 };
 
-use crate::{config::Config, handler::Handler};
+use crate::{Clock, config::Config, handler::Handler, store::Store};
 
 /// How long to leave the listener alone when it gives no connection, such as
 /// when the process has no file descriptor left.
@@ -24,12 +24,22 @@ pub struct Server {
     task: JoinHandle<()>,
 }
 
-/// Listens on the address of `config` and answers requests by it, in the
-/// background.
-pub async fn start(config: Config) -> io::Result<Server> {
-    let listener = TcpListener::bind(config.listen).await?;
+/// Opens the store in the directory of `config`, then listens on its address
+/// and answers requests by it, in the background. The time of day comes from
+/// `clock`. An error says what could not be done.
+pub async fn start(config: Config, clock: Clock) -> io::Result<Server> {
+    let now = clock();
+    let store = spawn_blocking(move || Store::open(&config.cache.dir, now))
+        .await
+        .unwrap_or_else(|error| Err(io::Error::other(error)))?;
+    let listener = TcpListener::bind(config.listen).await.map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot listen on {}: {error}", config.listen),
+        )
+    })?;
     let address = listener.local_addr()?;
-    let handler = Arc::new(Handler::new(config.routes));
+    let handler = Arc::new(Handler::new(config.routes, store, clock));
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(serve(listener, handler, stopped));
     Ok(Server {

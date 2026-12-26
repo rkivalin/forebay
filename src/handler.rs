@@ -2,12 +2,14 @@
 
 use std::{
     error::Error,
+    io,
     net::Ipv6Addr,
     pin::Pin,
     task::{Context, Poll, ready},
+    time::SystemTime,
 };
 
-use http_body_util::{Either, Full};
+use http_body_util::Full;
 use hyper::{
     Method, Request, Response, StatusCode,
     body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint},
@@ -16,9 +18,12 @@ use hyper::{
 use tokio::time::Instant;
 
 use crate::{
+    Clock,
     config::Route,
     fetch::{Destination, Fetcher, NoResponse, UpstreamBody, has_unknown_coding},
+    policy::{self, Key, RequestDecision},
     route,
+    store::{Reader, Store},
 };
 
 /// A response that forebay makes itself: its status and its text.
@@ -65,10 +70,14 @@ const LATE_RESPONSE: OwnResponse = (
     "the upstream did not respond in time\n",
 );
 
-type Content = Either<UpstreamBody, Full<Bytes>>;
+/// Where the body of a response comes from.
+enum Content {
+    Upstream(UpstreamBody),
+    Object(ObjectBody),
+    Own(Full<Bytes>),
+}
 
-/// The body of a response, from the upstream or forebay's own. The request
-/// is logged when it is dropped.
+/// The body of a response. The request is logged when it is dropped.
 pub struct Body {
     content: Content,
     log: LogLine,
@@ -77,13 +86,17 @@ pub struct Body {
 /// Answers requests.
 pub struct Handler {
     routes: Vec<Route>,
+    store: Store,
+    clock: Clock,
     fetcher: Fetcher,
 }
 
 impl Handler {
-    pub fn new(routes: Vec<Route>) -> Self {
+    pub fn new(routes: Vec<Route>, store: Store, clock: Clock) -> Self {
         Self {
             routes,
+            store,
+            clock,
             fetcher: Fetcher::new(),
         }
     }
@@ -102,7 +115,8 @@ impl Handler {
         response.map(|content| Body { content, log })
     }
 
-    /// The response of the upstream, or the one that forebay makes itself.
+    /// The response from an object or from the upstream, or the one that
+    /// forebay makes itself.
     async fn answer(&self, request: Request<Incoming>) -> Result<Response<Content>, OwnResponse> {
         let host = host(&request)?.to_owned();
         if request.method().as_str() == "PURGE" {
@@ -110,8 +124,31 @@ impl Handler {
         }
         let route = route::find(&self.routes, &host, request.uri().path()).ok_or(NO_ROUTE)?;
         let to = Destination::new(&host, route.upstream.clone());
+        let decision =
+            policy::decide_request(request.method(), &host, request.uri(), request.headers());
+        if let RequestDecision::LookUp(key) = decision {
+            let now = (self.clock)();
+            if let Some(reader) = self.fresh_object(&key, now).await {
+                return Ok(object_response(reader, now));
+            }
+        }
         let response = self.pass(request, &to).await?;
-        Ok(response.map(Either::Left))
+        Ok(response.map(Content::Upstream))
+    }
+
+    /// Reads the object with this key, if there is one that is fresh. One
+    /// that cannot be read counts as absent.
+    async fn fresh_object(&self, key: &Key, now: SystemTime) -> Option<Reader> {
+        if !self.store.times(key)?.is_fresh(now) {
+            return None;
+        }
+        match self.store.read(key, now).await {
+            Ok(reader) => reader.filter(|reader| reader.head().times.is_fresh(now)),
+            Err(error) => {
+                tracing::warn!("cannot read the object of {}: {error}", without_query(key));
+                None
+            }
+        }
     }
 
     /// Sends the request to the upstream and gives its response, or the
@@ -125,6 +162,90 @@ impl Handler {
             return Err(UNKNOWN_CODING);
         }
         self.fetcher.send(request, to).await.map_err(no_response)
+    }
+}
+
+/// The body of an object. It fails when it cannot be completed.
+struct ObjectBody {
+    /// `None` when the body has ended.
+    next: Option<NextPart>,
+}
+
+/// The next part of a body, with the reader that gave it.
+type NextPart = Pin<Box<dyn Future<Output = (Reader, io::Result<Option<Bytes>>)> + Send>>;
+
+impl ObjectBody {
+    fn new(reader: Reader) -> Self {
+        Self {
+            next: Some(Self::next_part(reader)),
+        }
+    }
+
+    fn next_part(mut reader: Reader) -> NextPart {
+        Box::pin(async move {
+            let part = reader.part().await;
+            (reader, part)
+        })
+    }
+}
+
+impl HttpBody for ObjectBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        let Some(next) = &mut self.next else {
+            return Poll::Ready(None);
+        };
+        let (reader, part) = ready!(next.as_mut().poll(cx));
+        self.next = None;
+        Poll::Ready(match part {
+            Ok(Some(part)) => {
+                self.next = Some(Self::next_part(reader));
+                Some(Ok(Frame::data(part)))
+            }
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        })
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.next.is_none()
+    }
+}
+
+impl HttpBody for Content {
+    type Data = Bytes;
+    type Error = Box<dyn Error + Send + Sync>;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        match self.get_mut() {
+            Self::Upstream(body) => Pin::new(body).poll_frame(cx),
+            Self::Object(body) => Pin::new(body).poll_frame(cx).map_err(Into::into),
+            Self::Own(body) => Pin::new(body).poll_frame(cx).map_err(Into::into),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Upstream(body) => body.is_end_stream(),
+            Self::Object(body) => body.is_end_stream(),
+            Self::Own(body) => body.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Upstream(body) => body.size_hint(),
+            Self::Object(body) => body.size_hint(),
+            Self::Own(body) => body.size_hint(),
+        }
     }
 }
 
@@ -250,6 +371,30 @@ fn is_registered_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(is_allowed) && name.split('%').skip(1).all(is_escape)
 }
 
+/// The response that an object is at `now`. hyper leaves the body out for a
+/// HEAD.
+fn object_response(reader: Reader, now: SystemTime) -> Response<Content> {
+    let head = reader.head();
+    let mut response = Response::new(());
+    *response.status_mut() = head.status;
+    *response.headers_mut() = head.headers.clone();
+    response
+        .headers_mut()
+        .insert(header::AGE, head.times.age(now).into());
+    if let Some(length) = reader.body_length() {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, length.into());
+    }
+    response.map(|()| Content::Object(ObjectBody::new(reader)))
+}
+
+/// The host and the path of a key, for the log, which has no query.
+fn without_query(key: &Key) -> &str {
+    let key = key.as_str();
+    key.split_once('?').map_or(key, |(path, _)| path)
+}
+
 /// The response to a request that the upstream gave none to.
 fn no_response(why: NoResponse) -> OwnResponse {
     match why {
@@ -261,7 +406,7 @@ fn no_response(why: NoResponse) -> OwnResponse {
 }
 
 fn own_response((status, text): OwnResponse) -> Response<Content> {
-    let mut response = Response::new(Either::Right(Full::from(text)));
+    let mut response = Response::new(Content::Own(Full::from(text)));
     *response.status_mut() = status;
     response.headers_mut().insert(
         header::CONTENT_TYPE,

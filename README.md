@@ -5,10 +5,10 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype, and **it does not cache yet**: it reads its
-configuration, finds the route of a request and passes the request to the
-upstream of that route. A request that does not name its host is not
-passed and gets a 400, and a `PURGE` gets a 405.
+It is a prototype, and **it does not cache yet**: it answers from an object
+that its directory has while the object is fresh, but it stores none. It
+passes every other request to the upstream of its route. A request that does
+not name its host is not passed and gets a 400, and a `PURGE` gets a 405.
 [doc/design.md](doc/design.md) has the design, with the milestones.
 Nothing of it is ready for use.
 
@@ -40,8 +40,9 @@ path = "/pub/"
 upstream = "192.0.2.11:8080"
 ```
 
-`cache` has to be there, but nothing uses it yet: forebay does not create
-the directory. The first route that matches takes a request, and a request
+forebay makes the directory if there is none. Its files are under `objects/`
+and `tmp/` there, and at a start it removes every other file that it finds
+under these two. The first route that matches takes a request, and a request
 that no route takes gets a 404. §4 of the design has the rest.
 
 With that in `forebay.toml`, and an origin of yours as the upstream:
