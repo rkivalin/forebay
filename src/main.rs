@@ -1,4 +1,8 @@
-use std::{io, path::PathBuf, process::ExitCode};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+    process::ExitCode,
+};
 
 use clap::Parser;
 use forebay::{config::Config, server};
@@ -25,7 +29,8 @@ async fn main() -> ExitCode {
     match run(options).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("forebay: {error}");
+            // `eprintln!` panics when standard error cannot be written.
+            let _ = writeln!(io::stderr(), "forebay: {error}");
             ExitCode::FAILURE
         }
     }
