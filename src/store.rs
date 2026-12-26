@@ -728,22 +728,23 @@ impl Files {
         if self.index.size() <= self.size {
             return;
         }
-        // A change to the index that waited for the queue would have every
+        // A change to the index that waited for the ranks would have every
         // lookup wait behind it.
         let names = self.lock_names();
-        let mut queue = self.index.queue(now);
+        let ranks = self.index.ranks(now);
         drop(names);
+        let mut queue = ranks.queue();
         let nine_tenths = self.size - self.size.div_ceil(10);
         let (mut objects, mut bytes) = (0_u64, 0);
         while self.index.size() > nine_tenths {
             let _names = self.lock_names();
-            let Some((id, object)) = queue.next(&self.index) else {
+            let Some((id, size)) = queue.next(&self.index) else {
                 break;
             };
             match self.take_name(id) {
                 Ok(()) => {
                     objects += 1;
-                    bytes += object.size;
+                    bytes += size;
                 }
                 Err(error) => tracing::warn!("{}", about("remove", &self.path(id), error)),
             }

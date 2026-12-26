@@ -61,6 +61,14 @@ impl Entry {
             last_used: time(self.last_used.load(Ordering::Relaxed)),
         }
     }
+
+    fn rank(&self, id: u128, now: SystemTime) -> Rank {
+        Rank {
+            is_kept: self.times.keep > now,
+            last_used: self.last_used.load(Ordering::Relaxed),
+            id,
+        }
+    }
 }
 
 impl Index {
@@ -113,21 +121,17 @@ impl Index {
         self.read().size
     }
 
-    /// The objects that are there, in the order in which they are to be
-    /// removed when room is needed at `now`: first those past their keep time,
-    /// then the ones that were used longest ago.
+    /// The objects that are there, with what decides which of them is to go
+    /// first when room is needed at `now`.
     ///
     /// It reads the whole index. A lookup does not wait for it, unless a
     /// change to the index does: whoever calls this holds those back.
-    pub fn queue(&self, now: SystemTime) -> Queue {
+    pub fn ranks(&self, now: SystemTime) -> Ranks {
         let objects = self.read();
         let entries = objects.entries.iter();
-        let ranks: Vec<_> = entries
-            .map(|(&id, entry)| Reverse(Rank::new(id, &entry.object(), now)))
-            .collect();
-        drop(objects);
-        Queue {
-            ranks: ranks.into(),
+        let ranks = entries.map(|(&id, entry)| Reverse(entry.rank(id, now)));
+        Ranks {
+            ranks: ranks.collect(),
             now,
         }
     }
@@ -146,6 +150,23 @@ fn failure(time: SystemTime) -> i64 {
     nanoseconds(time).max(NEVER + 1)
 }
 
+/// The objects of an index at one moment, in no order.
+pub struct Ranks {
+    ranks: Vec<Reverse<Rank>>,
+    now: SystemTime,
+}
+
+impl Ranks {
+    /// Puts the objects in the order in which they are to be removed: first
+    /// those past their keep time, then the ones that were used longest ago.
+    pub fn queue(self) -> Queue {
+        Queue {
+            ranks: self.ranks.into(),
+            now: self.now,
+        }
+    }
+}
+
 /// The objects of an index in the order in which they are to be removed.
 pub struct Queue {
     ranks: BinaryHeap<Reverse<Rank>>,
@@ -153,18 +174,20 @@ pub struct Queue {
 }
 
 impl Queue {
-    /// Takes the object that is the next to go, with its id, where `index` is
-    /// the one that the queue was made from. It passes over those that `index`
-    /// has no more, and one that was used or replaced since then gets the turn
-    /// that it has now. One that is new is not in the queue.
-    pub fn next(&mut self, index: &Index) -> Option<(u128, Object)> {
+    /// Takes the object that is the next to go, with its id and its size,
+    /// where `index` is the one that the queue was made from. It passes over
+    /// those that `index` has no more, and one that was used or replaced since
+    /// then gets the turn that it has now. One that is new is not in the
+    /// queue.
+    pub fn next(&mut self, index: &Index) -> Option<(u128, u64)> {
         while let Some(Reverse(rank)) = self.ranks.pop() {
-            let Some(object) = index.get(rank.id) else {
+            let objects = index.read();
+            let Some(entry) = objects.entries.get(&rank.id) else {
                 continue;
             };
-            let current = Rank::new(rank.id, &object, self.now);
+            let current = entry.rank(rank.id, self.now);
             if current == rank {
-                return Some((rank.id, object));
+                return Some((rank.id, entry.size));
             }
             self.ranks.push(Reverse(current));
         }
@@ -178,16 +201,6 @@ struct Rank {
     is_kept: bool,
     last_used: i64,
     id: u128,
-}
-
-impl Rank {
-    fn new(id: u128, object: &Object, now: SystemTime) -> Self {
-        Self {
-            is_kept: object.state.times.keep > now,
-            last_used: nanoseconds(object.last_used),
-            id,
-        }
-    }
 }
 
 fn nanoseconds(time: SystemTime) -> i64 {
@@ -363,9 +376,9 @@ mod tests {
             object.state.times.keep = UNIX_EPOCH + Duration::from_secs(keep);
             index.insert(id, object);
         }
-        assert_eq!(rest(index.queue(now), &index), [5, 3, 2, 4, 1]);
+        assert_eq!(rest(index.ranks(now).queue(), &index), [5, 3, 2, 4, 1]);
         index.mark_used(2, now);
-        assert_eq!(rest(index.queue(now), &index), [5, 3, 4, 1, 2]);
+        assert_eq!(rest(index.ranks(now).queue(), &index), [5, 3, 4, 1, 2]);
         assert_eq!(index.size(), 50, "a queue removes nothing");
     }
 
@@ -376,19 +389,15 @@ mod tests {
         for id in 1..=5 {
             index.insert(id, object(10, 100 * id as u64));
         }
-        let mut queue = index.queue(now);
-        assert_eq!(queue.next(&index), Some((1, object(10, 100))));
+        let mut queue = index.ranks(now).queue();
+        assert_eq!(queue.next(&index), Some((1, 10)));
         index.mark_used(2, UNIX_EPOCH + Duration::from_secs(450));
         index.insert(3, object(30, 600));
         index.remove(4);
         index.insert(6, object(10, 0));
-        let used = Object {
-            last_used: UNIX_EPOCH + Duration::from_secs(450),
-            ..object(10, 200)
-        };
-        assert_eq!(queue.next(&index), Some((2, used)));
-        assert_eq!(queue.next(&index), Some((5, object(10, 500))));
-        assert_eq!(queue.next(&index), Some((3, object(30, 600))));
+        assert_eq!(queue.next(&index), Some((2, 10)));
+        assert_eq!(queue.next(&index), Some((5, 10)));
+        assert_eq!(queue.next(&index), Some((3, 30)));
         assert_eq!(queue.next(&index), None);
     }
 }
