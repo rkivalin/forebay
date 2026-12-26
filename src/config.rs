@@ -8,7 +8,10 @@ use std::{
 };
 
 use hyper::http::uri::Authority;
-use serde::{Deserialize, Deserializer, de};
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, SeqAccess, Visitor},
+};
 
 /// What the configuration file says. Its `FromStr` reads the text of one.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -55,9 +58,10 @@ pub struct Route {
     /// What the path of a request must begin with. `None` takes every path.
     #[serde(default, deserialize_with = "path")]
     pub path: Option<String>,
-    /// The host and the port of the origin.
+    /// The addresses of the origin, each a host and a port, in the order in
+    /// which they are asked. There is at least one, and none is there twice.
     #[serde(deserialize_with = "upstream")]
-    pub upstream: Authority,
+    pub upstream: Vec<Authority>,
 }
 
 impl Config {
@@ -184,34 +188,77 @@ fn path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D:
     Ok(Some(path))
 }
 
-fn upstream<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Authority, D::Error> {
-    let upstream = String::deserialize(deserializer)?;
-    parse_upstream(&upstream).ok_or_else(|| {
-        de::Error::custom(format!(
-            "`upstream` is {upstream:?}: it must be a name or an address with a \
+fn upstream<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Authority>, D::Error> {
+    deserializer.deserialize_any(UpstreamVisitor)
+}
+
+/// Takes one address or a list of them.
+struct UpstreamVisitor;
+
+impl<'de> Visitor<'de> for UpstreamVisitor {
+    type Value = Vec<Authority>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an address or a list of addresses")
+    }
+
+    fn visit_str<E: de::Error>(self, address: &str) -> Result<Self::Value, E> {
+        Ok(vec![upstream_address(address)?])
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Self::Value, A::Error> {
+        let mut addresses = Vec::new();
+        while let Some(text) = list.next_element::<String>()? {
+            let address = upstream_address(&text)?;
+            if addresses.contains(&address) {
+                return Err(de::Error::custom(format!(
+                    "`upstream` names {text:?} twice: an address may be there once"
+                )));
+            }
+            addresses.push(address);
+        }
+        if addresses.is_empty() {
+            return Err(de::Error::custom(
+                "`upstream` is empty: at least one address is needed",
+            ));
+        }
+        Ok(addresses)
+    }
+}
+
+fn upstream_address<E: de::Error>(address: &str) -> Result<Authority, E> {
+    parse_address(address).ok_or_else(|| {
+        E::custom(format!(
+            "`upstream` is {address:?}: it must be a name or an address with a \
              port, as in \"192.0.2.10:8080\""
         ))
     })
 }
 
-fn parse_upstream(upstream: &str) -> Option<Authority> {
-    let (host, port) = upstream.rsplit_once(':')?;
-    let port_is_valid =
-        port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|port| port != 0);
-    if !is_host(host) || !port_is_valid {
+/// The same address gives the same value, however its port and an IPv6
+/// address are written. An `Authority` has no regard to case.
+fn parse_address(address: &str) -> Option<Authority> {
+    let (host, port) = address.rsplit_once(':')?;
+    if !is_host(host) || !port.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    upstream.parse().ok()
+    let port = port.parse::<u16>().ok().filter(|&port| port != 0)?;
+    match in_brackets(host) {
+        Some(host) => format!("[{host}]:{port}").parse().ok(),
+        None => format!("{host}:{port}").parse().ok(),
+    }
+}
+
+fn in_brackets(host: &str) -> Option<Ipv6Addr> {
+    host.strip_prefix('[')?.strip_suffix(']')?.parse().ok()
 }
 
 fn is_host(host: &str) -> bool {
-    if let Some(address) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        return address.parse::<Ipv6Addr>().is_ok();
-    }
-    !host.is_empty()
+    let is_name = !host.is_empty()
         && host
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'));
+    is_name || in_brackets(host).is_some()
 }
 
 #[cfg(test)]
@@ -230,7 +277,7 @@ token_file = "/etc/forebay/purge-token"
 
 [[route]]
 host = "www.example.com"
-upstream = "192.0.2.10:8080"
+upstream = ["192.0.2.10:8080", "192.0.2.20:8080"]
 
 [[route]]
 host = "files.example.com"
@@ -256,12 +303,15 @@ upstream = "192.0.2.11:8080"
                     Route {
                         host: Some("www.example.com".to_owned()),
                         path: None,
-                        upstream: Authority::from_static("192.0.2.10:8080"),
+                        upstream: vec![
+                            Authority::from_static("192.0.2.10:8080"),
+                            Authority::from_static("192.0.2.20:8080"),
+                        ],
                     },
                     Route {
                         host: Some("files.example.com".to_owned()),
                         path: Some("/pub/".to_owned()),
-                        upstream: Authority::from_static("192.0.2.11:8080"),
+                        upstream: vec![Authority::from_static("192.0.2.11:8080")],
                     },
                 ],
             }
@@ -309,8 +359,8 @@ upstream = "192.0.2.11:8080"
     }
 
     #[test]
-    fn upstreams() {
-        for (upstream, valid) in [
+    fn addresses() {
+        for (address, valid) in [
             ("192.0.2.10:8080", true),
             ("[2001:db8::10]:8080", true),
             ("origin.example.com:80", true),
@@ -325,7 +375,60 @@ upstream = "192.0.2.11:8080"
             ("192.0.2.10:8080/path", false),
             ("2001:db8::10:8080", false),
         ] {
-            assert_eq!(parse_upstream(upstream).is_some(), valid, "{upstream:?}");
+            assert_eq!(parse_address(address).is_some(), valid, "{address:?}");
+        }
+    }
+
+    /// The configuration of the example with this as its first `upstream`.
+    fn with_upstream(upstream: &str) -> Result<Config, toml::de::Error> {
+        let list = r#"["192.0.2.10:8080", "192.0.2.20:8080"]"#;
+        assert!(EXAMPLE.contains(list));
+        EXAMPLE.replacen(list, upstream, 1).parse()
+    }
+
+    #[test]
+    fn an_upstream_is_an_address_or_a_list_of_them() {
+        for (upstream, expected) in [
+            (r#""192.0.2.10:8080""#, &["192.0.2.10:8080"][..]),
+            (r#"["192.0.2.10:8080"]"#, &["192.0.2.10:8080"]),
+            (
+                r#"["b.example.com:80", "a.example.com:80", "b.example.com:81"]"#,
+                &["b.example.com:80", "a.example.com:80", "b.example.com:81"],
+            ),
+        ] {
+            let config = with_upstream(upstream).unwrap();
+            assert_eq!(config.routes[0].upstream, expected, "{upstream}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_is_empty_or_names_an_address_twice_is_refused() {
+        for (upstream, expected) in [
+            ("[]", "`upstream` is empty: at least one address is needed"),
+            (
+                r#"["192.0.2.10:8080", "192.0.2.20:8080", "192.0.2.10:8080"]"#,
+                "`upstream` names \"192.0.2.10:8080\" twice",
+            ),
+            (
+                r#"["origin.example.com:80", "Origin.Example.com:80"]"#,
+                "`upstream` names \"Origin.Example.com:80\" twice",
+            ),
+            (
+                r#"["192.0.2.10:80", "192.0.2.10:080"]"#,
+                "`upstream` names \"192.0.2.10:080\" twice",
+            ),
+            (
+                r#"["[2001:db8::a]:80", "[2001:DB8:0::A]:80"]"#,
+                "`upstream` names \"[2001:DB8:0::A]:80\" twice",
+            ),
+            (
+                r#"["192.0.2.10:8080", "192.0.2.20"]"#,
+                "`upstream` is \"192.0.2.20\": it must be a name or an address",
+            ),
+            ("8080", "expected an address or a list of addresses"),
+        ] {
+            let error = with_upstream(upstream).unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected:?} is not in: {error}");
         }
     }
 
@@ -339,7 +442,7 @@ upstream = "192.0.2.11:8080"
             ("listen = \"127.0.0.1:6081\"", "", "missing field `listen`"),
             ("size = \"5GB\"", "", "missing field `size`"),
             (
-                "upstream = \"192.0.2.10:8080\"",
+                "upstream = \"192.0.2.11:8080\"",
                 "",
                 "missing field `upstream`",
             ),
@@ -384,14 +487,14 @@ upstream = "192.0.2.11:8080"
                 "`path` is \"/pub a\": it must begin with \"/\" and have no",
             ),
             (
-                "192.0.2.10:8080",
-                "192.0.2.10:+80",
-                "`upstream` is \"192.0.2.10:+80\": it must be",
+                "192.0.2.11:8080",
+                "192.0.2.11:+80",
+                "`upstream` is \"192.0.2.11:+80\": it must be",
             ),
             (
-                "192.0.2.10:8080",
-                "192.0.2.10",
-                "`upstream` is \"192.0.2.10\": it must be a name or an address",
+                "192.0.2.11:8080",
+                "192.0.2.11",
+                "`upstream` is \"192.0.2.11\": it must be a name or an address",
             ),
         ] {
             assert!(EXAMPLE.contains(from), "{from:?} is not in the example");

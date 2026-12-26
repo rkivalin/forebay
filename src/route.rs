@@ -37,14 +37,14 @@ mod tests {
         Route {
             host: host.map(str::to_owned),
             path: path.map(str::to_owned),
-            upstream: Authority::from_static(upstream),
+            upstream: vec![Authority::from_static(upstream)],
         }
     }
 
     #[track_caller]
     fn check(routes: &[Route], cases: &[(&str, &str, Option<&str>)]) {
         for &(host, path, expected) in cases {
-            let found = find(routes, host, path).map(|route| route.upstream.as_str());
+            let found = find(routes, host, path).map(|route| route.upstream[0].as_str());
             assert_eq!(found, expected, "{host:?} {path:?}");
         }
     }
