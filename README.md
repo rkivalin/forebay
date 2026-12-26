@@ -120,9 +120,10 @@ curl -i -X PURGE -H 'Host: www.example.com' \
 ```
 
 The answer is a 204, whether there was an object or not, a 403 without the
-right token, and a 405 when the configuration has no `[purge]`. A fetch that
-runs for the URL at that moment still answers those who wait for it, and
-stores nothing. §9 of the design has the rest.
+right token, a 405 when the configuration has no `[purge]`, and a 500 when
+the object cannot be removed. A fetch that runs for the URL at that moment
+still answers those who wait for it, and stores nothing. §9 of the design
+has the rest.
 
 ## License
 
