@@ -20,6 +20,7 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// A forebay that listens.
 pub struct Server {
     address: SocketAddr,
+    handler: Arc<Handler>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
@@ -41,9 +42,10 @@ pub async fn start(config: Config, clock: Clock) -> io::Result<Server> {
     let address = listener.local_addr()?;
     let handler = Arc::new(Handler::new(config.routes, store, clock));
     let (stop, stopped) = oneshot::channel();
-    let task = tokio::spawn(serve(listener, handler, stopped));
+    let task = tokio::spawn(serve(listener, handler.clone(), stopped));
     Ok(Server {
         address,
+        handler,
         stop,
         task,
     })
@@ -54,6 +56,13 @@ impl Server {
     /// configuration asks for port 0.
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// How many fetches run. One runs until its object is in the store, or
+    /// until it is known that there will be none. A request for its key joins
+    /// it until then.
+    pub fn running_fetches(&self) -> usize {
+        self.handler.running_fetches()
     }
 
     /// Stops listening, and returns when the requests in progress have

@@ -145,6 +145,11 @@ impl Fetcher {
         }
     }
 
+    /// How many fetches run, which are those that a request may join.
+    pub fn running(&self) -> usize {
+        self.running.lock().len()
+    }
+
     /// Joins the fetch that runs for `key`, or starts one, which goes on
     /// when nobody waits for it.
     ///

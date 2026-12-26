@@ -104,6 +104,10 @@ impl Handler {
         }
     }
 
+    pub fn running_fetches(&self) -> usize {
+        self.fetcher.running()
+    }
+
     pub async fn handle(&self, request: Request<Incoming>) -> Response<Body> {
         let mut log = LogLine {
             start: Instant::now(),
