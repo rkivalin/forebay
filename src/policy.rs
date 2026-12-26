@@ -1,9 +1,6 @@
 //! The rules of RFC 9111 as functions: no I/O, and the time is an argument.
 
-use std::{
-    borrow::Cow,
-    time::{Duration, SystemTime},
-};
+use std::time::{Duration, SystemTime};
 
 use hyper::{
     HeaderMap, Method, StatusCode, Uri,
@@ -146,6 +143,9 @@ pub enum ResponseDecision {
 pub enum NotStoredReason {
     /// Responses with its status are not stored.
     Status,
+    /// It has a `Cache-Control` that is not a list of directives by the
+    /// grammar of RFC 9110 and RFC 9111.
+    UnreadableCacheControl,
     /// Its `Cache-Control` has `no-store`.
     NoStore,
     /// Its `Cache-Control` has `private`.
@@ -184,10 +184,10 @@ fn times(
     status: StatusCode,
     headers: &HeaderMap,
 ) -> Result<Times, NotStoredReason> {
-    let cache_control = CacheControl::of(headers);
     if !STORED_STATUSES.contains(&status) {
         return Err(NotStoredReason::Status);
     }
+    let cache_control = CacheControl::of(headers).ok_or(NotStoredReason::UnreadableCacheControl)?;
     if cache_control.has("no-store") {
         return Err(NotStoredReason::NoStore);
     }
@@ -281,16 +281,26 @@ fn since(start: SystemTime, end: SystemTime) -> Duration {
 
 /// The directives of all `Cache-Control` headers, each with its argument.
 /// The argument is empty when there is none.
-struct CacheControl<'a>(Vec<(&'a [u8], Cow<'a, [u8]>)>);
+struct CacheControl<'a>(Vec<(&'a [u8], Vec<u8>)>);
 
 impl<'a> CacheControl<'a> {
-    fn of(headers: &'a HeaderMap) -> Self {
-        let directives = members(headers, header::CACHE_CONTROL).map(|member| {
-            let end = member.iter().position(|&b| !is_token_byte(b));
-            let (name, rest) = member.split_at(end.unwrap_or(member.len()));
-            (name, unquoted(rest.strip_prefix(b"=").unwrap_or(rest)))
-        });
-        Self(directives.collect())
+    /// `None` when a line is not a list of directives.
+    fn of(headers: &'a HeaderMap) -> Option<Self> {
+        let mut directives = Vec::new();
+        for line in headers.get_all(header::CACHE_CONTROL) {
+            let mut rest = line.as_bytes().trim_ascii_start();
+            while !rest.is_empty() {
+                if !rest.starts_with(b",") {
+                    let (name, argument, after) = split_directive(rest)?;
+                    directives.push((name, argument));
+                    rest = after.trim_ascii_start();
+                }
+                if !rest.is_empty() {
+                    rest = rest.strip_prefix(b",")?.trim_ascii_start();
+                }
+            }
+        }
+        Some(Self(directives))
     }
 
     /// The argument of the first directive with this name.
@@ -298,7 +308,7 @@ impl<'a> CacheControl<'a> {
         self.0
             .iter()
             .find(|(found, _)| found.eq_ignore_ascii_case(name.as_bytes()))
-            .map(|(_, argument)| argument.as_ref())
+            .map(|(_, argument)| argument.as_slice())
     }
 
     fn has(&self, name: &str) -> bool {
@@ -306,68 +316,55 @@ impl<'a> CacheControl<'a> {
     }
 }
 
-/// The members of a header that is a list, from all its lines.
-fn members(headers: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &[u8]> {
-    headers
-        .get_all(name)
-        .iter()
-        .flat_map(|line| split_list(line.as_bytes()))
-        .map(<[u8]>::trim_ascii)
-        .filter(|member| !member.is_empty())
+/// Splits off the directive that `line` begins with: its name, its argument
+/// and what follows. `None` when it begins with none.
+fn split_directive(line: &[u8]) -> Option<(&[u8], Vec<u8>, &[u8])> {
+    let (name, rest) = split_token(line)?;
+    let Some(rest) = rest.strip_prefix(b"=") else {
+        return Some((name, Vec::new(), rest));
+    };
+    let (argument, rest) = match rest.strip_prefix(b"\"") {
+        Some(quoted) => split_quoted(quoted)?,
+        None => {
+            let (token, rest) = split_token(rest)?;
+            (token.to_vec(), rest)
+        }
+    };
+    Some((name, argument, rest))
 }
 
-/// Splits a line at the commas outside its quoted strings. A line with a
-/// quote that nothing closes is split at every comma.
-fn split_list(line: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let end = line.iter().fold(Place::Token, |place, &b| place.after(b));
-    let is_closed = end == Place::Token;
-    let mut place = Place::Token;
-    line.split(move |&b| {
-        place = place.after(b);
-        b == b',' && (place == Place::Token || !is_closed)
-    })
+fn split_token(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = line.iter().position(|&b| !is_token_byte(b));
+    let (token, rest) = line.split_at(end.unwrap_or(line.len()));
+    (!token.is_empty()).then_some((token, rest))
 }
 
-/// Where in a list a byte is.
-#[derive(Clone, Copy, PartialEq)]
-enum Place {
-    Token,
-    Quoted,
-    Escaped,
-}
-
-impl Place {
-    fn after(self, byte: u8) -> Self {
-        match (self, byte) {
-            (Self::Token, b'"') | (Self::Escaped, _) => Self::Quoted,
-            (Self::Quoted, b'"') => Self::Token,
-            (Self::Quoted, b'\\') => Self::Escaped,
-            _ => self,
+/// Splits a quoted string, from after its opening quote, into what it holds
+/// and what follows it.
+fn split_quoted(line: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+    let mut content = Vec::new();
+    let mut rest = line.iter();
+    loop {
+        match rest.next()? {
+            b'"' => return Some((content, rest.as_slice())),
+            b'\\' => content.push(*rest.next()?),
+            &b => content.push(b),
         }
     }
 }
 
-/// What a quoted string holds. Anything else is given as it is.
-fn unquoted(argument: &[u8]) -> Cow<'_, [u8]> {
-    let Some(quoted) = argument
-        .strip_prefix(b"\"")
-        .and_then(|rest| rest.strip_suffix(b"\""))
-    else {
-        return argument.into();
-    };
-    let mut is_escape = false;
-    quoted
-        .iter()
-        .copied()
-        .filter(|&b| {
-            is_escape = b == b'\\' && !is_escape;
-            !is_escape
-        })
-        .collect()
-}
-
 fn is_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
+/// The members of a header that is a list of tokens, from all its lines.
+fn members(headers: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &[u8]> {
+    headers
+        .get_all(name)
+        .iter()
+        .flat_map(|line| line.as_bytes().split(|&b| b == b','))
+        .map(<[u8]>::trim_ascii)
+        .filter(|member| !member.is_empty())
 }
 
 /// A number of seconds, or zero when `digits` has anything but digits.
@@ -394,15 +391,17 @@ mod tests {
 
     use super::*;
 
-    /// The headers that `lines` have, each as `name: value`.
+    /// The headers that `lines` have, each as `name: value`. A character of
+    /// a value is one byte.
     fn headers(lines: &[&'static str]) -> HeaderMap {
         lines
             .iter()
             .map(|line| {
                 let (name, value) = line.split_once(':').expect("a line has a colon");
+                let value = value.trim_ascii().chars().map(|c| c as u8);
                 (
                     HeaderName::from_static(name),
-                    HeaderValue::from_static(value.trim_ascii()),
+                    HeaderValue::from_bytes(&value.collect::<Vec<_>>()).unwrap(),
                 )
             })
             .collect()
@@ -623,7 +622,6 @@ mod tests {
             (&["cache-control: private, max-age=60"], Private),
             (&["cache-control: PRIVATE, max-age=60"], Private),
             (&["cache-control: private=\"x-user\", max-age=60"], Private),
-            (&["cache-control: private =x, max-age=60"], Private),
             (&["cache-control: max-age=60", "set-cookie: a=b"], SetCookie),
             (&["cache-control: max-age=60", "set-cookie:"], SetCookie),
             (
@@ -798,7 +796,7 @@ mod tests {
                 [0, 0, 0, 0, 7 * DAY],
             ),
             (
-                &["cache-control: max-age=60, no-cache=\"x-user\"", etag],
+                &["cache-control: max-age=60, no-cache=\"set-cookie\"", etag],
                 [0, 0, 0, 0, 7 * DAY],
             ),
             (
@@ -1038,14 +1036,11 @@ mod tests {
                 [0, 60, 60 + MAX, 60, 60 + MAX],
             ),
             (&["cache-control: max-age", etag], zero),
-            (&["cache-control: max-age=", etag], zero),
             (&["cache-control: max-age=\"\"", etag], zero),
             (&["cache-control: max-age=-60", etag], zero),
             (&["cache-control: max-age=+60", etag], zero),
             (&["cache-control: max-age=60.5", etag], zero),
             (&["cache-control: max-age=60s", etag], zero),
-            (&["cache-control: max-age= 60", etag], zero),
-            (&["cache-control: max-age =60", etag], zero),
         ]);
     }
 
@@ -1060,6 +1055,17 @@ mod tests {
             ),
             (
                 &["cache-control: , max-age=60 ,, stale-while-revalidate=10,"],
+                expected,
+            ),
+            (
+                &["cache-control: max-age=60\t,\t\tstale-while-revalidate=10\t, ,\t"],
+                expected,
+            ),
+            (
+                &[
+                    "cache-control:",
+                    "cache-control: max-age=60,stale-while-revalidate=10",
+                ],
                 expected,
             ),
             (
@@ -1096,9 +1102,71 @@ mod tests {
                 [0, 0, 0, 0, 7 * DAY],
             ),
         ]);
-        check_not_stored(&[(
+        check_not_stored(&[
+            (
+                &["cache-control: max-age=60, x=\"a, b\", no-store"],
+                NotStoredReason::NoStore,
+            ),
+            (
+                &["cache-control: max-age=60, x=\"a\\\", b\", no-store"],
+                NotStoredReason::NoStore,
+            ),
+            (
+                &["cache-control: max-age=60, x=\"a\\\\\", no-store"],
+                NotStoredReason::NoStore,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_directive_that_is_not_known_changes_nothing() {
+        let expected = [0, 60, 60, 60, 60];
+        check_stored(&[
+            (&["cache-control: max-age=60, 'no-store'"], expected),
+            (&["cache-control: max-age=60, x"], expected),
+            (&["cache-control: max-age=60, x=no-store"], expected),
+            (&["cache-control: max-age=60, x=\"\u{e9}\""], expected),
+        ]);
+    }
+
+    #[test]
+    fn an_unreadable_cache_control_keeps_a_response_out() {
+        let lines: &[&[&str]] = &[
+            &["cache-control: max-age=60, x=5\", private, y=6\""],
+            &["cache-control: max-age=60, x=a\", no-store, y=b\""],
+            &["cache-control: max-age=60, \", no-store, \""],
             &["cache-control: max-age=60, x=\"a, no-store"],
-            NotStoredReason::NoStore,
-        )]);
+            &[
+                "cache-control: max-age=60, x=\"a",
+                "cache-control: b\", no-store, y=\"c",
+            ],
+            &["cache-control: public; no-store, max-age=60"],
+            &["cache-control: public no-store, max-age=60"],
+            &["cache-control: public private, max-age=60"],
+            &["cache-control: max-age=60, \"no-store\""],
+            &["cache-control: max-age=60, =no-store"],
+            &["cache-control: max-age=60, \u{a0}no-store"],
+            &["cache-control: max-age\"60\""],
+            &["cache-control: max-age=\"60\\\""],
+            &["cache-control: max-age=\"60"],
+            &["cache-control: max-age=\"60\"0"],
+            &["cache-control: max-age=\"60\" 0"],
+            &["cache-control: max-age=60 0"],
+            &["cache-control: max-age=60=0"],
+            &["cache-control: max-age="],
+            &["cache-control: max-age= 60"],
+            &["cache-control: max-age =60"],
+            &["cache-control: private =x, max-age=60"],
+            &["cache-control: no-store, x="],
+            &["cache-control: max-age=60", "cache-control: x="],
+            &[
+                "cache-control: x=",
+                "expires: Wed, 15 Nov 2023 22:13:20 GMT",
+                "etag: \"a\"",
+            ],
+        ];
+        for &lines in lines {
+            check_not_stored(&[(lines, NotStoredReason::UnreadableCacheControl)]);
+        }
     }
 }
