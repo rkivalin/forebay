@@ -56,10 +56,22 @@ path = "/pub/"
 upstream = "192.0.2.11:8080"
 ```
 
-forebay makes the directory if there is none. Its files are under `objects/`
-and `tmp/` there, and at a start it removes every other file that it finds
-under these two. The first route that matches takes a request, and a request
-that no route takes gets a 404. §4 of the design has the rest.
+forebay makes the directory if there is none, and writes a file `forebay`
+into it, which marks it as a cache. Its other files are under `objects/` and
+`tmp/` there. A start removes everything under `tmp/`, and every file under
+`objects/` that is not an object or is one past its keep time.
+
+So that a wrong `dir` costs no other program its files, forebay does not
+start on a directory that has anything in it and no file `forebay`, and
+leaves it as it is. When it is the right one, such as a file system of its
+own with a `lost+found`, write an empty file into it:
+
+```sh
+touch /var/cache/forebay/forebay
+```
+
+The first route that matches takes a request, and a request that no route
+takes gets a 404. §4 of the design has the rest.
 
 With that in `forebay.toml`, and an origin of yours as the upstream:
 

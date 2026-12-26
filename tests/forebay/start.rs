@@ -3,7 +3,7 @@ use std::{fs, net::SocketAddr};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
-use crate::{TestClock, try_start};
+use crate::{TestClock, files, try_start};
 
 const ROUTE: &str = r#"route = [{ upstream = "192.0.2.10:8080" }]"#;
 
@@ -17,7 +17,7 @@ async fn a_store_that_cannot_be_opened_is_an_error_of_the_start() {
     let listen = taken.local_addr().unwrap();
     let started = try_start(listen, &cache, &TestClock::new(), ROUTE).await;
     let error = started.err().expect("the start fails").to_string();
-    let expected = format!("cannot make {}/objects: ", cache.display());
+    let expected = format!("cannot make {}: ", cache.display());
     assert!(error.starts_with(&expected), "{error}");
 }
 
@@ -30,4 +30,23 @@ async fn an_address_that_is_taken_is_an_error_of_the_start() {
     let error = started.err().expect("the start fails").to_string();
     let expected = format!("cannot listen on {listen}: ");
     assert!(error.starts_with(&expected), "{error}");
+}
+
+#[tokio::test]
+async fn a_directory_of_another_program_is_an_error_of_the_start() {
+    let dir = TempDir::new().unwrap();
+    let tmp = dir.path().join("tmp");
+    fs::create_dir(&tmp).unwrap();
+    fs::write(tmp.join("file"), "of somebody else").unwrap();
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let started = try_start(listen, dir.path(), &TestClock::new(), ROUTE).await;
+    let error = started.err().expect("the start fails").to_string();
+    let expected = format!(
+        "cannot use {}: it is not empty and has no file forebay, which marks a cache. \
+         If it is the right directory, write an empty file forebay into it",
+        dir.path().display()
+    );
+    assert_eq!(error, expected);
+    assert_eq!(files(dir.path()), [dir.path().join("tmp")]);
+    assert_eq!(files(&tmp), [tmp.join("file")]);
 }

@@ -1,4 +1,4 @@
-//! The object files.
+//! The cache directory and the object files in it.
 
 use std::{
     array,
@@ -53,6 +53,13 @@ const MAX_META_LENGTH: usize = 1 << 20;
 /// The most that a reader gives at once.
 const MAX_PART_LENGTH: u64 = 64 << 10;
 
+/// The file that marks a directory as a cache of forebay.
+const MARK: &str = "forebay";
+
+/// What is written into the mark, for a person who finds it.
+const MARK_TEXT: &str =
+    "This is a cache of forebay, which removes what it does not know under objects and tmp.\n";
+
 /// What an object is but for its body.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Head {
@@ -74,6 +81,10 @@ pub struct Store {
 impl Store {
     /// Opens the store in `dir`, and makes the directory if there is none.
     ///
+    /// The file `forebay` marks the directory. It is written into one that is
+    /// empty. One that has anything else and no such file is refused, with an
+    /// error, and stays as it was.
+    ///
     /// It reads the head of every object, and removes what an earlier
     /// forebay did not finish, every file that is not an object of this
     /// version of the format, and the objects that are past their keep time
@@ -81,6 +92,7 @@ impl Store {
     /// logged and left alone, and is not in the store. At the end it logs
     /// what it found. It blocks until all of this is done.
     pub fn open(dir: &Path, now: SystemTime) -> io::Result<Self> {
+        check_mark(dir)?;
         let files = Files {
             objects: dir.join("objects"),
             tmp: dir.join("tmp"),
@@ -704,6 +716,24 @@ fn time(nanoseconds: i128) -> Option<SystemTime> {
     }
 }
 
+/// Makes `dir` if there is none, and marks it if nothing is in it. The error
+/// for one that has something and no mark says what to do about it.
+fn check_mark(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir).map_err(|error| about("make", dir, error))?;
+    let mark = dir.join(MARK);
+    let entries = list(dir)?;
+    if entries.is_empty() {
+        return fs::write(&mark, MARK_TEXT).map_err(|error| about("write", &mark, error));
+    }
+    let is_mark = |(path, file_type): &(PathBuf, FileType)| *path == mark && file_type.is_file();
+    if !entries.iter().any(is_mark) {
+        let why = "it is not empty and has no file forebay, which marks a cache. \
+                   If it is the right directory, write an empty file forebay into it";
+        return Err(about("use", dir, io::Error::other(why)));
+    }
+    Ok(())
+}
+
 fn list(dir: &Path) -> io::Result<Vec<(PathBuf, FileType)>> {
     fs::read_dir(dir)
         .and_then(|entries| {
@@ -752,7 +782,7 @@ async fn blocking<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::BTreeSet,
+        collections::{BTreeMap, BTreeSet},
         future::ready,
         os::unix::fs::symlink,
         pin::pin,
@@ -801,7 +831,7 @@ mod tests {
         store.files.path(id(key.as_str().as_bytes()))
     }
 
-    /// The paths of the files under `dir`, relative to it.
+    /// The paths of the files under `dir`, relative to it, without its mark.
     fn files_in(dir: &Path) -> BTreeSet<String> {
         let mut files = BTreeSet::new();
         let mut dirs = vec![dir.to_owned()];
@@ -809,13 +839,29 @@ mod tests {
             for (path, file_type) in list(&next).unwrap() {
                 if file_type.is_dir() {
                     dirs.push(path);
-                } else {
+                } else if path != dir.join(MARK) {
                     let path = path.strip_prefix(dir).unwrap();
                     files.insert(path.to_str().unwrap().to_owned());
                 }
             }
         }
         files
+    }
+
+    /// Everything under `dir`: the content of each file, and `None` for a
+    /// directory.
+    fn tree(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut tree = BTreeMap::new();
+        for (path, file_type) in list(dir).unwrap() {
+            if file_type.is_dir() {
+                tree.extend(self::tree(&path));
+                tree.insert(path, None);
+            } else {
+                let content = fs::read(&path).unwrap();
+                tree.insert(path, Some(content));
+            }
+        }
+        tree
     }
 
     /// What `future` gives. The test fails when that takes a minute, which
@@ -1443,6 +1489,68 @@ mod tests {
         };
         let start = format!("cannot make {}: ", cache.join("tmp").display());
         assert!(error.to_string().starts_with(&start), "{error}");
+    }
+
+    #[test]
+    fn a_start_marks_a_directory_that_it_makes_or_finds_empty() {
+        let dir = TempDir::new().unwrap();
+        let empty = dir.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        for cache in [dir.path().join("a/b"), empty] {
+            for _ in 0..2 {
+                let store = Store::open(&cache, *NOW).unwrap();
+                assert_eq!(store.files.index.size(), 0);
+                let expected = BTreeMap::from([
+                    (cache.join("forebay"), Some(MARK_TEXT.into())),
+                    (cache.join("objects"), None),
+                    (cache.join("tmp"), None),
+                ]);
+                assert_eq!(tree(&cache), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_directory_with_something_and_no_mark_is_refused_and_stays_as_it_was() {
+        for (dirs, file) in [
+            (vec!["lost+found"], None),
+            (vec![], Some("file")),
+            (vec!["objects/00"], Some("objects/00/file")),
+            (vec!["objects", "tmp"], Some("tmp/file")),
+            (vec!["forebay"], Some("forebay/file")),
+        ] {
+            let dir = TempDir::new().unwrap();
+            for name in &dirs {
+                fs::create_dir_all(dir.path().join(name)).unwrap();
+            }
+            if let Some(name) = file {
+                fs::write(dir.path().join(name), "of somebody else").unwrap();
+            }
+            let before = tree(dir.path());
+            let Err(error) = Store::open(dir.path(), *NOW) else {
+                panic!("the store opens with {dirs:?} and {file:?}");
+            };
+            let expected = format!(
+                "cannot use {}: it is not empty and has no file forebay, which marks a cache. \
+                 If it is the right directory, write an empty file forebay into it",
+                dir.path().display()
+            );
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(tree(dir.path()), before);
+        }
+    }
+
+    #[test]
+    fn a_start_takes_a_directory_with_the_mark_whatever_else_is_in_it() {
+        let dir = TempDir::new().unwrap();
+        let path = |name| dir.path().join(name);
+        fs::write(path("forebay"), "").unwrap();
+        fs::create_dir(path("lost+found")).unwrap();
+        fs::write(path("file"), "of somebody else").unwrap();
+        let mut expected = tree(dir.path());
+        open(&dir);
+        expected.extend([(path("objects"), None), (path("tmp"), None)]);
+        assert_eq!(tree(dir.path()), expected);
     }
 
     #[test]
