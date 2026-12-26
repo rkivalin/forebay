@@ -49,8 +49,8 @@ async fn a_directory_of_another_program_is_an_error_of_the_start() {
     let started = try_start(listen, dir.path(), &TestClock::new(), ROUTE).await;
     let error = started.err().expect("the start fails").to_string();
     let expected = format!(
-        "cannot use {}: it is not empty and has no file forebay, which marks a cache. \
-         If it is the right directory, write an empty file forebay into it",
+        "cannot use {}: it is not empty and has no file forebay_marker, which marks a \
+         cache. If it is the right directory, write an empty file forebay_marker into it",
         dir.path().display()
     );
     assert_eq!(error, expected);

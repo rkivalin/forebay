@@ -121,12 +121,13 @@ upstream = "192.0.2.11:8080"
   response 60 seconds to arrive, counted from when the body of the
   request last moved, and a body may stand still for 60 seconds. These
   are fixed.
-- forebay makes `dir` when it is not there, and writes a file `forebay`
-  into a directory that it made or found empty. It does not start on a
-  directory that has anything in it and no such file: a start removes
-  what it finds there and does not know (§8), and a wrong `dir` must not
-  cost another program its files. It holds a lock on the file while it
-  runs, so a second forebay does not start on the same directory.
+- forebay makes `dir` when it is not there, and writes a file
+  `forebay_marker` into a directory that it made or found empty. It does
+  not start on a directory that has anything in it and no such file: a
+  start removes what it finds there and does not know (§8), and a wrong
+  `dir` must not cost another program its files. It holds a lock on the
+  file while it runs, so a second forebay does not start on the same
+  directory.
 - `size` bounds the sum of the sizes of the object files, and has no
   default. 1 GB is 1000000000 bytes, and `GiB` is accepted too.
 - Without `[purge]` nothing can be purged. The token is what the file
@@ -283,7 +284,7 @@ on how long a request waits for a fetch.
 ## 8. The store
 
 ```
-<dir>/forebay                     what marks the directory, and its lock
+<dir>/forebay_marker              what marks the directory, and its lock
 <dir>/objects/<2 hex>/<32 hex>    an object
 <dir>/tmp/<random>                a file that is being written
 ```
@@ -319,14 +320,14 @@ when it was born, its four times and when it was last used. A hit reads
 the head and the body from the file, and compares the key in the meta with
 its own: on a difference the object is treated as absent.
 
-At start forebay finds the file `forebay` or writes it, and takes the
-lock on it (§4), before it changes anything else. A directory that it may
-not use, or that another forebay holds, is left as it was. Then it empties
-`tmp/`, reads the header and the meta of every file under `objects/` and
-fills the index. It removes a file that is not an object, one of another
-version, one whose length is not what its header says and one past its
-keep time. A file that the system does not let it read stays, and is
-logged. It listens when that is done.
+At start forebay finds the file `forebay_marker` or writes it, and takes
+the lock on it (§4), before it changes anything else. A directory that
+it may not use, or that another forebay holds, is left as it was. Then
+it empties `tmp/`, reads the header and the meta of every file under
+`objects/` and fills the index. It removes a file that is not an object,
+one of another version, one whose length is not what its header says and
+one past its keep time. A file that the system does not let it read
+stays, and is logged. It listens when that is done.
 
 When the files together pass `size`, forebay removes objects until they
 are at nine tenths of it: first those past their keep time, then the ones

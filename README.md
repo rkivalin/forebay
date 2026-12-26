@@ -56,18 +56,19 @@ path = "/pub/"
 upstream = "192.0.2.11:8080"
 ```
 
-forebay makes the directory if there is none, and writes a file `forebay`
-into it, which marks it as a cache. Its other files are under `objects/` and
-`tmp/` there. A start removes everything under `tmp/`, and every file under
-`objects/` that is not an object or is one past its keep time.
+forebay makes the directory if there is none, and writes a file
+`forebay_marker` into it, which marks it as a cache. Its other files are
+under `objects/` and `tmp/` there. A start removes everything under `tmp/`,
+and every file under `objects/` that is not an object or is one past its
+keep time.
 
 So that a wrong `dir` costs no other program its files, forebay does not
-start on a directory that has anything in it and no file `forebay`, and
-leaves it as it is. When it is the right one, such as a file system of its
-own with a `lost+found`, write an empty file into it:
+start on a directory that has anything in it and no file `forebay_marker`,
+and leaves it as it is. When it is the right one, such as a file system of
+its own with a `lost+found`, write an empty file into it:
 
 ```sh
-touch /var/cache/forebay/forebay
+touch /var/cache/forebay/forebay_marker
 ```
 
 forebay holds a lock on that file while it runs, so a second one does not

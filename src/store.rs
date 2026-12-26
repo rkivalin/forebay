@@ -55,7 +55,7 @@ const MAX_PART_LENGTH: u64 = 64 << 10;
 
 /// The file that marks a directory as a cache of forebay. A store holds the
 /// lock on it as long as it is open.
-const MARK: &str = "forebay";
+const MARK: &str = "forebay_marker";
 
 /// What is written into the mark, for a person who finds it.
 const MARK_TEXT: &str =
@@ -86,9 +86,10 @@ pub struct Store {
 impl Store {
     /// Opens the store in `dir`, and makes the directory if there is none.
     ///
-    /// The file `forebay` marks the directory. It is written into one that is
-    /// empty. One that has anything else and no such file is refused, with an
-    /// error, and stays as it was. So is one where another store is open.
+    /// The file `forebay_marker` marks the directory. It is written into one
+    /// that is empty. One that has anything else and no such file is refused,
+    /// with an error, and stays as it was. So is one where another store is
+    /// open.
     ///
     /// It reads the head of every object, and removes what an earlier
     /// forebay did not finish, every file that is not an object of this
@@ -808,8 +809,8 @@ fn lock(dir: &Path) -> io::Result<File> {
         .iter()
         .any(|(path, file_type)| *path == mark && file_type.is_file())
     {
-        let why = "it is not empty and has no file forebay, which marks a cache. \
-                   If it is the right directory, write an empty file forebay into it";
+        let why = "it is not empty and has no file forebay_marker, which marks a cache. \
+                   If it is the right directory, write an empty file forebay_marker into it";
         return Err(about("use", dir, io::Error::other(why)));
     }
     let file = File::open(&mark).map_err(|error| about("open", &mark, error))?;
@@ -1601,7 +1602,7 @@ mod tests {
                 let store = Store::open(&cache, *NOW).unwrap();
                 assert_eq!(store.files.index.size(), 0);
                 let expected = BTreeMap::from([
-                    (cache.join("forebay"), Some(MARK_TEXT.into())),
+                    (cache.join("forebay_marker"), Some(MARK_TEXT.into())),
                     (cache.join("objects"), None),
                     (cache.join("tmp"), None),
                 ]);
@@ -1620,8 +1621,9 @@ mod tests {
             (vec![], Some("file"), None),
             (vec!["objects/00"], Some("objects/00/file"), None),
             (vec!["objects", "tmp"], Some("tmp/file"), None),
-            (vec!["forebay"], Some("forebay/file"), None),
-            (vec![], None, Some("forebay")),
+            (vec![], Some("forebay"), None),
+            (vec!["forebay_marker"], Some("forebay_marker/file"), None),
+            (vec![], None, Some("forebay_marker")),
         ] {
             let dir = TempDir::new().unwrap();
             for name in &dirs {
@@ -1638,8 +1640,8 @@ mod tests {
                 panic!("the store opens with {dirs:?}, {file:?} and a link {link:?}");
             };
             let expected = format!(
-                "cannot use {}: it is not empty and has no file forebay, which marks a cache. \
-                 If it is the right directory, write an empty file forebay into it",
+                "cannot use {}: it is not empty and has no file forebay_marker, which marks a \
+                 cache. If it is the right directory, write an empty file forebay_marker into it",
                 dir.path().display()
             );
             assert_eq!(error.to_string(), expected);
@@ -1651,7 +1653,7 @@ mod tests {
     fn a_start_takes_a_directory_with_the_mark_whatever_else_is_in_it() {
         let dir = TempDir::new().unwrap();
         let path = |name| dir.path().join(name);
-        fs::write(path("forebay"), "").unwrap();
+        fs::write(path("forebay_marker"), "").unwrap();
         fs::create_dir(path("lost+found")).unwrap();
         fs::write(path("file"), "of somebody else").unwrap();
         let mut expected = tree(dir.path());
