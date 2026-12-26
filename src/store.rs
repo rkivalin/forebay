@@ -839,13 +839,17 @@ fn about(action: &str, path: &Path, error: io::Error) -> io::Error {
     )
 }
 
-/// Says whether a file was removed, and logs why it was not.
+/// Says whether a file was removed, and logs why it was not. One that was
+/// gone already is not worth a line.
 fn log_if_left(path: &Path, removed: io::Result<()>) -> bool {
-    if let Err(error) = removed {
-        tracing::warn!("{}", about("remove", path, error));
-        return false;
+    match removed {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            tracing::warn!("{}", about("remove", path, error));
+            false
+        }
     }
-    true
 }
 
 /// Has `work` done in a thread where it may block, and does not wait for it.

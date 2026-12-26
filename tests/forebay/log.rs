@@ -9,14 +9,15 @@ use std::{
 
 use forebay::{
     policy::{Key, Times},
-    store::{Head, Store},
+    store::{Head, Store, Writer},
 };
 use hyper::{HeaderMap, Method, Response, StatusCode, header::HOST};
 use tempfile::TempDir;
+use tokio::runtime::Runtime;
 
 use crate::{
     client::{Client, status_and_text},
-    exchange, fresh, get, head, object_files,
+    exchange, files, fresh, get, head, object_files,
     origin::Origin,
     passed, start, start_for, whole,
 };
@@ -138,8 +139,8 @@ async fn a_line_says_whether_an_object_answered() {
     }
 }
 
-/// Stores an object with this path in its key and no body.
-async fn store_object(store: &Store, path: &str, now: SystemTime) {
+/// Starts to write an object with this path in its key.
+async fn write_object(store: &Store, path: &str, now: SystemTime) -> Writer {
     let later = now + Duration::from_secs(1);
     let head = Head {
         times: Times {
@@ -153,7 +154,12 @@ async fn store_object(store: &Store, path: &str, now: SystemTime) {
         headers: HeaderMap::new(),
     };
     let key = Key::new("www.example.com", path);
-    let writer = store.write(&key, head).await.unwrap();
+    store.write(&key, head).await.unwrap()
+}
+
+/// Stores an object with this path in its key and no body.
+async fn store_object(store: &Store, path: &str, now: SystemTime) {
+    let writer = write_object(store, path, now).await;
     writer.end(now).await.unwrap();
 }
 
@@ -218,5 +224,29 @@ async fn a_start_says_what_it_found() {
     assert_eq!(lines.len(), expected.len(), "{lines:#?}");
     for (line, expected) in lines.iter().zip(&expected) {
         assert!(line.ends_with(expected), "{expected} is not in {line}");
+    }
+}
+
+#[test]
+fn an_unfinished_file_that_is_gone_already_is_no_warning() {
+    collect();
+    let dir = TempDir::new().unwrap();
+    let tmp = dir.path().join("tmp");
+    let now = SystemTime::now();
+    let store = Store::open(dir.path(), now).unwrap();
+    for is_gone in [true, false] {
+        let runtime = Runtime::new().unwrap();
+        let writer = runtime.block_on(write_object(&store, "/", now));
+        // Without a runtime the writer removes its file in this thread.
+        drop(runtime);
+        let file = files(&tmp).remove(0);
+        fs::remove_file(&file).unwrap();
+        if !is_gone {
+            fs::create_dir(&file).unwrap();
+        }
+        drop(writer);
+        let expected = format!("cannot remove {}: ", file.display());
+        let is_logged = lines().iter().any(|line| line.contains(&expected));
+        assert_eq!(is_logged, !is_gone, "{:#?}", lines());
     }
 }
