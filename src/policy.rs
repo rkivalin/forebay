@@ -378,9 +378,23 @@ fn seconds(digits: &[u8]) -> Duration {
     Duration::from_secs(number)
 }
 
-/// The date that a header holds, or `None` when it holds none.
+/// The date that a header holds, in any case, or `None` when it holds none.
 fn http_date(headers: &HeaderMap, name: HeaderName) -> Option<SystemTime> {
-    httpdate::parse_http_date(headers.get(name)?.to_str().ok()?).ok()
+    let value = headers.get(name)?.to_str().ok()?;
+    let mut is_in_word = false;
+    let capitalized: String = value
+        .chars()
+        .map(|c| {
+            let is_first = !is_in_word;
+            is_in_word = c.is_ascii_alphabetic();
+            if is_first {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    httpdate::parse_http_date(&capitalized.replace("Gmt", "GMT")).ok()
 }
 
 #[cfg(test)]
@@ -876,6 +890,24 @@ mod tests {
                 ],
                 expected,
             ),
+        ]);
+    }
+
+    #[test]
+    fn a_date_has_no_case() {
+        let max_age = "cache-control: max-age=100";
+        let born = [-10, 90, 90, 90, 90];
+        let fresh = [0, 60, 60, 60, 60];
+        check_stored(&[
+            (&[max_age, "date: tue, 14 nov 2023 22:13:10 gmt"], born),
+            (&[max_age, "date: TUE, 14 NOV 2023 22:13:10 GMT"], born),
+            (&[max_age, "date: tuesday, 14-nov-23 22:13:10 gmt"], born),
+            (&[max_age, "date: TUESDAY, 14-NOV-23 22:13:10 GMT"], born),
+            (&[max_age, "date: tue nov 14 22:13:10 2023"], born),
+            (&[max_age, "date: TUE NOV 14 22:13:10 2023"], born),
+            (&["expires: tue, 14 nov 2023 22:14:20 gmt"], fresh),
+            (&["expires: tuesday, 14-nov-23 22:14:20 gmt"], fresh),
+            (&["expires: tue nov 14 22:14:20 2023"], fresh),
         ]);
     }
 
