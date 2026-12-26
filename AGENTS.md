@@ -1,0 +1,96 @@
+# AGENTS.md
+
+## Project
+
+forebay is a caching reverse proxy. It stands between a front proxy, which
+terminates TLS, and the origins. It stores responses on disk as the
+origin's headers allow, serves them from there, and keeps them across a
+restart.
+
+It is a prototype: a single Rust binary on tokio and hyper. `doc/design.md`
+has the design and the milestones: read the relevant section before
+changing behavior, and change it in the same commit when a decision
+changes. A decision that it marks as open, or one that changes what it
+says, is the operator's to make.
+
+Its §13 is a list of ideas, not of decisions. Nothing from it is built
+before its design is written into the sections above it.
+
+Where the design is silent, RFC 9110, RFC 9111, RFC 5861 and RFC 9211 say
+what forebay does with a request and a response. Where the design departs
+from them, it says so, and the design holds.
+
+## Layout
+
+- `doc/design.md` is the design.
+- The code is one crate, with the modules of §3 of the design. Each gets a
+  line here when it exists, and so does every file that a change adds
+  outside them.
+
+## Build and test
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+- A test waits for nothing: it moves the clock that forebay was handed
+  (§3 of the design) and tokio's paused time.
+- A test reaches no network but the loopback, and an origin in a test is a
+  server that the test starts and scripts.
+
+## Names
+
+forebay is public, and anyone runs it on their own infrastructure. Nothing
+from a real deployment or from another project may appear in code, tests,
+examples, docs, comments or commit messages: no hostnames, domains,
+addresses, account or organization names, internal tools or private issue
+trackers. Use the domains reserved for examples, such as `example.com`,
+addresses of the ranges reserved for documentation, such as `192.0.2.10`,
+and made-up names instead.
+
+The names below are the exception: they are the project's own and public
+on purpose. Only the names listed are public: another repository of the
+same account is not.
+
+- `Roman Kivalin <roman@kivalin.dev>`, the maintainer, in the metadata of
+  the package and in `LICENSE`.
+- `rkivalin`, the maintainer's account on GitHub, and its repository
+  `github.com/rkivalin/forebay`.
+
+## Code
+
+- Rust edition 2024 with the default `rustfmt` style. The three commands
+  above pass before a commit.
+- Use the terms of `doc/design.md` §2 in names and docs: upstream, object,
+  key, fresh, stale, validator, revalidation, fetch, pass, hit, miss.
+- Use American English in names, comments, docs and commit messages:
+  `behavior`, `serialize`, `canceled`.
+- Show sizes in SI units: 1 kB = 1000 bytes, 1 MB = 1000000 bytes. Write a
+  power of 1024 with a binary prefix, as in `16MiB`, and never label it kB,
+  MB or GB.
+- Avoid code comments unless absolutely necessary. Where code exists only
+  because of another program, such as a client or a front proxy that
+  depends on it, name that program in a comment.
+- Prefer documentation comments on public functions, types and constants.
+  They describe the current state only (no history) and what the item does
+  and how to use it, not how it is implemented.
+
+## Commits
+
+Conventional commits: `type(scope): summary`, e.g.
+`feat(store): remove the files of another version at start`,
+`fix(policy): count a lifetime below zero as zero`.
+
+- `type` is one of `feat`, `fix`, `docs`, `refactor`, `perf`, `test`,
+  `build`, `ci`, `chore`.
+- `scope` is the module touched: `config`, `server`, `route`, `policy`,
+  `store`, `index`, `fetch`, `handler`. Reuse the scopes already in
+  `git log`, and leave the scope out when a change spans several.
+- The summary is imperative, starts in lower case, has no final period and
+  keeps the whole line within 72 characters. It says what the commit does,
+  not how.
+- Add a brief body only for what would be hard to understand from the
+  diff. It doesn't retell the diff or the history of the change.
+- No `Co-Authored-By` or other attribution footer.

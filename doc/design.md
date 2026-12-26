@@ -1,0 +1,429 @@
+# Design
+
+forebay is a caching reverse proxy. It stands between a front proxy,
+which terminates TLS, and the origins. It stores responses on disk as the
+origin's headers allow, serves them from there, and keeps them across a
+restart.
+
+A forebay is the pool at the intake of a mill or a turbine: water held
+ready, close to where it is used.
+
+§3 to §11 describe the prototype, and §12 splits it into milestones. §13
+lists what may come later: those are ideas, not decisions, and each is
+designed when its turn comes. A paragraph marked **Open** is not decided.
+Everything else is, and a change to it is made here first.
+
+## 1. Goals
+
+- A stored response survives a restart and a crash of forebay, and an
+  upgrade that keeps the format of its files.
+- The origin's headers decide what is stored and for how long, by RFC 9111
+  and RFC 5861. A configuration that names a listener, a directory with
+  its size and an upstream is complete.
+- A client does not wait for the origin where the headers allow a stored
+  response, a stale one included, and an origin that fails does not take
+  away what the cache may still serve.
+- Many requests for one missing object cost the origin one request.
+- The path of a hit stays short. The prototype is not tuned, but it makes
+  no choice that tuning would have to undo.
+
+The prototype speaks plain HTTP/1.1 to a front proxy that it trusts. It
+does not terminate TLS, and it is not for a listener that the internet
+reaches.
+
+## 2. Terms
+
+- The **upstream** of a route is the origin that it sends requests to.
+- An **object** is a stored response. Its **key** is what a request must
+  share with it to be answered by it.
+- An object is **fresh** until a time that its headers give, and **stale**
+  after it.
+- A **validator** is the `ETag` or `Last-Modified` of an object. A
+  **revalidation** asks the upstream whether the object still stands, and
+  a 304 says that it does.
+- A **fetch** is a request to the upstream whose response may be stored.
+- A **pass** is a request that goes to the upstream and back with no part
+  of the cache involved.
+- A **hit** is answered from an object, and a **miss** has none to be
+  answered from.
+
+## 3. Architecture
+
+One binary and one crate: tokio, hyper 1 with hyper-util for the server
+and for the client to the upstream, serde with toml, clap, tracing.
+
+```
+config    the TOML file
+server    the listener, the hyper service, what is known of a connection
+route     which route a request takes
+policy    the rules of RFC 9111 as functions: no I/O, the time is an argument
+store     the object files
+index     what is stored, in memory: times, sizes, eviction
+fetch     requests to the upstream, one per key at a time
+handler   one request, from the route to the response
+```
+
+Two rules shape the rest.
+
+**A client reads a cacheable response from the store, never from the
+upstream connection.** A fetch is a task of its own. It writes a file, and
+every client that wants the object follows the file as it grows, the first
+as much as the tenth. So a miss, a miss that joins another and a
+revalidation in the background are one path. The only other path is the
+pass, which a response that may not be stored takes too (§7).
+
+**A decision is a value.** The rules are functions of `policy`, and
+`handler` and `fetch` act on what they return. Two of them are the ones
+that a setting of a route, and later a script, will change. One takes a
+request and says whether it is looked up or passed, and under what key.
+The other takes a request and a response and says whether the response is
+stored, when it was born and the four times of §6. The rest say what an
+object is at a given time, whether a client's conditions match it, and
+what a response means to a fetch. A setting or a script changes a decision
+and never the code that acts on it.
+
+The time comes from a clock that is handed in. A test moves it by a month
+without waiting.
+
+`server` gives `handler` a request and what it knows of the connection:
+the peer's address and whether the listener is trusted. Another kind of
+listener would give the same.
+
+## 4. Configuration
+
+```toml
+listen = "127.0.0.1:6081"
+
+[cache]
+dir = "/var/cache/forebay"
+size = "5GB"
+
+[purge]
+token_file = "/etc/forebay/purge-token"
+
+[[route]]
+host = "www.example.com"
+upstream = "192.0.2.10:8080"
+
+[[route]]
+host = "files.example.com"
+path = "/pub/"
+upstream = "192.0.2.11:8080"
+```
+
+- A route matches on `host`, compared whole, without a port and without
+  regard to case, on `path` as a prefix, or on both. A route with neither
+  takes every request. The first route in the file that matches takes the
+  request, and a request that no route takes gets a 404.
+- An upstream is one address, spoken to in plain HTTP/1.1 over connections
+  that are kept and reused. A name is resolved when a connection is made.
+- A connection to the upstream has 5 seconds to open, the head of a
+  response 60 seconds to arrive, and a body may stand still for 60
+  seconds. These are fixed.
+- `size` bounds the sum of the sizes of the object files, and has no
+  default. 1 GB is 1000000000 bytes, and `GiB` is accepted too.
+- Without `[purge]` nothing can be purged. The token is what the file
+  holds, without a newline at its end.
+- The file is read at start. A change needs a restart, which keeps the
+  cache.
+
+## 5. A request
+
+1. The route is found.
+2. A `PURGE` is handled by §9.
+3. The request is passed when its method is not GET or HEAD, when it has
+   an `Authorization` header, or when it has a body. A pass streams both
+   bodies and stores nothing.
+4. The key is the host in lower case, with its port if it has one, the
+   path and the query, as they came. A HEAD has the key of the GET.
+5. The index is asked for the object, and its times decide:
+
+   | The object is | The client gets | A fetch |
+   | --- | --- | --- |
+   | fresh | the object | none |
+   | stale, and may be served while it is revalidated | the object | one, in the background, unless one runs |
+   | stale otherwise, or absent | what the fetch gives (§7) | the one that runs, or a new one |
+
+   A HEAD for an absent object is passed and starts no fetch.
+
+An object is sent with its stored status and headers, with an `Age` that
+is computed and a `Cache-Status` (§10). A stored 200 answers a client's
+`If-None-Match`, and without one its `If-Modified-Since`, with a 304 when
+they match, also while the object is still being written. A HEAD gets no
+body, whatever answers it. For an object a `Range` is not honored: the
+client gets the whole response, as RFC 9110 allows. A pass sends a `Range`
+on.
+
+In both directions forebay removes the headers of the connection:
+`Connection` and what it names, `Keep-Alive`, `TE`, `Trailer`,
+`Transfer-Encoding`, `Upgrade`, `Proxy-Connection`, `Proxy-Authenticate`
+and `Proxy-Authorization`. So it carries no WebSocket. Every other header
+of the front proxy goes to the upstream as it came, `X-Forwarded-For`
+among them.
+
+A client's `Cache-Control` and `Pragma` change nothing: a reload does not
+reach the origin.
+
+The prototype leaves out two things that the RFCs require: it adds no
+`Via`, and a request that is passed, such as a POST, leaves the object of
+its URL as it is.
+
+## 6. What is stored, and for how long
+
+A fetch sends a GET with the headers of the request that started it, but
+without the client's conditions and `Range`, and with `Accept-Encoding:
+identity`. A revalidation adds `If-None-Match` and `If-Modified-Since`
+from the object's validators.
+
+A response is stored when all of this holds:
+
+- Its status is 200, 301, 308, 404 or 410.
+- Its `Cache-Control` has neither `no-store` nor `private`.
+- It has no `Set-Cookie`.
+- It has no `Content-Encoding`, and no `Vary` other than
+  `Accept-Encoding`.
+- It says how long it is fresh, with `s-maxage`, `max-age` or `Expires`,
+  or it says `no-cache`. A response that says none of these is not stored:
+  forebay does not guess a lifetime.
+- It could be used again: it is fresh for some time, or may be served
+  stale for some time, or has a validator.
+
+A stored object has a time when it was **born**: when its head arrived,
+less the age it already had by RFC 9111 §4.2.3. Its `Age` is the time
+since then. It has four more times:
+
+| Time | Until then | From |
+| --- | --- | --- |
+| fresh | it is served as it is | born + `s-maxage`, else `max-age`, else `Expires` − `Date`; born itself with `no-cache` |
+| while-revalidate | it is served stale, and revalidated in the background | fresh + `stale-while-revalidate` |
+| if-error | it is served stale when a fetch fails | fresh + `stale-if-error` |
+| keep | its file stays, so that it can be revalidated | the later of the two before, plus 7 days if it has a validator |
+
+A lifetime below zero counts as zero. The two middle times do not depend
+on each other, and neither is before the fresh time.
+
+`must-revalidate`, `proxy-revalidate`, `s-maxage` and `no-cache` forbid a
+stale response, so with any of them the two middle times are the fresh
+time. Without `stale-while-revalidate` or `stale-if-error` there is no
+such span either: forebay serves stale only where the origin said so.
+
+## 7. The fetch
+
+At most one fetch runs for a key. A request that needs one joins the one
+that runs or starts one, and waits for what it gives. A fetch outlives the
+request that started it: a client that goes away stops nothing.
+
+When the head of the response has arrived, the fetch is one of these:
+
+- **Stored.** The response may be stored. Its head is written to a
+  temporary file and the body follows as it arrives. Everyone who waits
+  reads that file as it grows (§8). At the end the file becomes the
+  object, in place of the one before.
+- **Refreshed.** A 304 answered a revalidation. Its headers are laid over
+  the object's own, except those that describe the stored body, such as
+  `Content-Length`, and the result is judged by §6 as a response is. If it
+  may be stored, the object is written again with it and with new times,
+  the body copied from the old file, and everyone who waits reads the new
+  file as it is written. If it may not, the object is removed and
+  everyone who waits asks the upstream itself, as a pass.
+- **Not stored.** The response may not be stored. It goes, as it comes, to
+  the request that started the fetch, if that one still waits. Every other
+  request that waits asks the upstream itself, as a pass. The object that
+  was there is removed: the origin gave another answer.
+- **Failed.** No response came: the connection did not open, broke or
+  timed out. A 500, 502, 503 or 504 is a failure too. The object that was
+  there stays in every case. Who waits gets it if its if-error time has
+  not passed. Otherwise a 5xx goes to the request that started the fetch
+  and the others ask the upstream themselves, and with no response at all
+  everyone gets a 502, or a 504 after a timeout.
+
+A fetch that fails after the body began removes its temporary file, and
+the clients that read it lose their connection: the response that they
+were promised cannot be completed. It is a failure like the others, and
+the object that was there stays.
+
+After a failure no new fetch starts for that key for 10 seconds if the
+object may still be served by its if-error time: requests get the object
+at once. Without this every request would wait for an origin that is down
+before it got the stale object.
+
+A fetch is not tried again, but for a request that met a connection which
+the upstream had already closed: that one is sent once more on a new
+connection. The upstream's timeouts are the only limit on how long a
+request waits for a fetch.
+
+## 8. The store
+
+```
+<dir>/objects/<2 hex>/<32 hex>    an object
+<dir>/tmp/<random>                a file that is being written
+```
+
+The name of an object is 128 bits of the SHA-256 of its key, and the
+directory is its first byte.
+
+An object is one file: a header of a fixed size, the meta and the body.
+The header has a magic number, the version of the format and the lengths
+of the meta and of the body. The meta has the key, when the object was
+born, its four times, the status and the headers. The length of the body
+is written into the header when the body has ended. The encoding is
+forebay's own and may change: a file of another version is not read, and
+is removed at start.
+
+**A file never changes once it has its name.** It is written under `tmp/`,
+synced, and renamed into place, and that is the only way an object comes
+to be: from a response, and from a 304, which copies the body of the old
+file into a new one with `copy_file_range`. Removing an object unlinks its
+file. A client that reads a file keeps reading it after it is replaced or
+removed. So nothing locks a file, and no file is half an object.
+
+A file under `tmp/` has a writer and any number of readers. The writer
+says how many bytes it has written and when it has finished. A reader
+reads up to there and waits for more.
+
+The sync costs the client nothing, as it comes after the last byte has
+been written and the clients follow the file. Without it a power failure
+could leave a file of the right length and the wrong content.
+
+The index holds, for each object in memory, the hash of its key, its size,
+when it was born, its four times and when it was last used. A hit reads
+the head and the body from the file, and compares the key in the meta with
+its own: on a difference the object is treated as absent.
+
+At start forebay empties `tmp/`, reads the header and the meta of every
+file under `objects/` and fills the index. It removes a file that it
+cannot read, one of another version, one whose length is not what its
+header says and one past its keep time. It listens when that is done.
+
+When the files together pass `size`, forebay removes objects until they
+are at nine tenths of it: first those past their keep time, then the ones
+that were used longest ago. A hit writes the time of use without a lock.
+After a restart an object counts as last used when it was born.
+
+## 9. Purge
+
+`PURGE` with `Authorization: Bearer` and the token removes the object that
+has the key of the request: its host, its path and its query. The answer
+is 204 whether there was one or not, 403 for another token or none, and
+405 without `[purge]`.
+
+A fetch that runs for the key at that moment is cut off from it. It stores
+nothing, and a request that comes later starts a new fetch. Those who wait
+for it get its response, or ask the upstream themselves if it was a 304.
+
+## 10. What forebay tells
+
+Every response that comes from an object or from the upstream has a
+`Cache-Status` header (RFC 9211) that says what happened: a hit and the
+time it stays fresh, a miss and whether it was stored, a revalidation and
+how it ended, a stale object and why, a pass and why, and whether the
+request joined a fetch of another. A response that forebay makes itself,
+such as the 404 without a route, has none.
+
+forebay logs one line for each request on standard error: the method,
+the host and the path, the status, what the cache did, the bytes and the
+time it took.
+
+On SIGTERM forebay stops listening, lets the requests in progress finish
+and leaves. A fetch that it cuts leaves a file under `tmp/` for the next
+start to remove.
+
+## 11. Tests
+
+- `policy` is tested by tables: a request and a response in, a decision
+  out.
+- `store` is tested in a temporary directory: write, follow, replace,
+  remove, start again, and files that are cut short or damaged.
+- forebay as a whole is tested in one process against an origin that the
+  test scripts, with a clock that the test moves. The cases are the lines of
+  this document: one request to the origin for many clients, a stale
+  object while the origin is down a month later, a hit after a restart
+  with the right `Age`.
+
+## 12. Milestones
+
+1. **Store and serve.** The configuration, the routes, the pass, `policy`,
+   the store with its start, the fetch with its followers, the hit, and
+   `Cache-Status`. Done when a second forebay started on the directory of
+   the first answers from it with the origin gone.
+2. **Stale.** Revalidation and the 304, the client's conditions, the
+   stale response while a revalidation runs and when a fetch fails.
+3. **Bounds.** Eviction and purge.
+
+The prototype is then tried in front of a real origin and measured against
+an established cache.
+
+## 13. Later
+
+Ideas, in no order. None is designed, and any may change or be dropped.
+Each says where it would meet the code that the prototype has.
+
+- **More than one address in an upstream.** A fetch moves to the next
+  address when a connection fails, and only the failure of all of them is
+  a failure by §7, so a stale object is served when the whole upstream is
+  down and not when one node is. Then the memory of a failure per address,
+  so that a dead one is skipped for a while; probes that find it dead
+  before a request does; the order: in turn, or the first that is up.
+  `fetch` asks an upstream for a connection and all of this is behind that
+  call. Until then an upstream can be a listener of the front proxy, which
+  balances.
+- **The upstream otherwise**: TLS, a `Host` of its own, timeouts as
+  settings, a fetch tried again.
+- **Compression by the origin.** forebay sends the upstream one of a few
+  forms of the client's `Accept-Encoding` and stores a variant for each. A
+  variant is an object under the key and the values that `Vary` names,
+  which serves `Vary` in general too.
+- **Compression by forebay.** After an object is stored, a job writes
+  its Brotli and Zstandard forms beside it, once, for the types worth
+  compressing. A hit picks one by the client's `Accept-Encoding`, with an
+  `ETag` of its own. The meta lists the forms, and they are evicted and
+  purged with their object. Until then the front proxy compresses.
+- **Settings of a route** that change a decision of `policy`: a key
+  without the query, or without some of its parameters; a floor, a cap or
+  a fixed value for each of the four times; a lifetime for responses that
+  give none, by path; headers to drop; a page for an error; the largest
+  object to store.
+- **A script**, in Rhai, for what settings cannot say. A route names a
+  function for a decision of §3. The function gets the request, the
+  response where there is one and the decision that the rules took, and
+  returns it changed. A third kind of decision answers without the
+  upstream: a redirect, a fixed response. A script does no I/O and cannot
+  wait, so the path of a request stays forebay's own. **Open**: whether
+  the configuration itself becomes a script.
+- **Purge**: a soft one, which makes an object stale and keeps it for a
+  revalidation or an error; by tag, with the time each tag was last
+  purged, compared at the lookup; by prefix, by host and of everything, in
+  the same way; a listener of its own.
+- **The store**: a journal of the index, so that a start reads no
+  directory, or a start that listens at once and reads the directory
+  behind; a 304 that copies no body, with the head apart from it; the
+  heads and the small bodies of what is used most in memory; reads that
+  take no thread when the page is in memory; a floor of free space;
+  another order of eviction, such as SIEVE; a `Range` answered from the
+  file; parts of an object stored without the whole.
+- **HTTP**: more statuses; an object made stale by a POST to its URL;
+  memory of a key whose response is not stored, so that its requests do
+  not wait for one another; `CDN-Cache-Control`; WebSocket; HTTP/2 from
+  the front proxy; the PROXY protocol.
+- **Operation**: a changed configuration without a restart; metrics;
+  packages; sockets handed over by systemd, so that an upgrade refuses no
+  connection.
+- **The rules of the front proxy.** The front proxy keeps TLS, HTTP/2 and
+  HTTP/3, and what is not HTTP, and sends every HTTP request to forebay as
+  its one backend. What it decided moves here: which upstream takes a host
+  and a path, redirects, fixed responses, changed paths and headers. A
+  route matches in more ways, by an exact path, a pattern or several
+  hosts, and may do something other than send to an upstream. A route may
+  turn the cache off, and every request of it is then a pass. These are
+  more kinds of route and more decisions at the request, and `fetch` and
+  the store do not change. It asks for other ideas of this list first:
+  WebSocket, more than one address with probes, a changed configuration
+  without a restart, a start that listens at once, timeouts by route and
+  metrics by route. Every site then waits on forebay, where a cache alone
+  can be gone around when it fails, so a host moves when what it needs is
+  there, one at a time.
+- **In place of the front proxy.** A listener with TLS, certificates read
+  from files and read again on a signal, and HTTP/2. Limits on what a slow
+  or hostile client may hold. TCP passed through for what is not HTTP.
+  HTTP/3 last. The request and what is known of its connection reach
+  `handler` as they do today.
