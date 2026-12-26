@@ -1200,6 +1200,41 @@ mod tests {
     }
 
     #[test]
+    fn a_part_that_was_not_waited_for_is_read_again() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        runtime_with_one_thread().block_on(async {
+            let mut writer = store.write(&key("/"), head()).await.unwrap();
+            writer.write("one".into()).await.unwrap();
+            let mut reader = writer.source().reader();
+            cut_short(reader.part()).await;
+            writer.write("two".into()).await.unwrap();
+            writer.end(*NOW).await.unwrap();
+            assert_eq!(reader.part().await.unwrap().unwrap(), "onetwo");
+            assert_eq!(reader.part().await.unwrap(), None);
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_does_not_say_how_long_its_body_is_before_the_end() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        writer.write("body".into()).await.unwrap();
+        let header = |path: &Path| fs::read(path).unwrap()[..HEADER_LENGTH].to_vec();
+        let meta_length = encode_meta(&key("/"), &head()).len();
+        assert_eq!(
+            header(&writer.file.tmp_path),
+            encode_header(meta_length, u64::MAX)
+        );
+        writer.end(*NOW).await.unwrap();
+        assert_eq!(
+            header(&path(&store, &key("/"))),
+            encode_header(meta_length, 4)
+        );
+    }
+
+    #[test]
     fn a_writer_that_was_not_waited_for_leaves_no_file() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
@@ -1327,7 +1362,11 @@ mod tests {
         put(&store, &key("/a"), head(), &[b"a"]).await;
         put(&store, &key("/b"), head(), &[b"b"]).await;
         fs::copy(path(&store, &key("/a")), path(&store, &key("/b"))).unwrap();
-        assert_eq!(stored(&store, &key("/b")).await, None);
+        let b = id(key("/b").as_str().as_bytes());
+        let before = store.files.index.get(b);
+        let read = store.read(&key("/b"), *NOW + DAY).await.unwrap();
+        assert!(read.is_none());
+        assert_eq!(store.files.index.get(b), before, "it is not marked as used");
         assert_eq!(stored(&store, &key("/a")).await.unwrap(), b"a");
         put(&store, &key("/b"), head(), &[b"b"]).await;
         assert_eq!(stored(&store, &key("/b")).await.unwrap(), b"b");
