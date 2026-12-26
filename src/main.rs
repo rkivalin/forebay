@@ -8,7 +8,10 @@ use std::{
 
 use clap::Parser;
 use forebay::{config::Config, server};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::{
+    runtime::Runtime,
+    signal::unix::{SignalKind, signal},
+};
 
 /// A caching reverse proxy.
 #[derive(Parser)]
@@ -19,8 +22,7 @@ struct Options {
     config: PathBuf,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let options = Options::parse();
     tracing_subscriber::fmt()
         .with_writer(io::stderr)
@@ -28,7 +30,11 @@ async fn main() -> ExitCode {
         // the middle of a response when standard error is what fails.
         .log_internal_errors(false)
         .init();
-    match run(options).await {
+    let runtime = Runtime::new().expect("a runtime starts");
+    let result = runtime.block_on(run(options));
+    // A name that is still being looked up does not hold up the exit.
+    runtime.shutdown_background();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // `eprintln!` panics when standard error cannot be written.
