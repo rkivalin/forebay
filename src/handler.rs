@@ -142,7 +142,7 @@ impl Handler {
         if request.method().as_str() == "PURGE" {
             return Err(NO_PURGE);
         }
-        let route = route::find(&self.routes, Some(&host), request.uri().path()).ok_or(NO_ROUTE)?;
+        let route = route::find(&self.routes, &host, request.uri().path()).ok_or(NO_ROUTE)?;
         let response = self.pass(request, &host, &route.upstream).await?;
         Ok(response.map(|incoming| {
             Either::Left(PassedBody {

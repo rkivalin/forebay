@@ -5,13 +5,13 @@ use crate::config::Route;
 /// The first of `routes` that takes a request for `host` and `path`.
 ///
 /// `host` is what the request says, with its port if it has one.
-pub fn find<'a>(routes: &'a [Route], host: Option<&str>, path: &str) -> Option<&'a Route> {
-    let host = host.map(without_port);
+pub fn find<'a>(routes: &'a [Route], host: &str, path: &str) -> Option<&'a Route> {
+    let host = without_port(host);
     routes.iter().find(|route| {
         let host_matches = route
             .host
             .as_deref()
-            .is_none_or(|wanted| host.is_some_and(|host| host.eq_ignore_ascii_case(wanted)));
+            .is_none_or(|wanted| host.eq_ignore_ascii_case(wanted));
         let path_matches = route
             .path
             .as_deref()
@@ -42,7 +42,7 @@ mod tests {
     }
 
     #[track_caller]
-    fn check(routes: &[Route], cases: &[(Option<&str>, &str, Option<&str>)]) {
+    fn check(routes: &[Route], cases: &[(&str, &str, Option<&str>)]) {
         for &(host, path, expected) in cases {
             let found = find(routes, host, path).map(|route| route.upstream.as_str());
             assert_eq!(found, expected, "{host:?} {path:?}");
@@ -62,28 +62,25 @@ mod tests {
         check(
             &routes,
             &[
-                (Some("www.example.com"), "/", Some("host:1")),
-                (Some("WWW.EXAMPLE.COM"), "/", Some("host:1")),
-                (Some("www.example.com:8080"), "/", Some("host:1")),
-                (Some("www.example.com:"), "/", Some("host:1")),
-                (Some("www.example.com"), "/static", Some("host:1")),
-                (Some("www.example.com.evil.example"), "/", None),
-                (Some("a.www.example.com"), "/", None),
-                (Some("example.com"), "/", None),
-                (Some("[2001:db8::1]"), "/", Some("address:1")),
-                (Some("[2001:DB8::1]:8080"), "/", Some("address:1")),
-                (Some("[2001:db8::2]"), "/", None),
-                (Some("files.example.com"), "/pub/", Some("both:1")),
-                (Some("files.example.com"), "/pub/new/a", Some("both:1")),
-                (Some("files.example.com"), "/pub", None),
-                (Some("files.example.com"), "/PUB/", None),
-                (Some("files.example.com"), "/a/pub/", None),
-                (Some("other.example.com"), "/pub/", None),
-                (Some("other.example.com"), "/static", Some("path:1")),
-                (Some("other.example.com"), "/statically", Some("path:1")),
-                (None, "/static/a", Some("path:1")),
-                (None, "/", None),
-                (Some(""), "/", None),
+                ("www.example.com", "/", Some("host:1")),
+                ("WWW.EXAMPLE.COM", "/", Some("host:1")),
+                ("www.example.com:8080", "/", Some("host:1")),
+                ("www.example.com:", "/", Some("host:1")),
+                ("www.example.com", "/static", Some("host:1")),
+                ("www.example.com.evil.example", "/", None),
+                ("a.www.example.com", "/", None),
+                ("example.com", "/", None),
+                ("[2001:db8::1]", "/", Some("address:1")),
+                ("[2001:DB8::1]:8080", "/", Some("address:1")),
+                ("[2001:db8::2]", "/", None),
+                ("files.example.com", "/pub/", Some("both:1")),
+                ("files.example.com", "/pub/new/a", Some("both:1")),
+                ("files.example.com", "/pub", None),
+                ("files.example.com", "/PUB/", None),
+                ("files.example.com", "/a/pub/", None),
+                ("other.example.com", "/pub/", None),
+                ("other.example.com", "/static", Some("path:1")),
+                ("other.example.com", "/statically", Some("path:1")),
             ],
         );
     }
@@ -97,9 +94,8 @@ mod tests {
         check(
             &routes,
             &[
-                (Some("www.example.com"), "/", Some("host:1")),
-                (Some("other.example.com"), "/", Some("rest:1")),
-                (None, "*", Some("rest:1")),
+                ("www.example.com", "/", Some("host:1")),
+                ("other.example.com", "/", Some("rest:1")),
             ],
         );
     }
