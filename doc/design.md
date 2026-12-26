@@ -196,7 +196,10 @@ from the object's validators.
 A response is stored when all of this holds:
 
 - Its status is 200, 301, 308, 404 or 410.
-- Its `Cache-Control` has neither `no-store` nor `private`.
+- Its `Cache-Control` has neither `no-store` nor `private`, and can be
+  read: one that is not a list of directives, such as one with a stray
+  quote, keeps the response out, as forebay does not guess what it
+  forbids.
 - It has no `Set-Cookie`.
 - It has no `Content-Encoding`, and no `Vary` other than
   `Accept-Encoding`.
@@ -318,14 +321,16 @@ At start forebay finds the file `forebay` or writes it, and takes the
 lock on it (§4), before it changes anything else. A directory that it may
 not use, or that another forebay holds, is left as it was. Then it empties
 `tmp/`, reads the header and the meta of every file under `objects/` and
-fills the index. It removes a file that it cannot read, one of another
+fills the index. It removes a file that is not an object, one of another
 version, one whose length is not what its header says and one past its
-keep time. It listens when that is done.
+keep time. A file that the system does not let it read stays, and is
+logged. It listens when that is done.
 
 When the files together pass `size`, forebay removes objects until they
 are at nine tenths of it: first those past their keep time, then the ones
 that were used longest ago. A hit writes the time of use without a lock.
-After a restart an object counts as last used when it was born.
+A new object counts as last used when its body ended, and after a restart
+an object counts as last used when it was born.
 
 ## 9. Purge
 
