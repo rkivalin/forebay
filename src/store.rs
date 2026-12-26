@@ -131,8 +131,8 @@ impl Store {
     /// other writer and no reader. So does the drop of the last clone, which
     /// blocks for it.
     ///
-    /// Readers go on to read. A writer that ends and a removal get an error
-    /// from then on, and leave the objects in the directory as they are.
+    /// Readers go on to read. A new writer, one that ends and a removal get
+    /// an error from then on, and nothing is made in the directory.
     pub async fn close(&self) {
         let files = self.files.clone();
         let closed = blocking(move || {
@@ -543,6 +543,7 @@ struct UnfinishedFile {
 
 impl UnfinishedFile {
     fn create(files: Arc<Files>, id: u128, head: Head, meta: &[u8]) -> io::Result<Self> {
+        let _change = files.begin_change()?;
         let name = RandomState::new().hash_one(id);
         let tmp_path = files.tmp.join(format!("{name:016x}"));
         let file = File::options()
@@ -1685,23 +1686,33 @@ mod tests {
         let closed = open(&dir);
         put(&closed, &key("/"), head(), &[b"old"]).await;
         let old = closed.read(&key("/"), *NOW).await.unwrap().unwrap();
-        let mut writer = closed.write(&key("/"), head()).await.unwrap();
-        writer.write("late".into()).await.unwrap();
-        let late = writer.source().reader();
+        let mut writers = Vec::new();
+        // The directory of the second is not there yet.
+        for key in [key("/"), key("/late")] {
+            let mut writer = closed.write(&key, head()).await.unwrap();
+            writer.write("late".into()).await.unwrap();
+            writers.push(writer);
+        }
+        let late = writers[1].source().reader();
         closed.close().await;
 
         let store = open(&dir);
         put(&store, &key("/"), head(), &[b"new"]).await;
         let before = tree(dir.path());
-        for error in [
-            writer.end(*NOW).await.unwrap_err(),
+        let write = closed.write(&key("/"), head()).await;
+        let mut errors = vec![
             closed.remove(&key("/")).await.unwrap_err(),
-        ] {
+            write.err().expect("a closed store starts no writer"),
+        ];
+        for writer in writers {
+            errors.push(writer.end(*NOW).await.unwrap_err());
+        }
+        for error in errors {
             assert_eq!(error.to_string(), "the store is closed");
         }
+        assert_eq!(tree(dir.path()), before);
         drop(closed);
         assert_taken(dir.path());
-        assert_eq!(tree(dir.path()), before);
         assert_eq!(stored(&store, &key("/")).await.unwrap(), b"new");
         assert_eq!(body(old).await, b"old");
         assert_eq!(body(late).await, b"late");
