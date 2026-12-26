@@ -1,0 +1,373 @@
+//! The configuration, which is one TOML file.
+
+use std::{
+    fmt, fs, io,
+    net::{Ipv6Addr, SocketAddr},
+    path::{Path, PathBuf},
+    str::FromStr,
+};
+
+use hyper::http::uri::Authority;
+use serde::{Deserialize, Deserializer, de};
+
+/// What the configuration file says. Its `FromStr` reads the text of one.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// The address that forebay listens on.
+    pub listen: SocketAddr,
+    pub cache: Cache,
+    /// Without it nothing can be purged.
+    pub purge: Option<Purge>,
+    /// The routes in the order of the file. There is at least one.
+    #[serde(rename = "route", deserialize_with = "routes")]
+    pub routes: Vec<Route>,
+}
+
+/// Where objects are stored, and how much of them.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Cache {
+    pub dir: PathBuf,
+    /// The bound of the sizes of the object files together, in bytes.
+    #[serde(deserialize_with = "size")]
+    pub size: u64,
+}
+
+/// What a purge asks for.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Purge {
+    /// The file that holds the token.
+    pub token_file: PathBuf,
+}
+
+/// Which requests go to an upstream.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    /// The host that a request must be for, without a port. `None` takes
+    /// every host.
+    #[serde(default, deserialize_with = "host")]
+    pub host: Option<String>,
+    /// What the path of a request must begin with. `None` takes every path.
+    #[serde(default, deserialize_with = "path")]
+    pub path: Option<String>,
+    /// The host and the port of the origin.
+    #[serde(deserialize_with = "upstream")]
+    pub upstream: Authority,
+}
+
+impl Config {
+    /// Reads the configuration file at `path`.
+    pub fn load(path: &Path) -> Result<Self, Error> {
+        fs::read_to_string(path)
+            .map_err(Cause::Read)
+            .and_then(|text| text.parse().map_err(Cause::Parse))
+            .map_err(|cause| Error {
+                path: path.to_owned(),
+                cause,
+            })
+    }
+}
+
+impl FromStr for Config {
+    type Err = toml::de::Error;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        toml::from_str(text)
+    }
+}
+
+/// Why a configuration file cannot be used. It names the file, and the key
+/// where one is wrong.
+#[derive(Debug)]
+pub struct Error {
+    path: PathBuf,
+    cause: Cause,
+}
+
+#[derive(Debug)]
+enum Cause {
+    Read(io::Error),
+    Parse(toml::de::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: ", self.path.display())?;
+        match &self.cause {
+            Cause::Read(error) => error.fmt(f),
+            Cause::Parse(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn routes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Route>, D::Error> {
+    let routes = Vec::deserialize(deserializer)?;
+    if routes.is_empty() {
+        return Err(de::Error::custom(
+            "`route` is empty: at least one is needed",
+        ));
+    }
+    Ok(routes)
+}
+
+fn size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let size = String::deserialize(deserializer)?;
+    parse_size(&size).ok_or_else(|| {
+        de::Error::custom(format!(
+            "`size` is {size:?}: it must be a whole number with a unit, one of \
+             kB, MB, GB, TB, KiB, MiB, GiB and TiB, as in \"5GB\""
+        ))
+    })
+}
+
+fn parse_size(size: &str) -> Option<u64> {
+    let (number, unit) = size.split_at(size.find(|c: char| !c.is_ascii_digit())?);
+    let unit: u64 = match unit {
+        "kB" => 1000,
+        "MB" => 1000_u64.pow(2),
+        "GB" => 1000_u64.pow(3),
+        "TB" => 1000_u64.pow(4),
+        "KiB" => 1024,
+        "MiB" => 1024_u64.pow(2),
+        "GiB" => 1024_u64.pow(3),
+        "TiB" => 1024_u64.pow(4),
+        _ => return None,
+    };
+    number.parse::<u64>().ok()?.checked_mul(unit)
+}
+
+fn host<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let host = String::deserialize(deserializer)?;
+    if !is_host(&host) {
+        return Err(de::Error::custom(format!(
+            "`host` is {host:?}: it must be one name or address, without a port"
+        )));
+    }
+    Ok(Some(host))
+}
+
+fn path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let path = String::deserialize(deserializer)?;
+    if !path.starts_with('/') {
+        return Err(de::Error::custom(format!(
+            "`path` is {path:?}: it must begin with \"/\""
+        )));
+    }
+    Ok(Some(path))
+}
+
+fn upstream<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Authority, D::Error> {
+    let upstream = String::deserialize(deserializer)?;
+    parse_upstream(&upstream).ok_or_else(|| {
+        de::Error::custom(format!(
+            "`upstream` is {upstream:?}: it must be a name or an address with a \
+             port, as in \"192.0.2.10:8080\""
+        ))
+    })
+}
+
+fn parse_upstream(upstream: &str) -> Option<Authority> {
+    let (host, port) = upstream.rsplit_once(':')?;
+    let port_is_valid = port.parse::<u16>().is_ok_and(|port| port != 0);
+    if !is_host(host) || !port_is_valid {
+        return None;
+    }
+    upstream.parse().ok()
+}
+
+fn is_host(host: &str) -> bool {
+    if let Some(address) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return address.parse::<Ipv6Addr>().is_ok();
+    }
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = r#"
+listen = "127.0.0.1:6081"
+
+[cache]
+dir = "/var/cache/forebay"
+size = "5GB"
+
+[purge]
+token_file = "/etc/forebay/purge-token"
+
+[[route]]
+host = "www.example.com"
+upstream = "192.0.2.10:8080"
+
+[[route]]
+host = "files.example.com"
+path = "/pub/"
+upstream = "192.0.2.11:8080"
+"#;
+
+    #[test]
+    fn the_example_of_the_design_is_read() {
+        let config: Config = EXAMPLE.parse().unwrap();
+        assert_eq!(
+            config,
+            Config {
+                listen: "127.0.0.1:6081".parse().unwrap(),
+                cache: Cache {
+                    dir: "/var/cache/forebay".into(),
+                    size: 5_000_000_000,
+                },
+                purge: Some(Purge {
+                    token_file: "/etc/forebay/purge-token".into(),
+                }),
+                routes: vec![
+                    Route {
+                        host: Some("www.example.com".to_owned()),
+                        path: None,
+                        upstream: Authority::from_static("192.0.2.10:8080"),
+                    },
+                    Route {
+                        host: Some("files.example.com".to_owned()),
+                        path: Some("/pub/".to_owned()),
+                        upstream: Authority::from_static("192.0.2.11:8080"),
+                    },
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn what_may_be_left_out_can_be() {
+        let config: Config = r#"
+            listen = "[::1]:6081"
+            cache = { dir = "/var/cache/forebay", size = "1GiB" }
+            route = [{ upstream = "origin.example.com:80" }]
+        "#
+        .parse()
+        .unwrap();
+        assert_eq!(config.purge, None);
+        assert_eq!(config.routes[0].host, None);
+        assert_eq!(config.routes[0].path, None);
+    }
+
+    #[test]
+    fn sizes() {
+        for (size, bytes) in [
+            ("1kB", Some(1000)),
+            ("20MB", Some(20_000_000)),
+            ("5GB", Some(5_000_000_000)),
+            ("2TB", Some(2_000_000_000_000)),
+            ("1KiB", Some(1024)),
+            ("16MiB", Some(16_777_216)),
+            ("1GiB", Some(1_073_741_824)),
+            ("1TiB", Some(1_099_511_627_776)),
+            ("", None),
+            ("5", None),
+            ("GB", None),
+            ("5gb", None),
+            ("5KB", None),
+            ("1.5GB", None),
+            ("-5GB", None),
+            ("99999999999TB", None),
+        ] {
+            assert_eq!(parse_size(size), bytes, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn upstreams() {
+        for (upstream, valid) in [
+            ("192.0.2.10:8080", true),
+            ("[2001:db8::10]:8080", true),
+            ("origin.example.com:80", true),
+            ("origin.example.com", false),
+            ("origin.example.com:", false),
+            ("origin.example.com:0", false),
+            ("origin.example.com:65536", false),
+            (":8080", false),
+            ("http://192.0.2.10:8080", false),
+            ("user@192.0.2.10:8080", false),
+            ("192.0.2.10:8080/path", false),
+            ("2001:db8::10:8080", false),
+        ] {
+            assert_eq!(parse_upstream(upstream).is_some(), valid, "{upstream:?}");
+        }
+    }
+
+    #[test]
+    fn an_error_names_the_key_and_what_is_wrong_with_it() {
+        for (from, to, expected) in [
+            ("listen = ", "listne = ", "unknown field `listne`"),
+            ("dir = ", "path = ", "unknown field `path`"),
+            ("token_file = ", "token = ", "unknown field `token`"),
+            ("path = ", "prefix = ", "unknown field `prefix`"),
+            ("listen = \"127.0.0.1:6081\"", "", "missing field `listen`"),
+            ("size = \"5GB\"", "", "missing field `size`"),
+            (
+                "upstream = \"192.0.2.10:8080\"",
+                "",
+                "missing field `upstream`",
+            ),
+            ("127.0.0.1:6081", "127.0.0.1", "listen = \"127.0.0.1\""),
+            ("5GB", "5", "`size` is \"5\": it must be a whole number"),
+            ("\"5GB\"", "5", "size = 5"),
+            (
+                "www.example.com",
+                "www.example.com:80",
+                "`host` is \"www.example.com:80\": it must be one name",
+            ),
+            (
+                "www.example.com",
+                "*.example.com",
+                "`host` is \"*.example.com\": it must be one name",
+            ),
+            (
+                "/pub/",
+                "pub/",
+                "`path` is \"pub/\": it must begin with \"/\"",
+            ),
+            (
+                "192.0.2.10:8080",
+                "192.0.2.10",
+                "`upstream` is \"192.0.2.10\": it must be a name or an address",
+            ),
+        ] {
+            assert!(EXAMPLE.contains(from), "{from:?} is not in the example");
+            let error = EXAMPLE
+                .replacen(from, to, 1)
+                .parse::<Config>()
+                .expect_err(expected)
+                .to_string();
+            assert!(error.contains(expected), "{expected:?} is not in: {error}");
+        }
+    }
+
+    #[test]
+    fn a_configuration_has_a_route() {
+        let without = EXAMPLE.split("[[route]]").next().unwrap();
+        for (config, expected) in [
+            (without.to_owned(), "missing field `route`"),
+            (format!("route = []\n{without}"), "`route` is empty"),
+        ] {
+            let error = config.parse::<Config>().unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected:?} is not in: {error}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_named() {
+        let error = Config::load(Path::new("/nonexistent/forebay.toml")).unwrap_err();
+        assert!(
+            error.to_string().starts_with("/nonexistent/forebay.toml: "),
+            "{error}"
+        );
+    }
+}

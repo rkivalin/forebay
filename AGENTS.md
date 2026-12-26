@@ -28,6 +28,7 @@ from them, it says so, and the design holds.
   outside them.
 - `src/main.rs` is the command line, and `src/lib.rs` the library, which
   holds everything else.
+- `src/config.rs` reads the configuration file.
 - `.github/workflows/ci.yml` runs the checks below on GitHub.
 
 ## Build and test
