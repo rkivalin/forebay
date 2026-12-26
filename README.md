@@ -5,28 +5,33 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype and **not ready for use**. It caches, with the first of
-the three milestones of [doc/design.md](doc/design.md):
+It is a prototype and **not ready for use**. It caches, with the first two
+of the three milestones of [doc/design.md](doc/design.md):
 
 - It stores the response to a GET where the headers of the origin allow it
   and say for how long, and answers from the object while that is fresh, also
   after a restart.
 - Many requests for one missing object cost the origin one request, and every
   client gets the body while it arrives.
+- It asks the origin whether a stale 200 still stands when that has an
+  `ETag` or a `Last-Modified`, and keeps the body when the answer is a 304.
+- With `stale-while-revalidate` a client gets a stale object at once while
+  forebay asks the origin, and with `stale-if-error` it gets one when the
+  origin fails. After a failure forebay does not ask for that object again
+  for 10 seconds, as long as it may be served stale.
+- A client that has the object already, by its `If-None-Match` or
+  `If-Modified-Since`, gets a 304.
 - A `Cache-Status` header (RFC 9211) in each response of an origin and a
   field in the log say what the cache did.
 
-It lacks what the other two bring:
+It lacks what the third brings:
 
-- No revalidation: a stale object is fetched anew, with its whole body.
-- No stale response, whatever `stale-while-revalidate` and `stale-if-error`
-  say: when the origin fails, the client gets the error.
-- No 304 and no part of a response from an object: a client that asks for
-  either gets the whole.
 - No purge: a `PURGE` gets a 405.
 - **No eviction: `size` has no effect, and the directory grows without a
   bound.** A start removes the objects past their keep time (§6 of the
   design), and nothing else makes room.
+
+A client that asks for a part of an object, with `Range`, gets the whole.
 
 ## Try it
 

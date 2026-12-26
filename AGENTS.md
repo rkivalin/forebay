@@ -33,16 +33,20 @@ from them, it says so, and the design holds.
   shutdown. A test starts forebay with its `start`.
 - `src/route.rs` finds the route of a request.
 - `src/policy.rs` decides whether a request is looked up, and under what
-  key, and whether a response is stored, and with which times.
+  key, whether a response is stored, and with which times, what an object is
+  at a given time, whether the conditions of a client match it, and what a
+  response means to a fetch.
 - `src/store.rs` has the cache directory: the file that marks it and holds
   its lock, the format of the object files, the one who writes an object,
-  those who read it, and what a start finds and removes.
+  from a response or with the body of another, those who read it, and what a
+  start finds and removes.
 - `src/index.rs` keeps in memory what is stored: the size of each object,
-  its times and when it was last used.
+  its times, when it was last used and when a fetch for it last failed.
 - `src/fetch.rs` sends the requests to the upstreams, and has the fetch: one
-  at a time for a key, which stores what comes and tells all who wait.
-- `src/handler.rs` answers one request: from an object, from a fetch, with a
-  pass or with a refusal, adds `Cache-Status` and logs it.
+  at a time for a key, which revalidates the object that is there, stores
+  what comes or refreshes the object, and tells all who wait.
+- `src/handler.rs` answers one request: from an object, fresh or stale, from
+  a fetch, with a pass or with a refusal, adds `Cache-Status` and logs it.
 - `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is
   the origin that a test scripts, `client.rs` one connection of a client,
   and `main.rs` starts forebay between the two, with a clock that the test
