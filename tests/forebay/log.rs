@@ -178,7 +178,7 @@ async fn a_start_names_a_file_that_it_cannot_read_and_leaves_it_alone() {
     }
 
     let store = Store::open(dir.path(), now).unwrap();
-    assert_eq!(store.times(&key), None);
+    assert_eq!(store.state(&key), None);
     assert_eq!(object_files(dir.path()), files);
     let expected = format!(
         "WARN forebay::store: cannot read {}: Permission denied (os error 13)",
@@ -193,7 +193,7 @@ async fn a_start_names_a_file_that_it_cannot_read_and_leaves_it_alone() {
     fs::set_permissions(&files[0], Permissions::from_mode(0o600)).unwrap();
     drop(store);
     let store = Store::open(dir.path(), now).unwrap();
-    assert!(store.times(&key).is_some());
+    assert!(store.state(&key).is_some());
 }
 
 #[tokio::test]

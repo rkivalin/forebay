@@ -23,7 +23,7 @@ use tokio::{runtime::Handle, sync::watch, task::spawn_blocking};
 
 use crate::{
     index::{Index, Object},
-    policy::{Key, Times},
+    policy::{Key, ObjectState, Times},
 };
 
 // The header, with its numbers in little-endian order:
@@ -149,11 +149,19 @@ impl Store {
         let _ = closed.await;
     }
 
-    /// The times of the object with this key, or `None` when there is none.
-    /// It reads no file.
-    pub fn times(&self, key: &Key) -> Option<Times> {
+    /// The times of the object with this key and the last failure of a fetch
+    /// for it, or `None` when there is none. It reads no file.
+    pub fn state(&self, key: &Key) -> Option<ObjectState> {
         let object = self.files.index.get(id(key.as_str().as_bytes()))?;
-        Some(object.times)
+        Some(object.state)
+    }
+
+    /// Notes that a fetch failed at `now` with the object that has this key,
+    /// if there is one. The note goes away when the object is replaced or
+    /// removed, and with the store.
+    pub fn mark_failed(&self, key: &Key, now: SystemTime) {
+        let id = id(key.as_str().as_bytes());
+        self.files.index.mark_failed(id, now);
     }
 
     /// Gives a reader of the object with this key, or `None` when there is
@@ -557,7 +565,10 @@ impl Files {
             id,
             Object {
                 size: object.body_start + object.body_length,
-                times,
+                state: ObjectState {
+                    times,
+                    failed: None,
+                },
                 last_used: times.born,
             },
         );
@@ -663,7 +674,10 @@ impl UnfinishedFile {
             self.id,
             Object {
                 size: body_start + body_length,
-                times: head.times,
+                state: ObjectState {
+                    times: head.times,
+                    failed: None,
+                },
                 last_used: now,
             },
         );
@@ -960,6 +974,14 @@ mod tests {
     static NOW: LazyLock<SystemTime> =
         LazyLock::new(|| UNIX_EPOCH + Duration::new(1_800_000_000, 123_456_789));
 
+    /// The state of an object that no fetch has failed for.
+    fn state(times: Times) -> ObjectState {
+        ObjectState {
+            times,
+            failed: None,
+        }
+    }
+
     fn times(born: SystemTime) -> Times {
         Times {
             born,
@@ -1169,7 +1191,11 @@ mod tests {
         for (when, store) in [("at once", Some(store)), ("after a start", None)] {
             let store = store.unwrap_or_else(|| open(&dir));
             for (name, head, parts) in &cases {
-                assert_eq!(store.times(&key(name)), Some(head.times), "{name} {when}");
+                assert_eq!(
+                    store.state(&key(name)),
+                    Some(state(head.times)),
+                    "{name} {when}"
+                );
                 let reader = store.read(&key(name), *NOW).await.unwrap();
                 let reader = reader.unwrap_or_else(|| panic!("{name} is there {when}"));
                 assert_eq!(reader.head(), head, "{name} {when}");
@@ -1211,6 +1237,31 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_failure_is_noted_until_the_object_is_replaced_or_removed() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let fine = Some(state(head().times));
+        let failed = Some(ObjectState {
+            times: head().times,
+            failed: Some(*NOW),
+        });
+        store.mark_failed(&key("/"), *NOW);
+        assert_eq!(store.state(&key("/")), None);
+        for _ in 0..2 {
+            put(&store, &key("/"), head(), &[b"body"]).await;
+            assert_eq!(store.state(&key("/")), fine);
+            store.mark_failed(&key("/"), *NOW);
+            assert_eq!(store.state(&key("/")), failed);
+        }
+        store.remove(&key("/")).await.unwrap();
+        put(&store, &key("/"), head(), &[b"body"]).await;
+        assert_eq!(store.state(&key("/")), fine);
+        store.mark_failed(&key("/"), *NOW);
+        drop(store);
+        assert_eq!(open(&dir).state(&key("/")), fine);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_reader_follows_the_writer() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
@@ -1225,7 +1276,7 @@ mod tests {
             assert_eq!(part.unwrap(), text);
         }
         assert_waits(&mut reader).await;
-        assert_eq!(store.times(&key("/")), None);
+        assert_eq!(store.state(&key("/")), None);
         let (end, ended) = tokio::join!(part(&mut reader), writer.end(*NOW));
         ended.unwrap();
         assert_eq!(end, None);
@@ -1420,7 +1471,7 @@ mod tests {
         assert!(writer.write("more".into()).await.is_err());
         assert!(writer.end(*NOW).await.is_err());
         assert!(bounded(reader.part()).await.is_err());
-        assert_eq!(store.times(&key("/a")), None);
+        assert_eq!(store.state(&key("/a")), None);
         assert_eq!(files_in(&store.files.tmp), BTreeSet::new());
     }
 
@@ -1497,7 +1548,7 @@ mod tests {
                 }
                 assert!(writer.write("more".into()).await.is_err());
                 assert!(writer.end(*NOW).await.is_err());
-                assert_eq!(store.times(&key("/")), None);
+                assert_eq!(store.state(&key("/")), None);
             }
         });
     }
@@ -1602,7 +1653,7 @@ mod tests {
         let source = writer.source();
         assert!(writer.end(*NOW).await.is_err());
         assert_eq!(body(source.reader()).await, b"new");
-        assert_eq!(store.times(&key("/")), None);
+        assert_eq!(store.state(&key("/")), None);
         assert_given_up(&source).await;
         assert_eq!(files_in(dir.path()), BTreeSet::new());
     }
@@ -1623,11 +1674,11 @@ mod tests {
             headers: HeaderMap::new(),
         };
         put(&store, &key("/"), new_head.clone(), &[b"new"]).await;
-        assert_eq!(store.times(&key("/")), Some(new_head.times));
+        assert_eq!(store.state(&key("/")), Some(state(new_head.times)));
         let new = store.read(&key("/"), *NOW).await.unwrap().unwrap();
         assert_eq!(*new.head(), new_head);
         store.remove(&key("/")).await.unwrap();
-        assert_eq!(store.times(&key("/")), None);
+        assert_eq!(store.state(&key("/")), None);
         assert!(store.read(&key("/"), *NOW).await.unwrap().is_none());
         assert_eq!(files_in(dir.path()), BTreeSet::new());
 
@@ -1645,7 +1696,7 @@ mod tests {
         put(&store, &key("/"), head(), &[]).await;
         fs::remove_file(path(&store, &key("/"))).unwrap();
         store.remove(&key("/")).await.unwrap();
-        assert_eq!(store.times(&key("/")), None);
+        assert_eq!(store.state(&key("/")), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1654,9 +1705,9 @@ mod tests {
         let store = open(&dir);
         put(&store, &key("/"), head(), &[b"body"]).await;
         fs::remove_file(path(&store, &key("/"))).unwrap();
-        assert_eq!(store.times(&key("/")), Some(head().times));
+        assert_eq!(store.state(&key("/")), Some(state(head().times)));
         assert_eq!(stored(&store, &key("/")).await, None);
-        assert_eq!(store.times(&key("/")), None);
+        assert_eq!(store.state(&key("/")), None);
         assert_eq!(store.files.index.size(), 0);
     }
 
@@ -2053,12 +2104,12 @@ mod tests {
         let store = open(&dir);
         for (name, key) in &damaged {
             assert!(!path(&store, key).exists(), "{name} is removed");
-            assert_eq!(store.times(key), None, "{name} is not in the index");
+            assert_eq!(store.state(key), None, "{name} is not in the index");
         }
         assert_eq!(files_in(dir.path()), whole);
         assert_eq!(stored(&store, &key("/whole")).await.unwrap(), b"body");
-        assert_eq!(store.times(&key("/whole")), Some(head().times));
-        assert_eq!(store.times(&key("/kept")), Some(keep(soon).times));
+        assert_eq!(store.state(&key("/whole")), Some(state(head().times)));
+        assert_eq!(store.state(&key("/kept")), Some(state(keep(soon).times)));
         assert_eq!(
             store.files.index.size(),
             (object.len() + file(&key("/kept"), &keep(soon)).len()) as u64

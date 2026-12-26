@@ -28,7 +28,7 @@ use tokio::{
 
 use crate::{
     Clock,
-    policy::{self, CONNECTION_HEADERS, FetchDecision, Key, Times},
+    policy::{self, CONNECTION_HEADERS, FetchDecision, Key, ObjectState, Times},
     store::{Head, Reader, Source, Store, Writer},
 };
 
@@ -166,13 +166,13 @@ impl Fetcher {
     /// Joins the fetch that runs for `key`, or starts one, which goes on
     /// when nobody waits for it.
     ///
-    /// `times` are those that the store gave for the key. When none runs and
-    /// the store has others by now, this gives `None`, and the store is to be
-    /// asked again. A fetch that starts sends a GET with what `request` has.
+    /// `object` is the state that the store gave for the key. When none runs
+    /// and the store has another by now, this gives `None`, and the store is
+    /// to be asked again. A fetch that starts sends a GET with what `request` has.
     pub fn join<B>(
         &self,
         key: &Key,
-        times: Option<Times>,
+        object: Option<ObjectState>,
         request: &Request<B>,
         to: &Destination,
     ) -> Option<Waiting> {
@@ -183,7 +183,7 @@ impl Fetcher {
                 own: None,
             });
         }
-        if self.store.times(key) != times {
+        if self.store.state(key) != object {
             return None;
         }
         let (outcome, receiver) = watch::channel(None);
@@ -635,7 +635,7 @@ mod tests {
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
         let key = Key::new("www.example.com", "/");
         let to = Destination::new("www.example.com", Authority::from_static("127.0.0.1:1"));
-        let join = |times| fetcher.join(&key, times, &Request::new(()), &to);
+        let join = |object| fetcher.join(&key, object, &Request::new(()), &to);
 
         let times = Times {
             born: now,
@@ -651,8 +651,11 @@ mod tests {
         };
         let writer = store.write(&key, head).await.unwrap();
         writer.end(now).await.unwrap();
+        store.mark_failed(&key, now);
+        let object = |failed| Some(ObjectState { times, failed });
         assert!(join(None).is_none());
-        assert!(join(Some(times)).is_some_and(|waiting| !waiting.has_joined()));
+        assert!(join(object(None)).is_none());
+        assert!(join(object(Some(now))).is_some_and(|waiting| !waiting.has_joined()));
         // One that runs is joined, whatever the store has.
         assert!(join(None).is_some_and(|waiting| waiting.has_joined()));
     }

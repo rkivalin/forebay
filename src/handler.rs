@@ -165,8 +165,8 @@ impl Handler {
         let is_head = request.method() == Method::HEAD;
         let (fwd, waiting) = loop {
             let now = (self.clock)();
-            let times = self.store.times(key);
-            let is_fresh = times.is_some_and(|times| times.is_fresh(now));
+            let object = self.store.state(key);
+            let is_fresh = object.is_some_and(|object| object.times.is_fresh(now));
             if is_fresh && let Some(reader) = self.read(key, now).await {
                 log.cache = Some("hit");
                 let member = hit(&reader.head().times, now);
@@ -174,13 +174,13 @@ impl Handler {
             }
             log.cache = Some("miss");
             // An object that is fresh and was not given counts as absent.
-            let is_absent = is_fresh || times.is_none();
+            let is_absent = is_fresh || object.is_none();
             if is_head && is_absent {
                 let response = self.pass(request, to).await?.response;
                 let member = forwarded("uri-miss", response.status(), None);
                 return Ok((response.map(Content::Upstream), member));
             }
-            if let Some(waiting) = self.fetcher.join(key, times, &request, to) {
+            if let Some(waiting) = self.fetcher.join(key, object, &request, to) {
                 break (if is_absent { "uri-miss" } else { "stale" }, waiting);
             }
         };

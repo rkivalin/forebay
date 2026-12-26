@@ -9,14 +9,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::policy::Times;
+use crate::policy::ObjectState;
 
 /// What is known of an object without reading its file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Object {
     /// The size of its file in bytes.
     pub size: u64,
-    pub times: Times,
+    pub state: ObjectState,
     /// When it was last used. The index holds the years 1678 to 2261, and
     /// counts a time outside them as the nearest that it holds.
     pub last_used: SystemTime,
@@ -37,7 +37,7 @@ struct Objects {
 
 struct Entry {
     size: u64,
-    times: Times,
+    state: ObjectState,
     /// In nanoseconds from 1970.
     last_used: AtomicI64,
 }
@@ -48,7 +48,7 @@ impl Index {
         let entry = objects.entries.get(&id)?;
         Some(Object {
             size: entry.size,
-            times: entry.times,
+            state: entry.state,
             last_used: time(entry.last_used.load(Ordering::Relaxed)),
         })
     }
@@ -57,7 +57,7 @@ impl Index {
     pub fn insert(&self, id: u128, object: Object) {
         let entry = Entry {
             size: object.size,
-            times: object.times,
+            state: object.state,
             last_used: nanoseconds(object.last_used).into(),
         };
         let mut objects = self.write();
@@ -80,6 +80,14 @@ impl Index {
     pub fn mark_used(&self, id: u128, now: SystemTime) {
         if let Some(entry) = self.read().entries.get(&id) {
             entry.last_used.store(nanoseconds(now), Ordering::Relaxed);
+        }
+    }
+
+    /// Marks the object that `id` has, if it has one: a fetch for it failed
+    /// at `now`.
+    pub fn mark_failed(&self, id: u128, now: SystemTime) {
+        if let Some(entry) = self.write().entries.get_mut(&id) {
+            entry.state.failed = Some(now);
         }
     }
 
@@ -118,18 +126,22 @@ mod tests {
     use std::{sync::mpsc, thread};
 
     use super::*;
+    use crate::policy::Times;
 
     /// An object that was last used `seconds` after 1970.
     fn object(size: u64, seconds: u64) -> Object {
         let last_used = UNIX_EPOCH + Duration::from_secs(seconds);
         Object {
             size,
-            times: Times {
-                born: last_used,
-                fresh: last_used + Duration::from_secs(1),
-                while_revalidate: last_used + Duration::from_secs(2),
-                if_error: last_used + Duration::from_secs(3),
-                keep: last_used + Duration::from_secs(4),
+            state: ObjectState {
+                times: Times {
+                    born: last_used,
+                    fresh: last_used + Duration::from_secs(1),
+                    while_revalidate: last_used + Duration::from_secs(2),
+                    if_error: last_used + Duration::from_secs(3),
+                    keep: last_used + Duration::from_secs(4),
+                },
+                failed: None,
             },
             last_used,
         }
@@ -189,6 +201,23 @@ mod tests {
         index.mark_used(3, UNIX_EPOCH);
         assert_eq!(index.get(3), None);
         assert_eq!(index.size(), 30);
+    }
+
+    #[test]
+    fn a_failure_is_marked_on_one_object_until_that_is_replaced() {
+        let index = Index::default();
+        index.insert(1, object(10, 100));
+        index.insert(2, object(20, 200));
+        for seconds in [300, 400] {
+            let now = UNIX_EPOCH + Duration::from_secs(seconds);
+            index.mark_failed(1, now);
+            assert_eq!(index.get(1).unwrap().state.failed, Some(now));
+        }
+        assert_eq!(index.get(2), Some(object(20, 200)));
+        index.insert(1, object(10, 100));
+        assert_eq!(index.get(1), Some(object(10, 100)));
+        index.mark_failed(3, UNIX_EPOCH);
+        assert_eq!(index.get(3), None);
     }
 
     #[test]
