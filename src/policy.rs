@@ -187,7 +187,8 @@ pub enum NotStoredReason {
     Vary,
     /// It does not say how long it is fresh.
     NoLifetime,
-    /// It is stale, may not be served stale and has no validator.
+    /// It could not be used again: its keep time would not be after the time
+    /// when its head arrived.
     NotReusable,
 }
 
@@ -253,14 +254,14 @@ fn times(
     let last_use = while_revalidate.max(if_error);
     let has_validator =
         headers.contains_key(header::ETAG) || headers.contains_key(header::LAST_MODIFIED);
-    if last_use <= arrived && !has_validator {
-        return Err(NotStoredReason::NotReusable);
-    }
     let keep = if has_validator {
         last_use + KEEP_FOR_REVALIDATION
     } else {
         last_use
     };
+    if keep <= arrived {
+        return Err(NotStoredReason::NotReusable);
+    }
     Ok(Times {
         born,
         fresh,
@@ -913,6 +914,34 @@ mod tests {
                 NotReusable,
             ),
             (&["expires: 0"], NotReusable),
+            (
+                &["cache-control: max-age=60", "age: 604860", "etag: \"a\""],
+                NotReusable,
+            ),
+            (
+                &[
+                    "cache-control: max-age=60",
+                    "age: 604860",
+                    "last-modified: x",
+                ],
+                NotReusable,
+            ),
+            (
+                &[
+                    "cache-control: max-age=60, stale-while-revalidate=10",
+                    "age: 604870",
+                    "etag: \"a\"",
+                ],
+                NotReusable,
+            ),
+            (
+                &[
+                    "cache-control: max-age=60, stale-if-error=10",
+                    "age: 604870",
+                    "etag: \"a\"",
+                ],
+                NotReusable,
+            ),
         ]);
         check_stored(&[
             (&["cache-control: max-age=60", "age: 59"], [-59, 1, 1, 1, 1]),
@@ -935,6 +964,34 @@ mod tests {
             (
                 &["cache-control: no-cache", "last-modified: x"],
                 [0, 0, 0, 0, 7 * DAY],
+            ),
+            (
+                &["cache-control: max-age=60", "age: 604859", "etag: \"a\""],
+                [-604_859, -604_799, -604_799, -604_799, 1],
+            ),
+            (
+                &[
+                    "cache-control: max-age=60",
+                    "age: 604859",
+                    "last-modified: x",
+                ],
+                [-604_859, -604_799, -604_799, -604_799, 1],
+            ),
+            (
+                &[
+                    "cache-control: max-age=60, stale-while-revalidate=10",
+                    "age: 604869",
+                    "etag: \"a\"",
+                ],
+                [-604_869, -604_809, -604_799, -604_809, 1],
+            ),
+            (
+                &[
+                    "cache-control: max-age=60, stale-if-error=10",
+                    "age: 604869",
+                    "etag: \"a\"",
+                ],
+                [-604_869, -604_809, -604_809, -604_799, 1],
             ),
         ]);
     }
@@ -1099,8 +1156,12 @@ mod tests {
             (&[max_age, "age: 20, 30"], [-20, 80, 80, 80, 80]),
             (&[max_age, "age: 20", "age: 30"], [-20, 80, 80, 80, 80]),
             (
-                &[max_age, "age: 99999999999999999999", "etag: \"a\""],
-                [-MAX, 100 - MAX, 100 - MAX, 100 - MAX, 100 - MAX + 7 * DAY],
+                &[
+                    "cache-control: max-age=2147483648",
+                    "age: 99999999999999999999",
+                    "etag: \"a\"",
+                ],
+                [-MAX, 0, 0, 0, 7 * DAY],
             ),
         ]);
     }
