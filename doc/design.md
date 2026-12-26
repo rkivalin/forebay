@@ -265,10 +265,15 @@ object may still be served by its if-error time: requests get the object
 at once. Without this every request would wait for an origin that is down
 before it got the stale object.
 
-A fetch is not tried again, but for a request that met a connection which
-the upstream had already closed: that one is sent once more on a new
-connection. The upstream's timeouts are the only limit on how long a
-request waits for a fetch.
+A fetch whose connection breaks before the head of a response has arrived
+is sent once more, on a new connection. The upstream may have closed a
+connection that forebay kept just as the request was written to it, and
+forebay cannot tell that from an upstream that broke off over the request.
+A fetch is a GET without a body, so asking twice does no harm. Nothing
+else is tried again: not a connection that does not open, not a head that
+is late, and not the second request. A pass is sent again only when
+nothing of it was written yet. The upstream's timeouts are the only limit
+on how long a request waits for a fetch.
 
 ## 8. The store
 
@@ -390,7 +395,7 @@ Each says where it would meet the code that the prototype has.
   call. Until then an upstream can be a listener of the front proxy, which
   balances.
 - **The upstream otherwise**: TLS, a `Host` of its own, timeouts as
-  settings, a fetch tried again.
+  settings, more tries of a fetch.
 - **Compression by the origin.** forebay sends the upstream one of a few
   forms of the client's `Accept-Encoding` and stores a variant for each. A
   variant is an object under the key and the values that `Vary` names,
