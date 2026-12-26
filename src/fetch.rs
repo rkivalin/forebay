@@ -586,12 +586,12 @@ impl Fetcher {
     }
 
     /// Sends a request that may reach the upstream twice to the first address
-    /// that is up, and to the next one that is as long as a connection does not open or a response
-    /// says that the server is unavailable. Gives the last response that came,
-    /// or why the last address gave none when no address gave one. When none is
-    /// up, that is the reason of a connection that did not open.
-    /// `revalidated` is the object that the conditions of a fetch are about, if
-    /// it has any.
+    /// that is up, and to the next one that is as long as a connection does not
+    /// open or a response says that the server is unavailable. Gives the last
+    /// response that came, or why the last address gave none when no address
+    /// gave one. When none is up, that is the reason of a connection that did
+    /// not open. `revalidated` is the object that the conditions of a fetch are
+    /// about, if it has any.
     async fn send_repeatable(
         &self,
         request: Request<()>,

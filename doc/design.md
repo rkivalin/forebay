@@ -310,14 +310,14 @@ and to no other.
 
 An address is **down** from the moment a connection to it does not open,
 for whatever request, and no request is sent to it while it is. forebay
-then tries by itself to open a connection to it, every 2 seconds, and the
-first one that opens puts the address back. An address is the same one in
-every route that names it, so a server that is gone costs one request the
-wait and not one of each route. When every address of an upstream is
-down, a request is answered at once, as one whose connection did not
-open: a fetch has failed, and a pass gets a 502. An address that opens
-connections and answers with errors is not down, and each request that
-may go on finds that out for itself.
+then tries by itself to open a connection to it, 2 seconds after the last
+one failed, and the first one that opens puts the address back. An address
+is the same one in every route that names it, so a server that is gone
+costs one request the wait and not one of each route. When every address
+of an upstream is down, a request is answered at once, as one whose
+connection did not open: a fetch has failed, and a pass gets a 502. An
+address that opens connections and answers with errors is not down, and
+each request that may go on finds that out for itself.
 
 The upstream's timeouts are the only limit on how long a request waits
 for a fetch, and the 5 seconds to open count anew for each address that
