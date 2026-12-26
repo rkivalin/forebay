@@ -199,17 +199,18 @@ impl Writer {
         }
     }
 
-    /// Ends the body, and puts the object into the store.
+    /// Ends the body, and puts the object into the store. The object counts
+    /// as last used at `now`.
     ///
     /// The readers learn first that the body is complete, so an error here
     /// is none to them. After one the store is as it was. Once this has been
     /// polled, it goes on when it is dropped.
-    pub async fn end(self) -> io::Result<()> {
+    pub async fn end(self, now: SystemTime) -> io::Result<()> {
         self.check()?;
         self.file.progress.send_modify(|progress| {
             progress.is_complete = true;
         });
-        blocking(move || self.file.finish()).await
+        blocking(move || self.file.finish(now)).await
     }
 
     fn check(&self) -> io::Result<()> {
@@ -468,7 +469,7 @@ impl UnfinishedFile {
     }
 
     /// Gives the file its name in the store.
-    fn finish(mut self) -> io::Result<()> {
+    fn finish(mut self, now: SystemTime) -> io::Result<()> {
         let Source {
             file,
             head,
@@ -490,7 +491,7 @@ impl UnfinishedFile {
             Object {
                 size: body_start + body_length,
                 times: head.times,
-                last_used: head.times.born,
+                last_used: now,
             },
         );
         Ok(())
@@ -810,7 +811,7 @@ mod tests {
         for part in parts {
             writer.write(Bytes::copy_from_slice(part)).await.unwrap();
         }
-        writer.end().await.unwrap();
+        writer.end(*NOW).await.unwrap();
     }
 
     /// The next part, or `None` at the end of the body.
@@ -958,13 +959,13 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_read_marks_the_use_and_a_new_object_counts_as_used_when_born() {
+    async fn an_end_and_a_read_mark_the_use_and_a_start_counts_the_birth() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         let id = id(key("/").as_str().as_bytes());
         put(&store, &key("/"), head(), &[b"body"]).await;
         let object = store.files.index.get(id).unwrap();
-        assert_eq!(object.last_used, head().times.born);
+        assert_eq!(object.last_used, *NOW);
         let length = fs::metadata(path(&store, &key("/"))).unwrap().len();
         assert_eq!(object.size, length);
 
@@ -974,7 +975,11 @@ mod tests {
             ..object
         };
         assert_eq!(store.files.index.get(id), Some(used));
-        assert_eq!(open(&dir).files.index.get(id), Some(object));
+        let born = Object {
+            last_used: head().times.born,
+            ..object
+        };
+        assert_eq!(open(&dir).files.index.get(id), Some(born));
     }
 
     #[tokio::test(start_paused = true)]
@@ -993,7 +998,7 @@ mod tests {
         }
         assert_waits(&mut reader).await;
         assert_eq!(store.times(&key("/")), None);
-        let (end, ended) = tokio::join!(part(&mut reader), writer.end());
+        let (end, ended) = tokio::join!(part(&mut reader), writer.end(*NOW));
         ended.unwrap();
         assert_eq!(end, None);
         assert_eq!(part(&mut reader).await, None, "the end stays the end");
@@ -1015,7 +1020,7 @@ mod tests {
             }
             writer.write(text.into()).await.unwrap();
         }
-        writer.end().await.unwrap();
+        writer.end(*NOW).await.unwrap();
         readers.spawn(async move { body(source.reader()).await });
         let bodies = readers.join_all().await;
         assert_eq!(bodies.len(), 10);
@@ -1041,7 +1046,7 @@ mod tests {
         let early = source.reader();
 
         let names = store.files.lock_names();
-        let end = tokio::spawn(writer.end());
+        let end = tokio::spawn(writer.end(*NOW));
         assert_eq!(body(early).await, b"new");
         let late = source.reader();
         assert_eq!(late.body_length(), Some(3));
@@ -1059,7 +1064,7 @@ mod tests {
         let writer = store.write(&key("/"), head()).await.unwrap();
         let source = writer.source();
         {
-            let mut end = pin!(writer.end());
+            let mut end = pin!(writer.end(*NOW));
             tokio::select! {
                 biased;
                 _ = &mut end => {}
@@ -1123,7 +1128,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         writer.file.source.file = source.file.clone();
         assert!(writer.write("more".into()).await.is_err());
-        assert!(writer.end().await.is_err());
+        assert!(writer.end(*NOW).await.is_err());
         let (body, end) = rest(&mut source.reader()).await;
         assert_eq!(body, b"new");
         assert!(end.is_err());
@@ -1168,7 +1173,7 @@ mod tests {
                     drop(write);
                 }
                 assert!(writer.write("more".into()).await.is_err());
-                assert!(writer.end().await.is_err());
+                assert!(writer.end(*NOW).await.is_err());
                 assert_eq!(store.times(&key("/")), None);
             }
         });
@@ -1220,7 +1225,7 @@ mod tests {
             check(&dir, "a writer", writer).await;
             let writer = store.write(&key("/"), head()).await.unwrap();
             let source = writer.source();
-            writer.end().await.unwrap();
+            writer.end(*NOW).await.unwrap();
             check(&dir, "a source", source).await;
             let reader = store.read(&key("/"), *NOW).await.unwrap().unwrap();
             check(&dir, "a reader", reader).await;
@@ -1235,7 +1240,7 @@ mod tests {
         let mut writer = store.write(&key("/"), head()).await.unwrap();
         writer.write("new".into()).await.unwrap();
         let source = writer.source();
-        assert!(writer.end().await.is_err());
+        assert!(writer.end(*NOW).await.is_err());
         assert_eq!(body(source.reader()).await, b"new");
         assert_eq!(store.times(&key("/")), None);
         assert_given_up(&source).await;
@@ -1330,7 +1335,7 @@ mod tests {
                 writer.write(vec![0; change].into()).await.unwrap();
                 changes.spawn(async move {
                     barrier.wait().await;
-                    writer.end().await
+                    writer.end(*NOW).await
                 });
             }
             for changed in changes.join_all().await {
