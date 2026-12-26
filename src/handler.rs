@@ -63,6 +63,10 @@ const UNKNOWN_UPSTREAM_CODING: OwnResponse = (
     StatusCode::BAD_GATEWAY,
     "the upstream used a transfer coding other than chunked\n",
 );
+const SWITCHED_PROTOCOL: OwnResponse = (
+    StatusCode::BAD_GATEWAY,
+    "the upstream switched to another protocol\n",
+);
 const NO_RESPONSE: OwnResponse = (StatusCode::BAD_GATEWAY, "the upstream gave no response\n");
 const LATE_RESPONSE: OwnResponse = (
     StatusCode::GATEWAY_TIMEOUT,
@@ -163,6 +167,9 @@ impl Handler {
                 Err(_) => return Err(LATE_RESPONSE),
             }
         };
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+            return Err(SWITCHED_PROTOCOL);
+        }
         if has_unknown_coding(response.headers()) {
             return Err(UNKNOWN_UPSTREAM_CODING);
         }

@@ -405,3 +405,19 @@ async fn the_name_of_the_chunked_coding_has_no_case() {
         (StatusCode::OK, "text".to_owned())
     );
 }
+
+#[tokio::test]
+async fn an_upstream_that_switches_the_protocol_is_a_502() {
+    let answer = "HTTP/1.1 101 Switching Protocols\r\n\
+        connection: upgrade\r\nupgrade: websocket\r\n\r\n";
+    let forebay = start_for(start_raw(answer).await).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let response = client.send(get("/")).await;
+    assert_eq!(
+        status_and_text(response).await,
+        (
+            StatusCode::BAD_GATEWAY,
+            "the upstream switched to another protocol\n".to_owned()
+        )
+    );
+}
