@@ -43,7 +43,7 @@ use tempfile::TempDir;
 use tokio::{
     net::TcpSocket,
     sync::oneshot,
-    task::{JoinHandle, yield_now},
+    task::{JoinHandle, block_in_place, yield_now},
 };
 
 use crate::{
@@ -195,20 +195,72 @@ fn passed(uri: &str) -> Request<Body> {
 /// The time of day. It starts at Tue, 01 Dec 2026 10:00:00 GMT, and stands
 /// still until the test moves it.
 #[derive(Clone)]
-struct TestClock(Arc<Mutex<SystemTime>>);
+struct TestClock {
+    time: Arc<Mutex<SystemTime>>,
+    hold: Arc<Mutex<Option<Hold>>>,
+}
+
+/// How a clock holds one who asks it for the time.
+struct Hold {
+    /// How many others get the time before.
+    others: usize,
+    reached: oneshot::Sender<()>,
+    released: mpsc::Receiver<()>,
+}
+
+/// One who has asked a clock for the time and does not get it before this is
+/// dropped.
+struct Held(#[expect(dead_code, reason = "its drop is what counts")] mpsc::Sender<()>);
 
 impl TestClock {
     fn new() -> Self {
         let start = UNIX_EPOCH + Duration::from_secs(1_796_119_200);
-        Self(Arc::new(Mutex::new(start)))
+        Self {
+            time: Arc::new(Mutex::new(start)),
+            hold: Arc::default(),
+        }
     }
 
     fn now(&self) -> SystemTime {
-        *self.0.lock().unwrap()
+        let now = *self.time.lock().unwrap();
+        let hold = {
+            let mut hold = self.hold.lock().unwrap();
+            match &mut *hold {
+                Some(Hold { others: 0, .. }) => hold.take(),
+                Some(hold) => {
+                    hold.others -= 1;
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(hold) = hold {
+            let _ = hold.reached.send(());
+            // Nothing is sent: it returns when the test drops the other end.
+            let _ = block_in_place(|| hold.released.recv());
+        }
+        now
     }
 
     fn advance(&self, seconds: u64) {
-        *self.0.lock().unwrap() += Duration::from_secs(seconds);
+        *self.time.lock().unwrap() += Duration::from_secs(seconds);
+    }
+
+    /// Holds the one who asks for the time after so many others, and gives
+    /// what waits for that. The time that it gets in the end is the one at
+    /// which it asked. The test needs a runtime of several threads.
+    fn hold(&self, others: usize) -> impl Future<Output = Held> {
+        let (reached, is_reached) = oneshot::channel();
+        let (release, released) = mpsc::channel();
+        *self.hold.lock().unwrap() = Some(Hold {
+            others,
+            reached,
+            released,
+        });
+        async {
+            in_time(is_reached).await.unwrap();
+            Held(release)
+        }
     }
 }
 

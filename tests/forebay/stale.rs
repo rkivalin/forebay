@@ -390,3 +390,28 @@ async fn an_object_that_forbids_it_is_never_served_stale() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_while_a_request_is_looked_up_starts_no_fetch() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with(&mut origin, "max-age=60, stale-if-error=300").await;
+    forebay.clock.advance(60);
+    let mut client = Client::connect(forebay.address()).await;
+    let first = tokio::spawn(async move { client.send(get("/")).await });
+    let exchange = origin.request().await;
+
+    let mut client = Client::connect(forebay.address()).await;
+    let held = forebay.clock.hold(0);
+    let second = tokio::spawn(async move { client.send(get("/")).await });
+    let held = held.await;
+    forebay.clock.advance(1);
+    fail(&forebay, &mut origin, exchange, true).await;
+    drop(held);
+    let response = tokio::select! {
+        response = second => response.unwrap(),
+        exchange = origin.request() => panic!("the origin got {:?}", exchange.request),
+    };
+    let expected = "forebay; hit; ttl=-1; detail=stale-if-error";
+    check_is_old(response, expected, "old").await;
+    status_and_text(first.await.unwrap()).await;
+}

@@ -178,8 +178,9 @@ impl Handler {
     ) -> Result<(Response<Content>, Member), OwnResponse> {
         let is_head = request.method() == Method::HEAD;
         let (fwd, waiting) = loop {
-            let now = (self.clock)();
+            // In this order: a failure that the state has is not after `now`.
             let object = self.store.state(key);
+            let now = (self.clock)();
             if let Some(object) = object
                 && let Some((reader, decision)) = self.read(key, object, now).await
             {
