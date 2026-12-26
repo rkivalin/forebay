@@ -12,6 +12,7 @@ mod host;
 mod log;
 mod origin;
 mod pass;
+mod purge;
 mod revalidation;
 mod shutdown;
 mod stale;

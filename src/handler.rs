@@ -28,6 +28,7 @@ use crate::{
     policy::{self, Key, ObjectDecision, ObjectState, PassReason, RequestDecision, StaleReason},
     route,
     store::{Reader, Store},
+    token::Token,
 };
 
 /// A response that forebay makes itself: its status and its text.
@@ -54,7 +55,15 @@ const INVALID_HOST: OwnResponse = (
 const NO_ROUTE: OwnResponse = (StatusCode::NOT_FOUND, "no route takes this request\n");
 const NO_PURGE: OwnResponse = (
     StatusCode::METHOD_NOT_ALLOWED,
-    "forebay purges nothing yet\n",
+    "forebay has no [purge] in its configuration\n",
+);
+const WRONG_TOKEN: OwnResponse = (
+    StatusCode::FORBIDDEN,
+    "the request does not have the token of a purge\n",
+);
+const NOT_PURGED: OwnResponse = (
+    StatusCode::INTERNAL_SERVER_ERROR,
+    "forebay cannot remove the object\n",
 );
 const UNKNOWN_CODING: OwnResponse = (
     StatusCode::NOT_IMPLEMENTED,
@@ -90,15 +99,18 @@ pub struct Body {
 /// Answers requests.
 pub struct Handler {
     routes: Vec<Route>,
+    /// Without it nothing can be purged.
+    purge_token: Option<Token>,
     store: Store,
     clock: Clock,
     fetcher: Fetcher,
 }
 
 impl Handler {
-    pub fn new(routes: Vec<Route>, store: Store, clock: Clock) -> Self {
+    pub fn new(routes: Vec<Route>, purge_token: Option<Token>, store: Store, clock: Clock) -> Self {
         Self {
             routes,
+            purge_token,
             fetcher: Fetcher::new(store.clone(), clock.clone()),
             store,
             clock,
@@ -135,10 +147,10 @@ impl Handler {
         log: &mut LogLine,
     ) -> Result<Response<Content>, OwnResponse> {
         let host = host(&request)?.to_owned();
-        if request.method().as_str() == "PURGE" {
-            return Err(NO_PURGE);
-        }
         let route = route::find(&self.routes, &host, request.uri().path()).ok_or(NO_ROUTE)?;
+        if request.method().as_str() == "PURGE" {
+            return self.purge(&host, &request, log).await;
+        }
         let to = Destination::new(&host, route.upstream.clone());
         let decision =
             policy::decide_request(request.method(), &host, request.uri(), request.headers());
@@ -152,6 +164,27 @@ impl Handler {
             RequestDecision::LookUp(key) => self.look_up(request, &key, &to, log).await?,
         };
         Ok(with_cache_status(response, member))
+    }
+
+    /// Purges the object that a GET for the same `host`, path and query is
+    /// answered from, if the request has the token.
+    async fn purge(
+        &self,
+        host: &str,
+        request: &Request<Incoming>,
+        log: &mut LogLine,
+    ) -> Result<Response<Content>, OwnResponse> {
+        let token = self.purge_token.as_ref().ok_or(NO_PURGE)?;
+        if !token.is_in(request.headers()) {
+            return Err(WRONG_TOKEN);
+        }
+        let key = Key::of_request(host, request.uri());
+        self.fetcher.purge(&key).await.map_err(|_| NOT_PURGED)?;
+        log.cache = Some("purged");
+        let mut response = Response::new(Content::Own(Full::default()));
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        add_date(response.headers_mut(), (self.clock)());
+        Ok(response)
     }
 
     /// The response from the object with this key, from a fetch or, where that
@@ -185,7 +218,8 @@ impl Handler {
                     log.cache = Some("stale");
                     member.detail = Some(reason.token());
                     if needs_fetch {
-                        // When the store has changed, a fetch has just ended.
+                        // When the store has changed, a fetch or a purge has just
+                        // ended, and when a purge runs, the object is as good as gone.
                         let _ = self.fetcher.join(key, Some(object), &request, to);
                     }
                 }
@@ -204,15 +238,20 @@ impl Handler {
             if let Some(waiting) = self.fetcher.join(key, object, &request, to) {
                 break (if is_absent { "uri-miss" } else { "stale" }, waiting);
             }
+            self.fetcher.purge_is_over(key).await;
         };
 
         let has_joined = waiting.has_joined();
         let fetched = waiting.fetched().await.map_err(no_response)?;
         let now = (self.clock)();
         let (reader, member) = match fetched {
-            Fetched::Stored(reader) => {
-                let status = reader.head().status;
-                (reader, Member::stored(fwd, status, has_joined))
+            Fetched::Stored { object, is_purged } => {
+                let mut member = Member::stored(fwd, object.head().status, has_joined);
+                if is_purged {
+                    member.is_stored = false;
+                    member.detail = Some("purged");
+                }
+                (object, member)
             }
             Fetched::Refreshed(reader) => {
                 log.cache = Some("revalidated");
@@ -399,8 +438,8 @@ struct LogLine {
     path: String,
     /// `None` until the response has a head.
     status: Option<u16>,
-    /// What the cache did: hit, stale, revalidated, miss or pass. `None` when
-    /// it had no part.
+    /// What the cache did: hit, stale, revalidated, miss, pass or purged.
+    /// `None` when it had no part.
     cache: Option<&'static str>,
     bytes: usize,
 }

@@ -11,7 +11,7 @@ use tokio::{
     time::sleep,
 };
 
-use crate::{Clock, config::Config, handler::Handler, store::Store};
+use crate::{Clock, config::Config, handler::Handler, store::Store, token::Token};
 
 /// How long to leave the listener alone when it gives no connection, such as
 /// when the process has no file descriptor left.
@@ -26,10 +26,15 @@ pub struct Server {
     task: JoinHandle<()>,
 }
 
-/// Opens the store in the directory of `config`, then listens on its address
-/// and answers requests by it, in the background. The time of day comes from
-/// `clock`. An error says what could not be done.
+/// Reads the token of a purge if `config` names its file, opens the store in
+/// the directory of `config`, then listens on its address and answers requests
+/// by it, in the background. The time of day comes from `clock`. An error says
+/// what could not be done.
 pub async fn start(config: Config, clock: Clock) -> io::Result<Server> {
+    let purge_token = config
+        .purge
+        .map(|purge| Token::load(&purge.token_file))
+        .transpose()?;
     let now = clock();
     let cache = config.cache;
     let store = spawn_blocking(move || Store::open(&cache.dir, cache.size, now))
@@ -42,7 +47,12 @@ pub async fn start(config: Config, clock: Clock) -> io::Result<Server> {
         )
     })?;
     let address = listener.local_addr()?;
-    let handler = Arc::new(Handler::new(config.routes, store.clone(), clock));
+    let handler = Arc::new(Handler::new(
+        config.routes,
+        purge_token,
+        store.clone(),
+        clock,
+    ));
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(serve(listener, handler.clone(), stopped));
     Ok(Server {
@@ -63,7 +73,7 @@ impl Server {
 
     /// How many fetches run. One runs until its object is in the store, or
     /// until it is known that there will be none. A request for its key joins
-    /// it until then.
+    /// it until then. One that a purge cut off does not count.
     pub fn running_fetches(&self) -> usize {
         self.handler.running_fetches()
     }

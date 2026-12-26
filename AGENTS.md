@@ -47,9 +47,11 @@ from them, it says so, and the design holds.
   the order in which they are evicted.
 - `src/fetch.rs` sends the requests to the upstreams, and has the fetch: one
   at a time for a key, which revalidates the object that is there, stores
-  what comes or refreshes the object, and tells all who wait.
+  what comes or refreshes the object, and tells all who wait. It has the
+  purge too, which removes an object and cuts off the fetch for its key.
 - `src/handler.rs` answers one request: from an object, fresh or stale, from
-  a fetch, with a pass or with a refusal, adds `Cache-Status` and logs it.
+  a fetch, with a pass or with a refusal, adds `Cache-Status` and logs it. It
+  has a purge carried out for one who has the token.
 - `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is
   the origin that a test scripts, `client.rs` one connection of a client,
   and `main.rs` starts forebay between the two, with a clock that the test

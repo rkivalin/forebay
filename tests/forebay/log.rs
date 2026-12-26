@@ -99,7 +99,7 @@ async fn each_request_is_one_line() {
         r#"method="GET" host="www.example.com" path="/a" status=400 bytes=52 time="#,
         r#"method="GET" path="/a" status=400 bytes=31 time="#,
         r#"method="GET" host="files.example.com:8080" path="/b" status=404 bytes=28 time="#,
-        r#"method="PURGE" host="www.example.com" path="/a" status=405 bytes=27 time="#,
+        r#"method="PURGE" host="www.example.com" path="/a" status=405 bytes=44 time="#,
         r#"method="GET" host="www.example.com" path="/a/c" cache="miss" bytes=0 time="#,
     ];
     let lines = lines();

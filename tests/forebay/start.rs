@@ -40,6 +40,34 @@ async fn an_address_that_is_taken_is_an_error_of_the_start() {
 }
 
 #[tokio::test]
+async fn a_token_file_that_gives_no_token_is_an_error_of_the_start() {
+    let dir = TempDir::new().unwrap();
+    let (cache, token) = (dir.path().join("cache"), dir.path().join("token"));
+    let empty = "it has no token";
+    let invalid = "the token has a byte that is not visible ASCII, such as a space or a newline";
+    for (text, expected) in [
+        (None, "No such file or directory (os error 2)"),
+        (Some(&b""[..]), empty),
+        (Some(b"\n"), empty),
+        (Some(b"made up"), invalid),
+        (Some(b"made-up\xe9"), invalid),
+        (Some(b"made-up\n\n"), invalid),
+    ] {
+        if let Some(text) = text {
+            fs::write(&token, text).unwrap();
+        }
+        let config = format!("purge = {{ token_file = {token:?} }}\n{ROUTE}");
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let started = try_start(listen, &cache, &TestClock::new(), &config).await;
+        let error = started.err().expect("the start fails").to_string();
+        let path = token.display();
+        let expected = format!("cannot use the token file {path}: {expected}");
+        assert_eq!(error, expected);
+        assert!(!cache.exists(), "the start changes nothing");
+    }
+}
+
+#[tokio::test]
 async fn a_directory_of_another_program_is_an_error_of_the_start() {
     let dir = TempDir::new().unwrap();
     let tmp = dir.path().join("tmp");

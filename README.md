@@ -5,9 +5,8 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype and **not ready for use**. It caches, with the first two
-of the three milestones of [doc/design.md](doc/design.md) and the eviction
-of the third:
+It is a prototype and **not ready for use**. It has the three milestones of
+[doc/design.md](doc/design.md):
 
 - It stores the response to a GET where the headers of the origin allow it
   and say for how long, and answers from the object while that is fresh, also
@@ -26,12 +25,9 @@ of the third:
   are at nine tenths of it: first those past their keep time (§6 of the
   design), then the ones that were used longest ago. A file that is still
   being written does not count, so the disk needs some room above `size`.
+- A `PURGE` with a token removes an object ([below](#purge)).
 - A `Cache-Status` header (RFC 9211) in each response of an origin and a
   field in the log say what the cache did.
-
-It lacks the rest of the third:
-
-- No purge: a `PURGE` gets a 405.
 
 A client that asks for a part of an object, with `Range`, gets the whole.
 
@@ -93,6 +89,39 @@ curl -i -H 'Host: www.example.com' http://127.0.0.1:6081/
 
 It logs a line for each request on standard error. SIGTERM or Ctrl-C
 stops it once the requests in progress have finished.
+
+## Purge
+
+forebay removes an object when it is asked to with a token. The token is in a
+file of its own, on one line, and has only visible ASCII without a space.
+Whoever reaches the listener, also through the front proxy, may try one, so
+make it long and random:
+
+```sh
+(umask 077 && openssl rand -hex 32 > purge-token)
+```
+
+The configuration names the file, which forebay has to be allowed to read:
+
+```toml
+[purge]
+token_file = "/etc/forebay/purge-token"
+```
+
+forebay reads it once, when it starts, and does not start when it finds no
+token there. This then removes the object that a GET for the same host, path
+and query is answered from, and no other:
+
+```sh
+curl -i -X PURGE -H 'Host: www.example.com' \
+  -H "Authorization: Bearer $(cat purge-token)" \
+  'http://127.0.0.1:6081/a?b=c'
+```
+
+The answer is a 204, whether there was an object or not, a 403 without the
+right token, and a 405 when the configuration has no `[purge]`. A fetch that
+runs for the URL at that moment still answers those who wait for it, and
+stores nothing. §9 of the design has the rest.
 
 ## License
 

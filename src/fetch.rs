@@ -5,7 +5,10 @@ use std::{
     error::Error,
     io, iter,
     pin::{Pin, pin},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, ready},
     time::{Duration, SystemTime},
 };
@@ -22,7 +25,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioTimer},
 };
 use tokio::{
-    sync::{oneshot, watch},
+    sync::{self, oneshot, watch},
     time::{Instant, Sleep, sleep, timeout_at},
 };
 
@@ -122,7 +125,12 @@ pub struct NotStored {
 /// What a fetch gives to a request.
 pub enum Fetched {
     /// The object, which may still be written.
-    Stored(Reader),
+    Stored {
+        object: Reader,
+        /// Whether a purge cut the fetch off, so that this is not in the
+        /// store, or not for long.
+        is_purged: bool,
+    },
     /// The object that a 304 refreshed, which may still be written.
     Refreshed(Reader),
     /// The stale object that may be served although the fetch failed.
@@ -138,8 +146,8 @@ pub enum Fetched {
     Nothing,
 }
 
-/// Sends requests to the upstreams, and stores what a fetch brings. A clone
-/// shares the connections and the fetches.
+/// Sends requests to the upstreams, and stores what a fetch brings, unless a
+/// purge comes in between. A clone shares the connections and the fetches.
 #[derive(Clone)]
 pub struct Fetcher {
     client: Client<HttpConnector, RequestBody>,
@@ -170,9 +178,11 @@ impl Fetcher {
         }
     }
 
-    /// How many fetches run, which are those that a request may join.
+    /// How many fetches run that a request may join. One that a purge cut off
+    /// is not among them.
     pub fn running(&self) -> usize {
-        self.running.lock().len()
+        let is_fetch = |occupant: &&Occupant| matches!(occupant, Occupant::Fetch { .. });
+        self.running.lock().values().filter(is_fetch).count()
     }
 
     /// Joins the fetch that runs for `key`, or starts one, which goes on
@@ -180,8 +190,10 @@ impl Fetcher {
     /// once.
     ///
     /// `object` is the state that the store gave for the key. When none runs
-    /// and the store has another by now, this gives `None`, and the store is
-    /// to be asked again. A fetch that starts sends a GET with what `request` has.
+    /// and the store has another by now, or while a purge runs, this gives
+    /// `None`, and the store is to be asked again after
+    /// [`purge_is_over`](Self::purge_is_over). A fetch that starts sends a GET
+    /// with what `request` has.
     pub fn join<B>(
         &self,
         key: &Key,
@@ -189,22 +201,33 @@ impl Fetcher {
         request: &Request<B>,
         to: &Destination,
     ) -> Option<Waiting> {
-        let mut fetches = self.running.lock();
-        if let Some(outcome) = fetches.get(key) {
-            return Some(Waiting {
-                outcome: outcome.clone(),
-                own: None,
-            });
+        let mut running = self.running.lock();
+        match running.get(key) {
+            Some(Occupant::Fetch { outcome, link }) => {
+                return Some(Waiting {
+                    outcome: outcome.clone(),
+                    link: link.clone(),
+                    own: None,
+                });
+            }
+            Some(Occupant::Purge(_)) => return None,
+            None => {}
         }
         if self.store.state(key) != object {
             return None;
         }
         let (outcome, receiver) = watch::channel(None);
         let (own, own_receiver) = oneshot::channel();
-        fetches.insert(key.clone(), receiver.clone());
-        drop(fetches);
+        let link = Arc::new(Link::default());
+        let occupant = Occupant::Fetch {
+            outcome: receiver.clone(),
+            link: link.clone(),
+        };
+        running.insert(key.clone(), occupant);
+        drop(running);
         let place = Place {
             key: key.clone(),
+            link: link.clone(),
             running: self.running.clone(),
         };
         let waiters = Waiters { outcome, own };
@@ -213,8 +236,44 @@ impl Fetcher {
         tokio::spawn(async move { fetcher.fetch(place, request, &to, waiters).await });
         Some(Waiting {
             outcome: receiver,
+            link,
             own: Some(own_receiver),
         })
+    }
+
+    /// Returns when the purge that runs for `key` is over, or at once when
+    /// none does.
+    pub async fn purge_is_over(&self, key: &Key) {
+        let over = match self.running.lock().get(key) {
+            Some(Occupant::Purge(over)) => over.clone(),
+            _ => return,
+        };
+        self::over(over).await;
+    }
+
+    /// Removes the object with this key, if there is one, and cuts the fetch
+    /// that runs for the key off from it. When this returns, the store has no
+    /// object for the key but one of a fetch that started after that. It goes
+    /// on when it is dropped.
+    ///
+    /// After an error, which is logged, the object is still there.
+    pub async fn purge(&self, key: &Key) -> io::Result<()> {
+        let (fetcher, key) = (self.clone(), key.clone());
+        let purged = tokio::spawn(async move {
+            let (_place, link) = loop {
+                match fetcher.running.take_for_purge(&key) {
+                    Ok(taken) => break taken,
+                    Err(other) => over(other).await,
+                }
+            };
+            if let Some(link) = link {
+                link.changes_are_over().await;
+            }
+            fetcher.remove_object(&key).await
+        });
+        purged
+            .await
+            .unwrap_or_else(|error| Err(io::Error::other(error)))
     }
 
     async fn fetch(
@@ -239,7 +298,7 @@ impl Fetcher {
         let answer = match self.send_repeatable(request, to, revalidated).await {
             Ok(answer) => answer,
             Err(why) => {
-                let stale = self.fail(key, object, None);
+                let stale = self.fail(&place, object, None).await;
                 drop(place);
                 return waiters.tell(stale.unwrap_or(Outcome::NoResponse(why)));
             }
@@ -256,18 +315,22 @@ impl Fetcher {
         if let FetchDecision::Refreshed(times) = decision
             && let Some(object) = object
         {
+            if place.link.is_cut() {
+                return waiters.tell(Outcome::Nothing);
+            }
             let headers = response.into_parts().0.headers;
             return self.refresh(place, object, times, &headers, waiters).await;
         }
         if decision == FetchDecision::Failed {
-            let stale = self.fail(key, object, Some(response.status()));
+            let status = response.status();
+            let stale = self.fail(&place, object, Some(status)).await;
             drop(place);
             return match stale {
                 Some(stale) => waiters.tell(stale),
                 None => waiters.give(NotStored { response, detail }),
             };
         }
-        self.remove(key).await;
+        self.remove(&place).await;
         drop(place);
         if decision == FetchDecision::NotRefreshed {
             return waiters.tell(Outcome::Nothing);
@@ -278,14 +341,15 @@ impl Fetcher {
     /// Notes that a fetch has just failed. Gives what those who wait learn
     /// when `object`, the one that was there, may still be served. `status`
     /// is the one that the upstream gave, if it gave a response.
-    fn fail(
+    async fn fail(
         &self,
-        key: &Key,
+        place: &Place,
         object: Option<Reader>,
         status: Option<StatusCode>,
     ) -> Option<Outcome> {
         let now = (self.clock)();
-        self.store.mark_failed(key, now);
+        let _change = place.link.change().await?;
+        self.store.mark_failed(&place.key, now);
         let object = object.filter(|object| object.head().times.is_served_on_failure(now))?;
         Some(Outcome::Stale {
             object: object.source(),
@@ -303,18 +367,40 @@ impl Fetcher {
         })
     }
 
-    async fn remove(&self, key: &Key) {
-        if let Err(error) = self.store.remove(key).await {
+    /// Removes the object that a fetch is for, unless that is cut off.
+    async fn remove(&self, place: &Place) {
+        if let Some(_change) = place.link.change().await {
+            let _ = self.remove_object(&place.key).await;
+        }
+    }
+
+    /// Removes the object with this key. An error is logged.
+    async fn remove_object(&self, key: &Key) -> io::Result<()> {
+        let removed = self.store.remove(key).await;
+        removed.inspect_err(|error| {
             tracing::warn!(
                 "cannot remove the object of {}: {error}",
                 key.without_query()
             );
+        })
+    }
+
+    /// Ends the body of an object, and puts the object into the store unless
+    /// the fetch is cut off.
+    async fn end(&self, place: &Place, writer: Writer) {
+        let ended = match place.link.change().await {
+            Some(_change) => writer.end((self.clock)()).await,
+            None => writer.end_without_storing(),
+        };
+        if let Err(error) = ended {
+            log_not_stored(&place.key, &error);
         }
     }
 
     /// Stores an object again with new times and with the headers of a 304
-    /// laid over its own. When its body cannot be read, it is removed. When it
-    /// cannot be stored for another reason, the store stays as it was.
+    /// laid over its own, unless the fetch is cut off. When its body cannot be
+    /// read, it is removed. When it cannot be stored for another reason, the
+    /// store stays as it was.
     async fn refresh(
         &self,
         place: Place,
@@ -345,7 +431,7 @@ impl Fetcher {
                     match error {
                         CopyError::NotRead(error) => {
                             log_not_read(&place.key, &error);
-                            self.remove(&place.key).await;
+                            self.remove(&place).await;
                         }
                         CopyError::NotWritten(error) => log_not_stored(&place.key, &error),
                     }
@@ -355,9 +441,7 @@ impl Fetcher {
                 }
             }
         }
-        if let Err(error) = writer.end((self.clock)()).await {
-            log_not_stored(&place.key, &error);
-        }
+        self.end(&place, writer).await;
     }
 
     /// Starts to store a response, or gives `None` when the store does not
@@ -388,8 +472,9 @@ impl Fetcher {
         }
     }
 
-    /// Writes the body as it arrives and puts the object into the store. When
-    /// the body does not come to its end, the store stays as it was.
+    /// Writes the body as it arrives and puts the object into the store, unless
+    /// the fetch is cut off. When the body does not come to its end, the store
+    /// stays as it was.
     async fn write_body(&self, place: Place, mut writer: Writer, mut body: UpstreamBody) {
         while let Some(frame) = body.frame().await {
             let written = match frame.map(Frame::into_data) {
@@ -397,7 +482,7 @@ impl Fetcher {
                 // Trailers are not stored.
                 Ok(Err(_)) => Ok(()),
                 Err(_) => {
-                    self.store.mark_failed(&place.key, (self.clock)());
+                    self.fail(&place, None, None).await;
                     // A request that comes now is not to join.
                     drop(place);
                     return;
@@ -409,9 +494,7 @@ impl Fetcher {
                 return;
             }
         }
-        if let Err(error) = writer.end((self.clock)()).await {
-            log_not_stored(&place.key, &error);
-        }
+        self.end(&place, writer).await;
     }
 
     /// The client for the first try of a request with this method. A connection
@@ -521,26 +604,120 @@ impl Fetcher {
     }
 }
 
-/// The fetches that run, each with what tells its outcome.
+/// What runs for a key, of which there is one at a time.
+enum Occupant {
+    Fetch {
+        outcome: watch::Receiver<Option<Outcome>>,
+        link: Arc<Link>,
+    },
+    /// Its sender is dropped when the purge is over.
+    Purge(watch::Receiver<()>),
+}
+
+/// What runs for the keys.
 #[derive(Default)]
-struct Running(Mutex<HashMap<Key, watch::Receiver<Option<Outcome>>>>);
+struct Running(Mutex<HashMap<Key, Occupant>>);
 
 impl Running {
-    fn lock(&self) -> MutexGuard<'_, HashMap<Key, watch::Receiver<Option<Outcome>>>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<Key, Occupant>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the place of `key` for a purge, and cuts off the fetch that has
+    /// it, whose link this gives too. When another purge has it, this gives
+    /// what tells that that one is over.
+    fn take_for_purge(
+        self: &Arc<Self>,
+        key: &Key,
+    ) -> Result<(PurgePlace, Option<Arc<Link>>), watch::Receiver<()>> {
+        let mut running = self.lock();
+        let link = match running.get(key) {
+            Some(Occupant::Purge(other)) => return Err(other.clone()),
+            Some(Occupant::Fetch { link, .. }) => {
+                link.cut();
+                Some(link.clone())
+            }
+            None => None,
+        };
+        let (is_over, receiver) = watch::channel(());
+        running.insert(key.clone(), Occupant::Purge(receiver));
+        let place = PurgePlace {
+            key: key.clone(),
+            running: self.clone(),
+            _is_over: is_over,
+        };
+        Ok((place, link))
     }
 }
 
-/// The place of a fetch among those that run. A request that comes after it
-/// is dropped starts another.
+/// Returns when the purge that has the sender is over.
+async fn over(mut purge: watch::Receiver<()>) {
+    // Nothing is sent: it returns when the sender is dropped.
+    let _ = purge.changed().await;
+}
+
+/// The place of a fetch among what runs. A request that comes after it is
+/// dropped starts another.
 struct Place {
     key: Key,
+    link: Arc<Link>,
     running: Arc<Running>,
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
+        let mut running = self.running.lock();
+        // Once it is cut, the place is that of another.
+        if !self.link.is_cut() {
+            running.remove(&self.key);
+        }
+    }
+}
+
+/// The place of a purge among what runs. No fetch starts for the key until it
+/// is dropped.
+struct PurgePlace {
+    key: Key,
+    running: Arc<Running>,
+    _is_over: watch::Sender<()>,
+}
+
+impl Drop for PurgePlace {
+    fn drop(&mut self) {
         self.running.lock().remove(&self.key);
+    }
+}
+
+/// What ties a fetch to the object of its key until a purge cuts it.
+#[derive(Default)]
+struct Link {
+    /// Changes only under the lock of what runs, when the purge takes the
+    /// place of the fetch.
+    is_cut: AtomicBool,
+    /// Held while the fetch changes the store.
+    changing: sync::Mutex<()>,
+}
+
+impl Link {
+    fn is_cut(&self) -> bool {
+        self.is_cut.load(Ordering::Acquire)
+    }
+
+    /// Lets no other change begin. One may still be in progress.
+    fn cut(&self) {
+        self.is_cut.store(true, Ordering::Release);
+    }
+
+    /// Lets the fetch change the store until what this gives is dropped, or
+    /// gives `None` when it is cut off.
+    async fn change(&self) -> Option<sync::MutexGuard<'_, ()>> {
+        let changing = self.changing.lock().await;
+        (!self.is_cut()).then_some(changing)
+    }
+
+    /// Returns, once it is cut, when the last change is over.
+    async fn changes_are_over(&self) {
+        drop(self.changing.lock().await);
     }
 }
 
@@ -589,6 +766,7 @@ impl Waiters {
 /// A request that waits for a fetch.
 pub struct Waiting {
     outcome: watch::Receiver<Option<Outcome>>,
+    link: Arc<Link>,
     /// Gives a response that is not stored, to the request that started the
     /// fetch.
     own: Option<oneshot::Receiver<NotStored>>,
@@ -600,14 +778,22 @@ impl Waiting {
         self.own.is_none()
     }
 
-    /// Waits for what the fetch gives.
+    /// Waits for what the fetch gives. An object that was purged since is not
+    /// given: what the upstream sent for it is, and else nothing.
     pub async fn fetched(mut self) -> Result<Fetched, NoResponse> {
         let outcome = match self.outcome.wait_for(Option::is_some).await {
             Ok(outcome) => outcome.clone(),
             Err(_) => None,
         };
+        let is_purged = self.link.is_cut();
         match outcome {
-            Some(Outcome::Stored(source)) => Ok(Fetched::Stored(source.reader())),
+            Some(Outcome::Stored(source)) => Ok(Fetched::Stored {
+                object: source.reader(),
+                is_purged,
+            }),
+            Some(Outcome::Refreshed(_) | Outcome::Stale { .. }) if is_purged => {
+                Ok(Fetched::Nothing)
+            }
             Some(Outcome::Refreshed(source)) => Ok(Fetched::Refreshed(source.reader())),
             Some(Outcome::Stale { object, status }) => Ok(Fetched::Stale {
                 object: object.reader(),
@@ -798,6 +984,65 @@ mod tests {
 
     use super::*;
 
+    /// A head that is a 200 with these times and no headers.
+    fn head(times: Times) -> Head {
+        Head {
+            times,
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+        }
+    }
+
+    /// The times of an object that is past all of them at `now`.
+    fn over_at(now: SystemTime) -> Times {
+        Times {
+            born: now,
+            fresh: now,
+            while_revalidate: now,
+            if_error: now,
+            keep: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn who_learns_after_a_purge_what_a_fetch_gave_gets_no_purged_object() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = Store::open(dir.path(), u64::MAX, now).unwrap();
+        let key = Key::new("www.example.com", "/");
+        let writer = store.write(&key, head(over_at(now))).await.unwrap();
+        let object = writer.source();
+        let status = Some(StatusCode::BAD_GATEWAY);
+        for (outcome, before, after) in [
+            (Outcome::Stored(object.clone()), "stored", "stored, purged"),
+            (Outcome::Refreshed(object.clone()), "refreshed", "nothing"),
+            (Outcome::Stale { object, status }, "stale", "nothing"),
+            (Outcome::Nothing, "nothing", "nothing"),
+        ] {
+            for (is_cut, expected) in [(false, before), (true, after)] {
+                let (_sender, receiver) = watch::channel(Some(outcome.clone()));
+                let link = Arc::new(Link::default());
+                if is_cut {
+                    link.cut();
+                }
+                let waiting = Waiting {
+                    outcome: receiver,
+                    link,
+                    own: None,
+                };
+                let got = match waiting.fetched().await {
+                    Ok(Fetched::Stored { is_purged, .. }) if is_purged => "stored, purged",
+                    Ok(Fetched::Stored { .. }) => "stored",
+                    Ok(Fetched::Refreshed(_)) => "refreshed",
+                    Ok(Fetched::Stale { .. }) => "stale",
+                    Ok(Fetched::Nothing) => "nothing",
+                    Ok(Fetched::NotStored(_)) | Err(_) => "something else",
+                };
+                assert_eq!(got, expected, "{before}, purged: {is_cut}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn no_fetch_starts_when_the_store_has_changed_since_it_was_asked() {
         let dir = TempDir::new().unwrap();
@@ -808,19 +1053,8 @@ mod tests {
         let to = Destination::new("www.example.com", Authority::from_static("127.0.0.1:1"));
         let join = |object| fetcher.join(&key, object, &Request::new(()), &to);
 
-        let times = Times {
-            born: now,
-            fresh: now,
-            while_revalidate: now,
-            if_error: now,
-            keep: now,
-        };
-        let head = Head {
-            times,
-            status: StatusCode::OK,
-            headers: HeaderMap::new(),
-        };
-        let writer = store.write(&key, head).await.unwrap();
+        let times = over_at(now);
+        let writer = store.write(&key, head(times)).await.unwrap();
         writer.end(now).await.unwrap();
         store.mark_failed(&key, now);
         let object = |failed| Some(ObjectState { times, failed });
