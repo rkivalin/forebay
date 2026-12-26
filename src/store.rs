@@ -2550,6 +2550,30 @@ mod tests {
     }
 
     #[test]
+    fn whoever_waits_for_the_names_gets_a_turn_after_each_object() {
+        let dir = TempDir::new().unwrap();
+        let store = open_with_all(&dir, 5);
+        let files = &store.files;
+        let eviction = Waiter::default();
+        thread::scope(|scope| {
+            let mut names = files.lock_names();
+            scope.spawn(|| eviction.run(|| files.evict(after(11))));
+            // The first turn of the removal is to read the index.
+            for removed in 0..=6 {
+                eviction.sleeps();
+                let waiter = Arc::new(Waiter::default());
+                let waiting = waiter.clone();
+                let next = scope.spawn(move || waiting.run(|| files.lock_names()));
+                waiter.sleeps();
+                drop(names);
+                names = next.join().unwrap();
+                assert_eq!(left(&store), SMALL[removed..], "in turn {removed}");
+            }
+        });
+        assert_eq!(left(&store), SMALL[7..]);
+    }
+
+    #[test]
     fn a_file_that_cannot_be_removed_leaves_its_turn_to_the_next() {
         for (stuck, expected) in [
             (&SMALL[..0], &SMALL[2..]),
