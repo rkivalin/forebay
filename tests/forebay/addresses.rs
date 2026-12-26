@@ -495,6 +495,30 @@ async fn forebay_tries_every_2_seconds() {
 }
 
 #[tokio::test]
+async fn a_connection_that_forebay_cannot_make_takes_no_address_down() {
+    // The system refuses to connect to a link-local address without a zone, and
+    // sends nothing.
+    let unusable = "[fe80::1]:80".parse().unwrap();
+    let mut second = Origin::start().await;
+    let forebay = start_for_all(&[unusable, second.address()]).await;
+    for request in repeatable() {
+        let method = request.method().clone();
+        let response = send(&forebay, request);
+        second.request().await.answer(Response::new(whole("here")));
+        check(response.await.unwrap(), &method, 200, "here").await;
+    }
+    // It is still the first that is up.
+    for request in single() {
+        let response = send(&forebay, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    }
+    second.got_nothing();
+    let lines = log::lines();
+    let is_down = |line: &String| line.contains(" is down: ");
+    assert!(!lines.iter().any(is_down), "{lines:#?}");
+}
+
+#[tokio::test]
 async fn a_try_has_5_seconds_too() {
     let ((listener, _first), silent) = silent_upstream().await;
     let forebay = start_for_all(&[silent]).await;

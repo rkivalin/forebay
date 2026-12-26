@@ -3,7 +3,6 @@
 use std::{
     collections::HashMap,
     error::Error,
-    fmt::Display,
     io, iter,
     pin::{Pin, pin},
     sync::{
@@ -662,8 +661,8 @@ impl Fetcher {
             .await
     }
 
-    /// Sends a request to this address with this client. The address is down
-    /// when the connection does not open.
+    /// Sends a request to this address with this client. The address learns of
+    /// a connection that did not open.
     async fn send_with(
         &self,
         client: &Client<HttpConnector, RequestBody>,
@@ -694,13 +693,12 @@ impl Fetcher {
             match timeout_at(deadline, &mut response).await {
                 Ok(Ok(response)) => break response,
                 Ok(Err(error)) if error.is_connect() => {
-                    if is_timeout(&error) {
-                        let why = format_args!("no connection opened in {CONNECT_TIMEOUT:?}");
-                        address.did_not_open(&why);
-                        return Err(NoResponse::NotOpenedInTime);
-                    }
-                    address.did_not_open(first_cause(&error));
-                    return Err(NoResponse::NotOpened);
+                    address.did_not_open(&error);
+                    return Err(if is_timeout(&error) {
+                        NoResponse::NotOpenedInTime
+                    } else {
+                        NoResponse::NotOpened
+                    });
                 }
                 Ok(Err(error)) if is_unreadable_head(&error) => {
                     return Err(NoResponse::UnreadableHead);
@@ -1088,14 +1086,6 @@ fn is_timeout(error: &legacy::Error) -> bool {
     iter::successors(error.source(), |&error| error.source())
         .filter_map(|error| error.downcast_ref::<io::Error>())
         .any(|error| error.kind() == io::ErrorKind::TimedOut)
-}
-
-/// What an error comes from in the end, without what each layer calls it.
-fn first_cause(error: &legacy::Error) -> &dyn Display {
-    match iter::successors(error.source(), |&error| error.source()).last() {
-        Some(cause) => cause,
-        None => error,
-    }
 }
 
 fn is_unreadable_head(error: &legacy::Error) -> bool {
