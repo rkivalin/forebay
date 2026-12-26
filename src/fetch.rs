@@ -7,7 +7,7 @@ use std::{
     pin::{Pin, pin},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll, ready},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use http_body_util::BodyExt;
@@ -83,7 +83,8 @@ pub enum NoResponse {
 
 /// What an upstream gave.
 pub struct Answer {
-    /// It is without the headers of the connection.
+    /// It is without the headers of the connection, and has the time when it
+    /// came as its `Date` where the upstream gave none.
     pub response: Response<UpstreamBody>,
     /// What it means to a fetch.
     pub decision: FetchDecision,
@@ -318,6 +319,7 @@ impl Fetcher {
         let decision = policy::decide_fetch(sent, arrived, response.status(), response.headers());
         *response.version_mut() = Version::HTTP_11;
         remove_connection_headers(response.headers_mut());
+        add_date(response.headers_mut(), arrived);
         let response = response.map(|incoming| UpstreamBody {
             incoming,
             timeout: None,
@@ -546,6 +548,13 @@ pub fn has_unknown_coding(headers: &HeaderMap) -> bool {
         (Some(coding), None) => !coding.eq_ignore_ascii_case(b"chunked"),
         (Some(_), Some(_)) => true,
     }
+}
+
+/// Adds `now` as the `Date` of a response that has none.
+pub fn add_date(headers: &mut HeaderMap, now: SystemTime) {
+    headers.entry(header::DATE).or_insert_with(|| {
+        HeaderValue::from_str(&httpdate::fmt_http_date(now)).expect("a date is visible ASCII")
+    });
 }
 
 fn remove_connection_headers(headers: &mut HeaderMap) {

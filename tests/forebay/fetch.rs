@@ -159,11 +159,11 @@ async fn a_second_forebay_answers_from_the_directory_with_the_origin_gone() {
     forebay.clock.advance(2_592_000);
     let mut client = Client::connect(forebay.address()).await;
     let response = client.send(get("/")).await;
-    let mut got = response.headers().clone();
-    got.remove("date");
     assert_eq!(
-        got,
+        *response.headers(),
         headers(&[
+            // When it came, as the origin gave none.
+            ("date", "Tue, 01 Dec 2026 10:00:00 GMT"),
             ("cache-control", "max-age=5000000"),
             ("age", "2592007"),
             ("etag", "\"a\""),

@@ -5,7 +5,7 @@ use hyper::{HeaderMap, Method, Request, Response, StatusCode, Version, header};
 
 use crate::{
     client::{Client, part, status_and_text},
-    get, headers, in_parts, no_upstream,
+    exchange, get, headers, in_parts, no_upstream,
     origin::{Origin, start_raw},
     passed, start, start_for, whole,
 };
@@ -129,6 +129,23 @@ async fn a_response_reaches_the_client_as_it_was_sent_less_the_headers_of_the_co
         status_and_text(response).await,
         (StatusCode::NOT_FOUND, "some text".to_owned())
     );
+}
+
+#[tokio::test]
+async fn a_response_without_a_date_gets_the_time_of_the_clock() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    forebay.clock.advance(5);
+    let mut client = Client::connect(forebay.address()).await;
+    let answer = Response::new(whole(""));
+    let passed = exchange(&mut client, &mut origin, passed("/"), answer).await;
+    let own = client.send(get("*")).await;
+    for response in [passed, own] {
+        assert_eq!(
+            response.headers()[header::DATE],
+            "Tue, 01 Dec 2026 10:00:05 GMT"
+        );
+    }
 }
 
 #[tokio::test]

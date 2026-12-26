@@ -21,7 +21,7 @@ use crate::{
     Clock,
     config::Route,
     fetch::{
-        Answer, Destination, Fetched, Fetcher, NoResponse, NotStored, UpstreamBody,
+        Answer, Destination, Fetched, Fetcher, NoResponse, NotStored, UpstreamBody, add_date,
         has_unknown_coding,
     },
     policy::{self, Key, PassReason, RequestDecision, Times},
@@ -117,7 +117,7 @@ impl Handler {
         let response = self
             .answer(request, &mut log)
             .await
-            .unwrap_or_else(own_response);
+            .unwrap_or_else(|own| own_response(own, (self.clock)()));
         log.status = Some(response.status().as_u16());
         response.map(|content| Body { content, log })
     }
@@ -500,12 +500,13 @@ fn no_response(why: NoResponse) -> OwnResponse {
     }
 }
 
-fn own_response((status, text): OwnResponse) -> Response<Content> {
+fn own_response((status, text): OwnResponse, now: SystemTime) -> Response<Content> {
     let mut response = Response::new(Content::Own(Full::from(text)));
     *response.status_mut() = status;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
+    add_date(response.headers_mut(), now);
     response
 }
