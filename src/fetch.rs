@@ -12,7 +12,7 @@ use std::{
 
 use http_body_util::BodyExt;
 use hyper::{
-    HeaderMap, Request, Response, StatusCode, Uri, Version,
+    HeaderMap, Method, Request, Response, StatusCode, Uri, Version,
     body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint},
     header::{self, HeaderName, HeaderValue},
     http::uri::{Authority, PathAndQuery, Scheme},
@@ -414,6 +414,17 @@ impl Fetcher {
         }
     }
 
+    /// The client for the first try of a request with this method. A connection
+    /// that carried a HEAD is not used again: a body that the upstream sends to
+    /// it would be taken for the next response.
+    fn client_for(&self, method: &Method) -> &Client<HttpConnector, RequestBody> {
+        if method == Method::HEAD {
+            &self.unpooled
+        } else {
+            &self.client
+        }
+    }
+
     /// Sends a request that may reach the upstream twice, and once more on a new
     /// connection when the first one breaks before the head of a response has
     /// arrived. `revalidated` are the headers of the object that the conditions
@@ -424,8 +435,9 @@ impl Fetcher {
         to: &Destination,
         revalidated: Option<&HeaderMap>,
     ) -> Result<Answer, NoResponse> {
+        let client = self.client_for(request.method());
         let first = request.clone().map(|()| None);
-        match self.send_with(&self.client, first, to, revalidated).await {
+        match self.send_with(client, first, to, revalidated).await {
             Err(NoResponse::Broken) => {
                 let second = request.map(|()| None);
                 self.send_with(&self.unpooled, second, to, revalidated)
@@ -447,8 +459,8 @@ impl Fetcher {
         if policy::is_repeatable(request.method(), request.headers()) {
             return self.send_repeatable(request.map(|_| ()), to, None).await;
         }
-        let request = request.map(Some);
-        self.send_with(&self.client, request, to, None).await
+        let client = self.client_for(request.method());
+        self.send_with(client, request.map(Some), to, None).await
     }
 
     async fn send_with(

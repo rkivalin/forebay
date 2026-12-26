@@ -37,7 +37,7 @@ fn is_of_a_fetch(headers: &HeaderMap) -> bool {
 }
 
 /// Starts forebay with an object for `/`, which is stale.
-async fn start_with_stale(origin: &mut Origin) -> Forebay {
+pub async fn start_with_stale(origin: &mut Origin) -> Forebay {
     let forebay = start_for(origin.address()).await;
     store(&forebay, origin, fresh("stale")).await;
     forebay.clock.advance(60);
@@ -56,7 +56,11 @@ fn check_stays(forebay: &Forebay) {
 }
 
 /// Has forebay keep `count` connections to the origin, and gives their ends.
-async fn keep_connections(forebay: &Forebay, origin: &mut Origin, count: usize) -> Vec<SocketAddr> {
+pub async fn keep_connections(
+    forebay: &Forebay,
+    origin: &mut Origin,
+    count: usize,
+) -> Vec<SocketAddr> {
     let waiting = send_all(forebay, (0..count).map(|_| passed("/passed"))).await;
     let mut exchanges = Vec::new();
     for _ in 0..count {
@@ -546,7 +550,8 @@ async fn a_pass_without_a_body_that_the_origin_drops_is_sent_once_more_on_a_new_
             let mut client = Client::connect(forebay.address()).await;
             let (response, ()) = tokio::join!(client.send(request), async {
                 let first = origin.request().await;
-                assert_eq!(peers.contains(&first.peer), kept > 0, "{kept} are kept");
+                let is_reused = kept > 0 && method != Method::HEAD;
+                assert_eq!(peers.contains(&first.peer), is_reused, "{kept} are kept");
                 let (peer, request) = (first.peer, first.request.clone());
                 assert_eq!(request.method, method);
                 assert_eq!(request.headers, sent);

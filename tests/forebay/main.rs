@@ -4,6 +4,7 @@
 mod cache_status;
 mod client;
 mod conditions;
+mod connections;
 mod eviction;
 mod fetch;
 mod hit;

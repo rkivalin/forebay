@@ -116,7 +116,9 @@ upstream = "192.0.2.11:8080"
   takes every request. The first route in the file that matches takes the
   request, and a request that no route takes gets a 404.
 - An upstream is one address, spoken to in plain HTTP/1.1 over connections
-  that are kept and reused. A name is resolved when a connection is made.
+  that are kept and reused. A name is resolved when a connection is made. A
+  connection that carried a HEAD is not used again: an upstream that sends a
+  body to a HEAD would have it taken for the next response.
 - A connection to the upstream has 5 seconds to open, the head of a
   response 60 seconds to arrive, counted from when the body of the
   request last moved, and a body may stand still for 60 seconds. These

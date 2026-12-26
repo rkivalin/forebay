@@ -16,8 +16,11 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::TcpListener,
-    sync::{mpsc, oneshot},
+    net::{
+        TcpListener,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
+    sync::{self, mpsc, oneshot, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -134,6 +137,95 @@ pub async fn start_raw_told(
         }
     });
     (address, peers)
+}
+
+/// An origin that a test plays byte for byte: it hands over the head of each
+/// request that it gets, and what the test sends goes out as it is. It reads
+/// no bodies.
+pub struct RawOrigin {
+    address: SocketAddr,
+    exchanges: mpsc::UnboundedReceiver<RawExchange>,
+}
+
+/// A request that a raw origin got, with the connection that it came on.
+pub struct RawExchange {
+    /// The first line of the request, without its end.
+    pub line: String,
+    writer: Arc<sync::Mutex<OwnedWriteHalf>>,
+    /// Its sender is dropped when the other end has closed the connection.
+    open: watch::Receiver<()>,
+}
+
+impl RawOrigin {
+    pub async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, exchanges) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, writer) = stream.into_split();
+                let writer = Arc::new(sync::Mutex::new(writer));
+                let sender = sender.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(reader);
+                    let (_open, open) = watch::channel(());
+                    while let Some(line) = next_head(&mut reader).await {
+                        let _ = sender.send(RawExchange {
+                            line,
+                            writer: writer.clone(),
+                            open: open.clone(),
+                        });
+                    }
+                });
+            }
+        });
+        Self { address, exchanges }
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// The next request, in the order in which they came. The test fails when
+    /// none comes for 10 seconds.
+    pub async fn request(&mut self) -> RawExchange {
+        timeout(Duration::from_secs(10), self.exchanges.recv())
+            .await
+            .expect("a request reaches the origin")
+            .unwrap()
+    }
+}
+
+/// Reads the head of a request and gives its first line, or `None` when the
+/// other end has closed the connection.
+async fn next_head(reader: &mut BufReader<OwnedReadHalf>) -> Option<String> {
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        if reader.read_line(&mut head).await.ok()? == 0 {
+            return None;
+        }
+    }
+    head.lines().next().map(str::to_owned)
+}
+
+impl RawExchange {
+    /// Sends `text` on the connection, or nothing when that is closed.
+    pub async fn send(&self, text: &str) {
+        let _ = self.writer.lock().await.write_all(text.as_bytes()).await;
+    }
+
+    /// Closes the connection.
+    pub async fn close(self) {
+        let _ = self.writer.lock().await.shutdown().await;
+    }
+
+    /// Returns when the other end has closed the connection. The test fails
+    /// when it does not for 10 seconds.
+    pub async fn closed(mut self) {
+        let closed = timeout(Duration::from_secs(10), self.open.changed()).await;
+        assert!(closed.is_ok(), "the connection of {:?} stays", self.line);
+    }
 }
 
 impl Exchange {
