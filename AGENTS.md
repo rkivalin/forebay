@@ -38,6 +38,7 @@ from them, it says so, and the design holds.
   object, those who read it, and what a start finds and removes.
 - `src/index.rs` keeps in memory what is stored: the size of each object,
   its times and when it was last used.
+- `src/fetch.rs` sends the requests to the upstreams.
 - `src/handler.rs` answers one request: it passes it to the upstream of its
   route or refuses it, and logs it.
 - `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is
