@@ -1,7 +1,8 @@
 //! What is stored, in memory.
 
 use std::{
-    collections::HashMap,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
     sync::{
         PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicI64, Ordering},
@@ -48,19 +49,24 @@ struct Entry {
     last_used: AtomicI64,
 }
 
+impl Entry {
+    fn object(&self) -> Object {
+        let failed = self.failed.load(Ordering::Relaxed);
+        Object {
+            size: self.size,
+            state: ObjectState {
+                times: self.times,
+                failed: (failed != NEVER).then(|| time(failed)),
+            },
+            last_used: time(self.last_used.load(Ordering::Relaxed)),
+        }
+    }
+}
+
 impl Index {
     pub fn get(&self, id: u128) -> Option<Object> {
         let objects = self.read();
-        let entry = objects.entries.get(&id)?;
-        let failed = entry.failed.load(Ordering::Relaxed);
-        Some(Object {
-            size: entry.size,
-            state: ObjectState {
-                times: entry.times,
-                failed: (failed != NEVER).then(|| time(failed)),
-            },
-            last_used: time(entry.last_used.load(Ordering::Relaxed)),
-        })
+        objects.entries.get(&id).map(Entry::object)
     }
 
     /// Adds an object, in place of the one that `id` has.
@@ -107,6 +113,25 @@ impl Index {
         self.read().size
     }
 
+    /// The objects that are there, in the order in which they are to be
+    /// removed when room is needed at `now`: first those past their keep time,
+    /// then the ones that were used longest ago.
+    ///
+    /// It reads the whole index. A lookup does not wait for it, unless a
+    /// change to the index does: whoever calls this holds those back.
+    pub fn queue(&self, now: SystemTime) -> Queue {
+        let objects = self.read();
+        let entries = objects.entries.iter();
+        let ranks: Vec<_> = entries
+            .map(|(&id, entry)| Reverse(Rank::new(id, &entry.object(), now)))
+            .collect();
+        drop(objects);
+        Queue {
+            ranks: ranks.into(),
+            now,
+        }
+    }
+
     fn read(&self) -> RwLockReadGuard<'_, Objects> {
         self.objects.read().unwrap_or_else(PoisonError::into_inner)
     }
@@ -119,6 +144,50 @@ impl Index {
 /// The time of a failure in nanoseconds, which is not `NEVER`.
 fn failure(time: SystemTime) -> i64 {
     nanoseconds(time).max(NEVER + 1)
+}
+
+/// The objects of an index in the order in which they are to be removed.
+pub struct Queue {
+    ranks: BinaryHeap<Reverse<Rank>>,
+    now: SystemTime,
+}
+
+impl Queue {
+    /// Takes the object that is the next to go, with its id, where
+    /// `index` is the one that the queue was made from. It passes over those that `index` has no
+    /// more, and one that was used or replaced since then gets the turn that
+    /// it has now. One that is new is not in the queue.
+    pub fn next(&mut self, index: &Index) -> Option<(u128, Object)> {
+        while let Some(Reverse(rank)) = self.ranks.pop() {
+            let Some(object) = index.get(rank.id) else {
+                continue;
+            };
+            let current = Rank::new(rank.id, &object, self.now);
+            if current == rank {
+                return Some((rank.id, object));
+            }
+            self.ranks.push(Reverse(current));
+        }
+        None
+    }
+}
+
+/// When it is the turn of an object to go: the least is the first.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    is_kept: bool,
+    last_used: i64,
+    id: u128,
+}
+
+impl Rank {
+    fn new(id: u128, object: &Object, now: SystemTime) -> Self {
+        Self {
+            is_kept: object.state.times.keep > now,
+            last_used: nanoseconds(object.last_used),
+            id,
+        }
+    }
 }
 
 fn nanoseconds(time: SystemTime) -> i64 {
@@ -139,7 +208,7 @@ fn time(nanoseconds: i64) -> SystemTime {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, thread};
+    use std::{iter, sync::mpsc, thread};
 
     use super::*;
 
@@ -270,5 +339,55 @@ mod tests {
         index.mark_failed(1, UNIX_EPOCH - far);
         let nearest = UNIX_EPOCH - (limit - Duration::from_nanos(1));
         assert_eq!(index.get(1).unwrap().state.failed, Some(nearest));
+    }
+    /// The ids of what is left in `queue`, in its order.
+    fn rest(mut queue: Queue, index: &Index) -> Vec<u128> {
+        iter::from_fn(|| queue.next(index))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    #[test]
+    fn those_past_their_keep_time_go_first_and_then_those_used_longest_ago() {
+        let now = UNIX_EPOCH + Duration::from_secs(1000);
+        let index = Index::default();
+        for (id, used, keep) in [
+            (1, 900, 1001),
+            (2, 100, 5000),
+            (3, 999, 1000),
+            (4, 500, 2000),
+            (5, 950, 10),
+        ] {
+            let mut object = object(10, used);
+            object.state.times.keep = UNIX_EPOCH + Duration::from_secs(keep);
+            index.insert(id, object);
+        }
+        assert_eq!(rest(index.queue(now), &index), [5, 3, 2, 4, 1]);
+        index.mark_used(2, now);
+        assert_eq!(rest(index.queue(now), &index), [5, 3, 4, 1, 2]);
+        assert_eq!(index.size(), 50, "a queue removes nothing");
+    }
+
+    #[test]
+    fn a_queue_knows_what_has_changed_since_it_was_made() {
+        let now = UNIX_EPOCH;
+        let index = Index::default();
+        for id in 1..=5 {
+            index.insert(id, object(10, 100 * id as u64));
+        }
+        let mut queue = index.queue(now);
+        assert_eq!(queue.next(&index), Some((1, object(10, 100))));
+        index.mark_used(2, UNIX_EPOCH + Duration::from_secs(450));
+        index.insert(3, object(30, 600));
+        index.remove(4);
+        index.insert(6, object(10, 0));
+        let used = Object {
+            last_used: UNIX_EPOCH + Duration::from_secs(450),
+            ..object(10, 200)
+        };
+        assert_eq!(queue.next(&index), Some((2, used)));
+        assert_eq!(queue.next(&index), Some((5, object(10, 500))));
+        assert_eq!(queue.next(&index), Some((3, object(30, 600))));
+        assert_eq!(queue.next(&index), None);
     }
 }

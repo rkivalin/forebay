@@ -41,7 +41,8 @@ from them, it says so, and the design holds.
   from a response or with the body of another, those who read it, and what a
   start finds and removes.
 - `src/index.rs` keeps in memory what is stored: the size of each object,
-  its times, when it was last used and when a fetch for it last failed.
+  its times, when it was last used and when a fetch for it last failed, and
+  in which order objects are to be evicted.
 - `src/fetch.rs` sends the requests to the upstreams, and has the fetch: one
   at a time for a key, which revalidates the object that is there, stores
   what comes or refreshes the object, and tells all who wait.
