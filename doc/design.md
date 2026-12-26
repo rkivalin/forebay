@@ -118,8 +118,9 @@ upstream = "192.0.2.11:8080"
 - An upstream is one address, spoken to in plain HTTP/1.1 over connections
   that are kept and reused. A name is resolved when a connection is made.
 - A connection to the upstream has 5 seconds to open, the head of a
-  response 60 seconds to arrive, and a body may stand still for 60
-  seconds. These are fixed.
+  response 60 seconds to arrive, counted from when the body of the
+  request last moved, and a body may stand still for 60 seconds. These
+  are fixed.
 - `size` bounds the sum of the sizes of the object files, and has no
   default. 1 GB is 1000000000 bytes, and `GiB` is accepted too.
 - Without `[purge]` nothing can be purged. The token is what the file
@@ -129,14 +130,20 @@ upstream = "192.0.2.11:8080"
 
 ## 5. A request
 
-1. The route is found.
-2. A `PURGE` is handled by §9.
-3. The request is passed when its method is not GET or HEAD, when it has
-   an `Authorization` header, or when it has a body. A pass streams both
-   bodies and stores nothing.
-4. The key is the host in lower case, with its port if it has one, the
+1. A CONNECT gets a 501. A request gets a 400 when its target is neither
+   a path nor a URI, and when it does not name its host: it has no
+   `Host`, in HTTP/1.0 too, more than one, or one that is not a host
+   with an optional port. Where the target is a URI, its host is the
+   host of the request, and the upstream gets it as `Host`.
+2. The route is found.
+3. A `PURGE` is handled by §9.
+4. The request is passed when its method is not GET or HEAD, when it has
+   an `Authorization` header, when it has a body, or when its
+   `Connection` names a header of the request itself (below). A pass
+   streams both bodies and stores nothing.
+5. The key is the host in lower case, with its port if it has one, the
    path and the query, as they came. A HEAD has the key of the GET.
-5. The index is asked for the object, and its times decide:
+6. The index is asked for the object, and its times decide:
 
    | The object is | The client gets | A fetch |
    | --- | --- | --- |
@@ -157,9 +164,14 @@ on.
 In both directions forebay removes the headers of the connection:
 `Connection` and what it names, `Keep-Alive`, `TE`, `Trailer`,
 `Transfer-Encoding`, `Upgrade`, `Proxy-Connection`, `Proxy-Authenticate`
-and `Proxy-Authorization`. So it carries no WebSocket. Every other header
-of the front proxy goes to the upstream as it came, `X-Forwarded-For`
-among them.
+and `Proxy-Authorization`. So it carries no WebSocket. `Host` stays,
+whatever `Connection` names. Every other header of the front proxy goes
+to the upstream as it came, `X-Forwarded-For` among them.
+
+A request whose `Connection` names a header that it has, other than
+`Host` and those of the list above, loses that header on its way. The
+upstream then answers another request than the one that the key stands
+for, so such a request is passed.
 
 A client's `Cache-Control` and `Pragma` change nothing: a reload does not
 reach the origin.
