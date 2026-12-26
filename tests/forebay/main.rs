@@ -1,6 +1,7 @@
 //! forebay as a whole, in the process of the test, between a scripted origin
 //! and a client.
 
+mod cache_status;
 mod client;
 mod hit;
 mod host;
@@ -28,7 +29,7 @@ use http_body_util::{BodyExt, Full, channel::Channel, combinators::BoxBody};
 use hyper::{
     HeaderMap, Request,
     body::Bytes,
-    header::{HOST, HeaderName},
+    header::{AUTHORIZATION, HOST, HeaderName},
 };
 use tempfile::TempDir;
 
@@ -61,6 +62,14 @@ fn get(uri: &str) -> Request<Body> {
         .header(HOST, "www.example.com")
         .body(whole(""))
         .unwrap()
+}
+
+/// A GET that is passed.
+fn passed(uri: &str) -> Request<Body> {
+    let mut request = get(uri);
+    let authorization = "Bearer abc".parse().unwrap();
+    request.headers_mut().insert(AUTHORIZATION, authorization);
+    request
 }
 
 /// The time of day. It starts at Tue, 01 Dec 2026 10:00:00 GMT, and stands

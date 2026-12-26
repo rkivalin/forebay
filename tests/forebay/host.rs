@@ -8,7 +8,7 @@ use crate::{
     client::{Client, status_and_text},
     get, headers,
     origin::Origin,
-    start, start_for, whole,
+    passed, start, start_for, whole,
 };
 
 const INVALID_TARGET: &str = "the target is neither a path nor a URI\n";
@@ -192,15 +192,17 @@ async fn the_host_of_the_target_goes_before_the_header() {
         ),
     ] {
         for header in ["www.example.com", "files.example.com"] {
-            tokio::join!(
-                client.send(get_with_hosts(target, &[header.as_bytes()])),
-                async {
-                    let exchange = origin.request().await;
-                    assert_eq!(exchange.request.uri, "/pub/?a");
-                    assert_eq!(exchange.request.headers, headers(&[("host", host)]));
-                    exchange.answer(Response::new(whole("")));
-                }
-            );
+            let mut request = passed(target);
+            request.headers_mut().insert(HOST, header.parse().unwrap());
+            tokio::join!(client.send(request), async {
+                let exchange = origin.request().await;
+                assert_eq!(exchange.request.uri, "/pub/?a");
+                assert_eq!(
+                    exchange.request.headers,
+                    headers(&[("authorization", "Bearer abc"), ("host", host)])
+                );
+                exchange.answer(Response::new(whole("")));
+            });
         }
     }
 
@@ -215,7 +217,7 @@ async fn the_host_stays_when_connection_names_it() {
     let forebay = start_for(origin.address()).await;
     let mut client = Client::connect(forebay.address()).await;
     for connection in ["Host", "Host, X-Example", "x-example,host"] {
-        let mut request = get("/");
+        let mut request = passed("/");
         request.headers_mut().extend(headers(&[
             ("connection", connection),
             ("x-example", "1"),
@@ -223,7 +225,11 @@ async fn the_host_stays_when_connection_names_it() {
         ]));
         tokio::join!(client.send(request), async {
             let exchange = origin.request().await;
-            let mut expected = headers(&[("host", "www.example.com"), ("x-other", "1")]);
+            let mut expected = headers(&[
+                ("authorization", "Bearer abc"),
+                ("host", "www.example.com"),
+                ("x-other", "1"),
+            ]);
             if connection == "Host" {
                 expected.extend(headers(&[("x-example", "1")]));
             }

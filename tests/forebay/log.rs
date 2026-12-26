@@ -12,14 +12,14 @@ use forebay::{
     policy::{Key, Times},
     store::{Head, Store},
 };
-use hyper::{HeaderMap, Response, StatusCode, header::HOST};
+use hyper::{HeaderMap, Method, Response, StatusCode, header::HOST};
 use tempfile::TempDir;
 
 use crate::{
     client::{Client, status_and_text},
     get,
     origin::Origin,
-    start, whole,
+    passed, start, whole,
 };
 
 thread_local! {
@@ -66,7 +66,7 @@ async fn each_request_is_one_line() {
     .await;
 
     let mut client = Client::connect(forebay.address()).await;
-    let (response, ()) = tokio::join!(client.send(get("/a/b?secret")), async {
+    let (response, ()) = tokio::join!(client.send(passed("/a/b?secret")), async {
         let exchange = origin.request().await;
         exchange.answer(Response::new(whole("some text")));
     });
@@ -82,6 +82,9 @@ async fn each_request_is_one_line() {
     status_and_text(client.send(request).await).await;
     let request = get("http://user:password@files.example.com:8080/b");
     status_and_text(client.send(request).await).await;
+    let mut request = get("/a");
+    *request.method_mut() = Method::from_bytes(b"PURGE").unwrap();
+    status_and_text(client.send(request).await).await;
     let exchange = tokio::select! {
         _ = client.send(get("/a/c")) => unreachable!("the origin has not answered"),
         exchange = origin.request() => exchange,
@@ -92,11 +95,12 @@ async fn each_request_is_one_line() {
 
     let expected = [
         r#"method="GET" host="www.example.com" path="/a/b" status=200 cache="pass" bytes=9 time="#,
-        r#"method="GET" host="www.example.com" path="/b" status=404 cache="pass" bytes=28 time="#,
-        r#"method="GET" host="www.example.com" path="/a" status=400 cache="pass" bytes=52 time="#,
-        r#"method="GET" path="/a" status=400 cache="pass" bytes=31 time="#,
-        r#"method="GET" host="files.example.com:8080" path="/b" status=404 cache="pass" bytes=28 time="#,
-        r#"method="GET" host="www.example.com" path="/a/c" cache="pass" bytes=0 time="#,
+        r#"method="GET" host="www.example.com" path="/b" status=404 bytes=28 time="#,
+        r#"method="GET" host="www.example.com" path="/a" status=400 bytes=52 time="#,
+        r#"method="GET" path="/a" status=400 bytes=31 time="#,
+        r#"method="GET" host="files.example.com:8080" path="/b" status=404 bytes=28 time="#,
+        r#"method="PURGE" host="www.example.com" path="/a" status=405 bytes=27 time="#,
+        r#"method="GET" host="www.example.com" path="/a/c" cache="miss" bytes=0 time="#,
     ];
     let lines = lines();
     assert_eq!(lines.len(), expected.len(), "{lines:#?}");

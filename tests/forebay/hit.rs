@@ -76,6 +76,7 @@ async fn a_fresh_object_is_the_response_with_its_age() {
                 ("x-a", "1"),
                 ("x-a", "2"),
                 ("content-length", length),
+                ("cache-status", "forebay; hit; ttl=1"),
             ];
             assert_eq!(*response.headers(), headers(&expected), "{method}");
             let got = response.collect().await.unwrap().to_bytes();

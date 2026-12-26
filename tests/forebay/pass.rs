@@ -8,7 +8,7 @@ use crate::{
     client::{Client, part, status_and_text},
     get, headers, in_parts,
     origin::{Origin, start_raw},
-    start, start_for, whole,
+    passed, start, start_for, whole,
 };
 
 fn with_headers<T>(mut message: T, headers: HeaderMap, of: fn(&mut T) -> &mut HeaderMap) -> T {
@@ -85,7 +85,7 @@ async fn a_response_reaches_the_client_as_it_was_sent_less_the_headers_of_the_co
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
     let mut client = Client::connect(forebay.address()).await;
-    let response = tokio::spawn(async move { client.send(get("/")).await });
+    let response = tokio::spawn(async move { client.send(passed("/")).await });
 
     let answer = Response::builder()
         .status(StatusCode::NOT_FOUND)
@@ -120,6 +120,10 @@ async fn a_response_reaches_the_client_as_it_was_sent_less_the_headers_of_the_co
             ("set-cookie", "a=1"),
             ("set-cookie", "b=2"),
             ("etag", "\"a\""),
+            (
+                "cache-status",
+                "forebay; fwd=bypass; fwd-status=404; detail=authorization"
+            ),
         ])
     );
     assert_eq!(
@@ -147,12 +151,12 @@ async fn each_request_goes_to_the_upstream_of_its_route() {
     .await;
 
     let mut client = Client::connect(forebay.address()).await;
-    let (response, ()) = tokio::join!(client.send(get("/pub/")), async {
+    let (response, ()) = tokio::join!(client.send(passed("/pub/")), async {
         www.request().await.answer(Response::new(whole("www")));
     });
     assert_eq!(status_and_text(response).await.1, "www");
 
-    let mut request = get("/pub/");
+    let mut request = passed("/pub/");
     request
         .headers_mut()
         .insert(header::HOST, "files.example.com".parse().unwrap());
@@ -161,7 +165,7 @@ async fn each_request_goes_to_the_upstream_of_its_route() {
     });
     assert_eq!(status_and_text(response).await.1, "files");
 
-    let mut request = get("/");
+    let mut request = passed("/");
     request
         .headers_mut()
         .insert(header::HOST, "files.example.com".parse().unwrap());
@@ -214,7 +218,7 @@ async fn the_length_of_a_body_that_was_not_sent_is_kept() {
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
     let mut client = Client::connect(forebay.address()).await;
-    let mut request = get("/");
+    let mut request = passed("/");
     *request.method_mut() = Method::HEAD;
     let (response, ()) = tokio::join!(client.send(request), async {
         let exchange = origin.request().await;
@@ -234,7 +238,7 @@ async fn a_body_reaches_the_client_while_the_origin_sends_it() {
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
     let mut client = Client::connect(forebay.address()).await;
-    let (mut response, mut body) = tokio::join!(client.send(get("/")), async {
+    let (mut response, mut body) = tokio::join!(client.send(passed("/")), async {
         let exchange = origin.request().await;
         exchange.answer_in_parts(Response::new(()))
     });
@@ -282,7 +286,7 @@ async fn a_connection_to_the_upstream_is_used_again() {
     let mut peers = Vec::<SocketAddr>::new();
     for _ in 0..2 {
         let mut client = Client::connect(forebay.address()).await;
-        let (response, ()) = tokio::join!(client.send(get("/")), async {
+        let (response, ()) = tokio::join!(client.send(passed("/")), async {
             let exchange = origin.request().await;
             peers.push(exchange.peer);
             exchange.answer(Response::new(whole("some text")));
@@ -299,7 +303,7 @@ async fn a_refused_connection_is_a_502() {
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let forebay = start_for(socket.local_addr().unwrap()).await;
     let mut client = Client::connect(forebay.address()).await;
-    let response = client.send(get("/")).await;
+    let response = client.send(passed("/")).await;
     assert_eq!(
         response.headers()["content-type"],
         "text/plain; charset=utf-8"
@@ -318,7 +322,7 @@ async fn a_connection_that_breaks_before_the_head_is_a_502() {
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
     let mut client = Client::connect(forebay.address()).await;
-    let (response, ()) = tokio::join!(client.send(get("/")), async {
+    let (response, ()) = tokio::join!(client.send(passed("/")), async {
         drop(origin.request().await);
     });
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
@@ -369,7 +373,7 @@ async fn a_response_with_an_unknown_transfer_coding_is_a_502() {
     ] {
         let forebay = start_for(start_raw(answer).await).await;
         let mut client = Client::connect(forebay.address()).await;
-        let response = client.send(get("/")).await;
+        let response = client.send(passed("/")).await;
         assert_eq!(
             status_and_text(response).await,
             (
@@ -386,7 +390,7 @@ async fn the_name_of_the_chunked_coding_has_no_case() {
     let answer = "HTTP/1.1 200 OK\r\ntransfer-encoding: Chunked\r\n\r\n4\r\ntext\r\n0\r\n\r\n";
     let forebay = start_for(start_raw(answer).await).await;
     let mut client = Client::connect(forebay.address()).await;
-    let response = client.send(get("/")).await;
+    let response = client.send(passed("/")).await;
     assert_eq!(
         status_and_text(response).await,
         (StatusCode::OK, "text".to_owned())
@@ -399,7 +403,7 @@ async fn an_upstream_that_switches_the_protocol_is_a_502() {
         connection: upgrade\r\nupgrade: websocket\r\n\r\n";
     let forebay = start_for(start_raw(answer).await).await;
     let mut client = Client::connect(forebay.address()).await;
-    let response = client.send(get("/")).await;
+    let response = client.send(passed("/")).await;
     assert_eq!(
         status_and_text(response).await,
         (
@@ -444,7 +448,7 @@ async fn an_http_1_0_client_is_served_by_an_http_1_1_upstream() {
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
     let mut client = Client::connect(forebay.address()).await;
-    let mut request = get("/");
+    let mut request = passed("/");
     *request.version_mut() = Version::HTTP_10;
     let (response, mut body) = tokio::join!(client.send(request), async {
         let exchange = origin.request().await;
@@ -464,7 +468,7 @@ async fn an_http_1_1_client_is_served_by_an_http_1_0_upstream() {
     let forebay = start_for(start_raw(answer).await).await;
     let mut client = Client::connect(forebay.address()).await;
     for _ in 0..2 {
-        let response = client.send(get("/")).await;
+        let response = client.send(passed("/")).await;
         assert_eq!(response.version(), Version::HTTP_11);
         assert_eq!(response.headers()[header::TRANSFER_ENCODING], "chunked");
         assert_eq!(status_and_text(response).await.1, "some text");
@@ -479,7 +483,7 @@ async fn a_body_that_the_upstream_breaks_off_is_not_complete_for_the_client() {
     ] {
         let forebay = start_for(start_raw(answer).await).await;
         let mut client = Client::connect(forebay.address()).await;
-        let response = client.send(get("/")).await;
+        let response = client.send(passed("/")).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.collect().await;
         assert!(

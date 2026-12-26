@@ -3,9 +3,8 @@ use tokio::{net::TcpStream, task::yield_now};
 
 use crate::{
     client::{Client, part, status_and_text},
-    get,
     origin::Origin,
-    start_for, whole,
+    passed, start_for, whole,
 };
 
 #[tokio::test]
@@ -15,11 +14,11 @@ async fn a_request_in_progress_finishes_and_no_other_starts() {
     let address = forebay.address();
 
     let mut idle = Client::connect(address).await;
-    tokio::join!(idle.send(get("/")), async {
+    tokio::join!(idle.send(passed("/")), async {
         origin.request().await.answer(Response::new(whole("")));
     });
     let mut client = Client::connect(address).await;
-    let (mut response, mut body) = tokio::join!(client.send(get("/")), async {
+    let (mut response, mut body) = tokio::join!(client.send(passed("/")), async {
         origin.request().await.answer_in_parts(Response::new(()))
     });
     body.send_data("first".into()).await.unwrap();

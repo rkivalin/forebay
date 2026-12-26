@@ -21,7 +21,7 @@ use crate::{
     Clock,
     config::Route,
     fetch::{Destination, Fetcher, NoResponse, UpstreamBody, has_unknown_coding},
-    policy::{self, Key, RequestDecision},
+    policy::{self, Key, PassReason, RequestDecision, Times},
     route,
     store::{Reader, Store},
 };
@@ -108,16 +108,24 @@ impl Handler {
             host: said_host(&request).map(str::to_owned),
             path: request.uri().path().to_owned(),
             status: None,
+            cache: None,
             bytes: 0,
         };
-        let response = self.answer(request).await.unwrap_or_else(own_response);
+        let response = self
+            .answer(request, &mut log)
+            .await
+            .unwrap_or_else(own_response);
         log.status = Some(response.status().as_u16());
         response.map(|content| Body { content, log })
     }
 
     /// The response from an object or from the upstream, or the one that
     /// forebay makes itself.
-    async fn answer(&self, request: Request<Incoming>) -> Result<Response<Content>, OwnResponse> {
+    async fn answer(
+        &self,
+        request: Request<Incoming>,
+        log: &mut LogLine,
+    ) -> Result<Response<Content>, OwnResponse> {
         let host = host(&request)?.to_owned();
         if request.method().as_str() == "PURGE" {
             return Err(NO_PURGE);
@@ -126,14 +134,37 @@ impl Handler {
         let to = Destination::new(&host, route.upstream.clone());
         let decision =
             policy::decide_request(request.method(), &host, request.uri(), request.headers());
-        if let RequestDecision::LookUp(key) = decision {
-            let now = (self.clock)();
-            if let Some(reader) = self.fresh_object(&key, now).await {
-                return Ok(object_response(reader, now));
+        let (response, member) = match decision {
+            RequestDecision::Pass(reason) => {
+                log.cache = Some("pass");
+                let response = self.pass(request, &to).await?;
+                let member = passed(reason, response.status());
+                (response.map(Content::Upstream), member)
             }
+            RequestDecision::LookUp(key) => self.look_up(request, &key, &to, log).await?,
+        };
+        Ok(with_cache_status(response, &member))
+    }
+
+    /// The response from the object with this key, or from the upstream, with
+    /// forebay's member of `Cache-Status`.
+    async fn look_up(
+        &self,
+        request: Request<Incoming>,
+        key: &Key,
+        to: &Destination,
+        log: &mut LogLine,
+    ) -> Result<(Response<Content>, String), OwnResponse> {
+        let now = (self.clock)();
+        if let Some(reader) = self.fresh_object(key, now).await {
+            log.cache = Some("hit");
+            let member = hit(&reader.head().times, now);
+            return Ok((object_response(reader, now), member));
         }
-        let response = self.pass(request, &to).await?;
-        Ok(response.map(Content::Upstream))
+        log.cache = Some("miss");
+        let response = self.pass(request, to).await?;
+        let member = forwarded("uri-miss", response.status(), None);
+        Ok((response.map(Content::Upstream), member))
     }
 
     /// Reads the object with this key, if there is one that is fresh. One
@@ -283,6 +314,8 @@ struct LogLine {
     path: String,
     /// `None` until the response has a head.
     status: Option<u16>,
+    /// What the cache did: hit, miss or pass. `None` when it had no part.
+    cache: Option<&'static str>,
     bytes: usize,
 }
 
@@ -293,7 +326,7 @@ impl Drop for LogLine {
             host = self.host,
             path = self.path,
             status = self.status,
-            cache = "pass",
+            cache = self.cache,
             bytes = self.bytes,
             time = ?self.start.elapsed(),
         );
@@ -369,6 +402,41 @@ fn is_registered_name(name: &str) -> bool {
     let is_escape =
         |after: &str| after.len() >= 2 && after.bytes().take(2).all(|b| b.is_ascii_hexdigit());
     !name.is_empty() && name.bytes().all(is_allowed) && name.split('%').skip(1).all(is_escape)
+}
+
+/// Adds forebay's member after those that `Cache-Status` already has.
+fn with_cache_status(mut response: Response<Content>, member: &str) -> Response<Content> {
+    let member = HeaderValue::from_str(member).expect("a member is visible ASCII");
+    response.headers_mut().append(header::CACHE_STATUS, member);
+    response
+}
+
+/// The member of a response from an object that is fresh at `now`.
+fn hit(times: &Times, now: SystemTime) -> String {
+    let ttl = times.fresh.duration_since(now).unwrap_or_default();
+    format!("forebay; hit; ttl={}", ttl.as_secs())
+}
+
+/// The member of the response to a request that was passed.
+fn passed(reason: PassReason, status: StatusCode) -> String {
+    let detail = match reason {
+        PassReason::Method => return forwarded("method", status, None),
+        PassReason::Authorization => "authorization",
+        PassReason::Body => "body",
+        PassReason::Connection => "connection",
+    };
+    forwarded("bypass", status, Some(detail))
+}
+
+/// The member of a response that the upstream gave with `status`. `fwd` and
+/// `detail` are the parameters of RFC 9211: why the upstream was asked, and
+/// what else there is to say.
+fn forwarded(fwd: &str, status: StatusCode, detail: Option<&str>) -> String {
+    let member = format!("forebay; fwd={fwd}; fwd-status={}", status.as_u16());
+    match detail {
+        Some(detail) => format!("{member}; detail={detail}"),
+        None => member,
+    }
 }
 
 /// The response that an object is at `now`. hyper leaves the body out for a

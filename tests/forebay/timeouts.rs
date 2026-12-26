@@ -9,9 +9,9 @@ use tokio::{
 
 use crate::{
     client::{Client, part, status_and_text},
-    get, in_parts,
+    in_parts,
     origin::Origin,
-    start_for, whole,
+    passed, start_for, whole,
 };
 
 /// Checks that `seconds` have passed since `from`, give or take what the
@@ -49,7 +49,7 @@ async fn a_connection_that_does_not_open_is_a_504_after_5_seconds() {
     let mut client = Client::connect(forebay.address()).await;
     pause();
     let start = Instant::now();
-    let response = bounded(client.send(get("/"))).await;
+    let response = bounded(client.send(passed("/"))).await;
     assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
     assert_elapsed(start, 5);
 }
@@ -59,7 +59,7 @@ async fn a_head_that_is_late_is_a_504_after_60_seconds() {
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
     let mut client = Client::connect(forebay.address()).await;
-    let response = tokio::spawn(async move { client.send(get("/")).await });
+    let response = tokio::spawn(async move { client.send(passed("/")).await });
     let exchange = origin.request().await;
     pause();
     let start = Instant::now();
@@ -106,7 +106,7 @@ async fn a_body_that_stands_still_is_cut_after_60_seconds() {
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
     let mut client = Client::connect(forebay.address()).await;
-    let (mut response, mut body) = tokio::join!(client.send(get("/")), async {
+    let (mut response, mut body) = tokio::join!(client.send(passed("/")), async {
         let exchange = origin.request().await;
         exchange.answer_in_parts(Response::new(()))
     });
@@ -127,7 +127,7 @@ async fn a_body_that_moves_is_not_cut() {
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
     let mut client = Client::connect(forebay.address()).await;
-    let (mut response, mut body) = tokio::join!(client.send(get("/")), async {
+    let (mut response, mut body) = tokio::join!(client.send(passed("/")), async {
         let exchange = origin.request().await;
         exchange.answer_in_parts(Response::new(()))
     });
