@@ -25,7 +25,7 @@ use tokio::{
     time::{Instant, Sleep, sleep, timeout_at},
 };
 
-use crate::{config::Route, route};
+use crate::{config::Route, policy::CONNECTION_HEADERS, route};
 
 /// How long a connection to an upstream has to open.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -36,20 +36,6 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long the body of a response may stand still.
 const BODY_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// The headers that concern one connection and not the message, next to
-/// those that `Connection` names. `Host` never does.
-const CONNECTION_HEADERS: [HeaderName; 9] = [
-    header::CONNECTION,
-    HeaderName::from_static("keep-alive"),
-    header::TE,
-    header::TRAILER,
-    header::TRANSFER_ENCODING,
-    header::UPGRADE,
-    HeaderName::from_static("proxy-connection"),
-    header::PROXY_AUTHENTICATE,
-    header::PROXY_AUTHORIZATION,
-];
 
 /// A response that forebay makes itself: its status and its text.
 type OwnResponse = (StatusCode, &'static str);

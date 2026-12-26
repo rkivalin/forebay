@@ -8,7 +8,7 @@ use hyper::{
 };
 
 /// The headers that concern one connection and not the message, next to
-/// those that `Connection` names.
+/// those that `Connection` names. `Host` never does.
 pub const CONNECTION_HEADERS: [HeaderName; 9] = [
     header::CONNECTION,
     HeaderName::from_static("keep-alive"),
