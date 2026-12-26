@@ -3,6 +3,7 @@
 use std::{
     error::Error,
     io, iter,
+    net::Ipv6Addr,
     pin::{Pin, pin},
     task::{Context, Poll, ready},
     time::Duration,
@@ -53,12 +54,29 @@ const CONNECTION_HEADERS: [HeaderName; 9] = [
 /// A response that forebay makes itself: its status and its text.
 type OwnResponse = (StatusCode, &'static str);
 
+const NO_TUNNEL: OwnResponse = (StatusCode::NOT_IMPLEMENTED, "forebay opens no tunnel\n");
+const INVALID_TARGET: OwnResponse = (
+    StatusCode::BAD_REQUEST,
+    "the target is neither a path nor a URI\n",
+);
+const INVALID_TARGET_HOST: OwnResponse = (
+    StatusCode::BAD_REQUEST,
+    "the target does not name a host with an optional port\n",
+);
+const NO_HOST: OwnResponse = (StatusCode::BAD_REQUEST, "the request has no Host header\n");
+const SEVERAL_HOSTS: OwnResponse = (
+    StatusCode::BAD_REQUEST,
+    "the request has more than one Host header\n",
+);
+const INVALID_HOST: OwnResponse = (
+    StatusCode::BAD_REQUEST,
+    "the Host header is not a host with an optional port\n",
+);
 const NO_ROUTE: OwnResponse = (StatusCode::NOT_FOUND, "no route takes this request\n");
 const NO_PURGE: OwnResponse = (
     StatusCode::METHOD_NOT_ALLOWED,
     "forebay purges nothing yet\n",
 );
-const NO_TUNNEL: OwnResponse = (StatusCode::NOT_IMPLEMENTED, "forebay opens no tunnel\n");
 const UNKNOWN_CODING: OwnResponse = (
     StatusCode::NOT_IMPLEMENTED,
     "forebay knows no transfer coding but chunked\n",
@@ -102,31 +120,36 @@ impl Handler {
     }
 
     pub async fn handle(&self, request: Request<Incoming>) -> Response<Body> {
-        let host = host(&request);
         let mut log = LogLine {
             start: Instant::now(),
             method: request.method().clone(),
-            host: host.clone(),
+            host: said_host(&request).map(str::to_owned),
             path: request.uri().path().to_owned(),
             status: None,
             bytes: 0,
         };
-        let response = match route::find(&self.routes, host.as_deref(), &log.path) {
-            _ if request.method().as_str() == "PURGE" => own_response(NO_PURGE),
-            _ if request.method() == Method::CONNECT => own_response(NO_TUNNEL),
-            Some(route) => match self.pass(request, host, &route.upstream).await {
-                Ok(response) => response.map(|incoming| {
-                    Either::Left(PassedBody {
-                        incoming,
-                        timeout: None,
-                    })
-                }),
-                Err(own) => own_response(own),
-            },
-            None => own_response(NO_ROUTE),
-        };
+        let response = self.answer(request).await.unwrap_or_else(own_response);
         log.status = Some(response.status().as_u16());
         response.map(|content| Body { content, log })
+    }
+
+    /// The response of the upstream, or the one that forebay makes itself.
+    async fn answer(
+        &self,
+        request: Request<Incoming>,
+    ) -> Result<Response<Either<PassedBody, Full<Bytes>>>, OwnResponse> {
+        let host = host(&request)?.to_owned();
+        if request.method().as_str() == "PURGE" {
+            return Err(NO_PURGE);
+        }
+        let route = route::find(&self.routes, Some(&host), request.uri().path()).ok_or(NO_ROUTE)?;
+        let response = self.pass(request, &host, &route.upstream).await?;
+        Ok(response.map(|incoming| {
+            Either::Left(PassedBody {
+                incoming,
+                timeout: None,
+            })
+        }))
     }
 
     /// Sends the request to the upstream and gives its response, or the
@@ -134,17 +157,16 @@ impl Handler {
     async fn pass(
         &self,
         mut request: Request<Incoming>,
-        host: Option<String>,
+        host: &str,
         upstream: &Authority,
     ) -> Result<Response<Incoming>, OwnResponse> {
         if has_unknown_coding(request.headers()) {
             return Err(UNKNOWN_CODING);
         }
-        if request.uri().authority().is_some()
-            && let Some(host) = host.and_then(|host| HeaderValue::try_from(host).ok())
-        {
-            request.headers_mut().insert(header::HOST, host);
-        }
+        request.headers_mut().insert(
+            header::HOST,
+            HeaderValue::from_str(host).expect("a host is visible ASCII"),
+        );
         *request.uri_mut() = upstream_uri(upstream, request.uri());
         *request.version_mut() = Version::HTTP_11;
         let is_chunked = request.headers().contains_key(header::TRANSFER_ENCODING);
@@ -278,6 +300,7 @@ impl HttpBody for Body {
 struct LogLine {
     start: Instant,
     method: Method,
+    /// What the request said, also when it was refused for it.
     host: Option<String>,
     path: String,
     /// `None` until the response has a head.
@@ -299,18 +322,75 @@ impl Drop for LogLine {
     }
 }
 
-/// The host that a request is for, with its port if it has one. The one in
-/// the request line goes before the header.
-fn host<B>(request: &Request<B>) -> Option<String> {
-    if let Some(authority) = request.uri().authority() {
-        let authority = authority.as_str();
-        let host = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, host)| host);
-        return Some(host.to_owned());
+/// The host that a request is for, with its port if it has one, or the
+/// response that refuses the request. The one in the target goes before the
+/// header, which has to be valid all the same.
+fn host<B>(request: &Request<B>) -> Result<&str, OwnResponse> {
+    if request.method() == Method::CONNECT {
+        return Err(NO_TUNNEL);
     }
-    let host = request.headers().get(header::HOST)?;
-    host.to_str().ok().map(str::to_owned)
+    let uri = request.uri();
+    let authority = match (uri.scheme(), uri.authority()) {
+        (None, None) if uri.path().starts_with('/') => None,
+        (Some(_), Some(authority)) => Some(authority),
+        _ => return Err(INVALID_TARGET),
+    };
+    let mut hosts = request.headers().get_all(header::HOST).iter();
+    let host = match (hosts.next(), hosts.next()) {
+        (Some(host), None) => host.to_str().map_err(|_| INVALID_HOST)?,
+        (None, _) => return Err(NO_HOST),
+        (Some(_), Some(_)) => return Err(SEVERAL_HOSTS),
+    };
+    if !is_host_with_port(host) {
+        return Err(INVALID_HOST);
+    }
+    match authority.map(|authority| without_user(authority.as_str())) {
+        None => Ok(host),
+        Some(host) if is_host_with_port(host) => Ok(host),
+        Some(_) => Err(INVALID_TARGET_HOST),
+    }
+}
+
+/// What a request says its host is, valid or not, for the log.
+fn said_host<B>(request: &Request<B>) -> Option<&str> {
+    let host = match request.uri().authority() {
+        Some(authority) => authority.as_str(),
+        None => request.headers().get(header::HOST)?.to_str().ok()?,
+    };
+    Some(without_user(host))
+}
+
+fn without_user(authority: &str) -> &str {
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
+}
+
+/// Whether `host` is a host with an optional port by RFC 9110 §7.2, less two
+/// forms that its grammar allows: an empty host, and an address in brackets
+/// that is not IPv6. As there, a port may be empty.
+fn is_host_with_port(host: &str) -> bool {
+    let (is_host, rest) = match host.strip_prefix('[').and_then(|h| h.split_once(']')) {
+        Some((address, rest)) => (address.parse::<Ipv6Addr>().is_ok(), rest),
+        None => {
+            let (name, rest) = host.split_at(host.find(':').unwrap_or(host.len()));
+            (is_registered_name(name), rest)
+        }
+    };
+    let is_port = match rest.strip_prefix(':') {
+        Some(port) => port.bytes().all(|b| b.is_ascii_digit()),
+        None => rest.is_empty(),
+    };
+    is_host && is_port
+}
+
+/// Whether `name` is a `reg-name` by RFC 3986 §3.2.2, as an IPv4 address is
+/// too, and not empty.
+fn is_registered_name(name: &str) -> bool {
+    let is_allowed = |b: u8| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=%".contains(&b);
+    let is_escape =
+        |after: &str| after.len() >= 2 && after.bytes().take(2).all(|b| b.is_ascii_hexdigit());
+    !name.is_empty() && name.bytes().all(is_allowed) && name.split('%').skip(1).all(is_escape)
 }
 
 fn upstream_uri(upstream: &Authority, uri: &Uri) -> Uri {

@@ -162,7 +162,9 @@ async fn each_request_goes_to_the_upstream_of_its_route() {
     assert_eq!(status_and_text(response).await.1, "files");
 
     let mut request = get("/");
-    request.headers_mut().remove(header::HOST);
+    request
+        .headers_mut()
+        .insert(header::HOST, "files.example.com".parse().unwrap());
     let response = client.send(request).await;
     assert_eq!(
         response.headers()["content-type"],
@@ -178,57 +180,33 @@ async fn each_request_goes_to_the_upstream_of_its_route() {
 }
 
 #[tokio::test]
-async fn the_host_of_the_request_line_goes_before_the_header() {
-    let mut origin = Origin::start().await;
-    let forebay = start(&format!(
-        r#"route = [{{ host = "files.example.com", upstream = "{}" }}]"#,
-        origin.address()
-    ))
-    .await;
-    let mut client = Client::connect(forebay.address()).await;
-    tokio::join!(
-        client.send(get("http://user@files.example.com:8080/pub/?a")),
-        async {
-            let exchange = origin.request().await;
-            assert_eq!(exchange.request.uri, "/pub/?a");
-            assert_eq!(
-                exchange.request.headers,
-                headers(&[("host", "files.example.com:8080")])
-            );
-            exchange.answer(Response::new(whole("")));
-        }
-    );
-}
-
-#[tokio::test]
-async fn a_request_for_the_server_and_not_a_path_is_passed() {
-    let mut origin = Origin::start().await;
-    let forebay = start_for(origin.address()).await;
-    let mut client = Client::connect(forebay.address()).await;
-    let mut request = get("*");
-    *request.method_mut() = Method::OPTIONS;
-    tokio::join!(client.send(request), async {
-        let exchange = origin.request().await;
-        assert_eq!(exchange.request.method, Method::OPTIONS);
-        assert_eq!(exchange.request.uri, "*");
-        exchange.answer(Response::new(whole("")));
-    });
-}
-
-#[tokio::test]
 async fn a_tunnel_is_a_501() {
     let forebay = start_for(Origin::start().await.address()).await;
-    let mut client = Client::connect(forebay.address()).await;
-    let mut request = get("www.example.com:443");
-    *request.method_mut() = Method::CONNECT;
-    let response = client.send(request).await;
-    assert_eq!(
-        status_and_text(response).await,
-        (
-            StatusCode::NOT_IMPLEMENTED,
-            "forebay opens no tunnel\n".to_owned()
-        )
-    );
+    for hosts in [
+        &["www.example.com:443"][..],
+        &[],
+        &["www.example.com", "files.example.com"],
+        &["www.example.com/a"],
+    ] {
+        let mut request = Request::connect("www.example.com:443")
+            .body(whole(""))
+            .unwrap();
+        for host in hosts {
+            request
+                .headers_mut()
+                .append(header::HOST, host.parse().unwrap());
+        }
+        let mut client = Client::connect(forebay.address()).await;
+        let response = client.send(request).await;
+        assert_eq!(
+            status_and_text(response).await,
+            (
+                StatusCode::NOT_IMPLEMENTED,
+                "forebay opens no tunnel\n".to_owned()
+            ),
+            "{hosts:?}"
+        );
+    }
 }
 
 #[tokio::test]

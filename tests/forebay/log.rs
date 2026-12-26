@@ -1,6 +1,6 @@
 use std::{cell::RefCell, io, sync::Once};
 
-use hyper::Response;
+use hyper::{Response, header::HOST};
 
 use crate::{
     client::{Client, status_and_text},
@@ -59,6 +59,16 @@ async fn each_request_is_one_line() {
     });
     status_and_text(response).await;
     status_and_text(client.send(get("/b")).await).await;
+    let mut request = get("/a");
+    request
+        .headers_mut()
+        .insert(HOST, "user:password@www.example.com".parse().unwrap());
+    status_and_text(client.send(request).await).await;
+    let mut request = get("/a");
+    request.headers_mut().remove(HOST);
+    status_and_text(client.send(request).await).await;
+    let request = get("http://user:password@files.example.com:8080/b");
+    status_and_text(client.send(request).await).await;
     let exchange = tokio::select! {
         _ = client.send(get("/a/c")) => unreachable!("the origin has not answered"),
         exchange = origin.request() => exchange,
@@ -70,6 +80,9 @@ async fn each_request_is_one_line() {
     let expected = [
         r#"method="GET" host="www.example.com" path="/a/b" status=200 cache="pass" bytes=9 time="#,
         r#"method="GET" host="www.example.com" path="/b" status=404 cache="pass" bytes=28 time="#,
+        r#"method="GET" host="www.example.com" path="/a" status=400 cache="pass" bytes=52 time="#,
+        r#"method="GET" path="/a" status=400 cache="pass" bytes=31 time="#,
+        r#"method="GET" host="files.example.com:8080" path="/b" status=404 cache="pass" bytes=28 time="#,
         r#"method="GET" host="www.example.com" path="/a/c" cache="pass" bytes=0 time="#,
     ];
     let lines = lines();

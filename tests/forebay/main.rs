@@ -2,6 +2,7 @@
 //! and a client.
 
 mod client;
+mod host;
 mod log;
 mod origin;
 mod pass;

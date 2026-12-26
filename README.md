@@ -7,7 +7,8 @@ restart.
 
 It is a prototype, and **it does not cache yet**: it reads its
 configuration, finds the route of a request and passes the request to the
-upstream of that route. A `PURGE` is not passed and gets a 405.
+upstream of that route. A request that does not name its host is not
+passed and gets a 400, and a `PURGE` gets a 405.
 [doc/design.md](doc/design.md) has the design, with the milestones.
 Nothing of it is ready for use.
 
