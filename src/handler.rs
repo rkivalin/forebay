@@ -2,6 +2,7 @@
 
 use std::{
     error::Error,
+    fmt::{self, Display, Formatter},
     io,
     net::Ipv6Addr,
     pin::Pin,
@@ -24,7 +25,7 @@ use crate::{
         Answer, Destination, Fetched, Fetcher, NoResponse, NotStored, UpstreamBody, add_date,
         has_unknown_coding,
     },
-    policy::{self, Key, PassReason, RequestDecision, Times},
+    policy::{self, Key, PassReason, RequestDecision},
     route,
     store::{Reader, Store},
 };
@@ -150,7 +151,7 @@ impl Handler {
             }
             RequestDecision::LookUp(key) => self.look_up(request, &key, &to, log).await?,
         };
-        Ok(with_cache_status(response, &member))
+        Ok(with_cache_status(response, member))
     }
 
     /// The response from the object with this key, from a fetch or, where that
@@ -161,7 +162,7 @@ impl Handler {
         key: &Key,
         to: &Destination,
         log: &mut LogLine,
-    ) -> Result<(Response<Content>, String), OwnResponse> {
+    ) -> Result<(Response<Content>, Member), OwnResponse> {
         let is_head = request.method() == Method::HEAD;
         let (fwd, waiting) = loop {
             let now = (self.clock)();
@@ -169,7 +170,11 @@ impl Handler {
             let is_fresh = object.is_some_and(|object| object.times.is_fresh(now));
             if is_fresh && let Some(reader) = self.read(key, now).await {
                 log.cache = Some("hit");
-                let member = hit(&reader.head().times, now);
+                let member = Member {
+                    is_hit: true,
+                    ttl: Some(reader.head().times.ttl(now)),
+                    ..Member::default()
+                };
                 return Ok((object_response(reader, now), member));
             }
             log.cache = Some("miss");
@@ -177,7 +182,7 @@ impl Handler {
             let is_absent = is_fresh || object.is_none();
             if is_head && is_absent {
                 let response = self.pass(request, to).await?.response;
-                let member = forwarded("uri-miss", response.status(), None);
+                let member = Member::forwarded("uri-miss", response.status());
                 return Ok((response.map(Content::Upstream), member));
             }
             if let Some(waiting) = self.fetcher.join(key, object, &request, to) {
@@ -186,31 +191,26 @@ impl Handler {
         };
 
         let has_joined = waiting.has_joined();
-        let from_object = |reader, status| {
-            let mut member = forwarded(fwd, status, None) + "; stored";
-            if has_joined {
-                member += "; collapsed";
-            }
-            Ok((object_response(reader, (self.clock)()), member))
-        };
-        let (response, detail) = match waiting.fetched().await.map_err(no_response)? {
+        let (reader, member) = match waiting.fetched().await.map_err(no_response)? {
             Fetched::Stored(reader) => {
                 let status = reader.head().status;
-                return from_object(reader, status);
+                (reader, Member::stored(fwd, status, has_joined))
             }
             Fetched::Refreshed(reader) => {
                 log.cache = Some("revalidated");
-                return from_object(reader, StatusCode::NOT_MODIFIED);
+                let status = StatusCode::NOT_MODIFIED;
+                (reader, Member::stored(fwd, status, has_joined))
             }
-            Fetched::NotStored(NotStored { response, detail }) => (response, detail),
+            Fetched::NotStored(NotStored { response, detail }) => {
+                return Ok(from_upstream(response, fwd, detail));
+            }
             Fetched::Nothing => {
                 let answer = self.pass(request, to).await?;
                 let detail = answer.detail();
-                (answer.response, detail)
+                return Ok(from_upstream(answer.response, fwd, detail));
             }
         };
-        let member = forwarded(fwd, response.status(), detail);
-        Ok((response.map(Content::Upstream), member))
+        Ok((object_response(reader, (self.clock)()), member))
     }
 
     /// Gives a reader of the object with this key, or `None` when there is
@@ -450,38 +450,105 @@ fn is_registered_name(name: &str) -> bool {
 }
 
 /// Adds forebay's member after those that `Cache-Status` already has.
-fn with_cache_status(mut response: Response<Content>, member: &str) -> Response<Content> {
-    let member = HeaderValue::from_str(member).expect("a member is visible ASCII");
+fn with_cache_status(mut response: Response<Content>, member: Member) -> Response<Content> {
+    let member = HeaderValue::from_str(&member.to_string()).expect("a member is visible ASCII");
     response.headers_mut().append(header::CACHE_STATUS, member);
     response
 }
 
-/// The member of a response from an object that is fresh at `now`.
-fn hit(times: &Times, now: SystemTime) -> String {
-    let ttl = times.fresh.duration_since(now).unwrap_or_default();
-    format!("forebay; hit; ttl={}", ttl.as_secs())
+/// forebay's member of `Cache-Status`, with parameters of RFC 9211. Each is
+/// there when it is set.
+#[derive(Default)]
+struct Member {
+    is_hit: bool,
+    /// Why the upstream was asked.
+    fwd: Option<&'static str>,
+    /// The status that the upstream gave.
+    fwd_status: Option<StatusCode>,
+    is_stored: bool,
+    /// Whether another request started the fetch.
+    has_joined: bool,
+    /// For how many seconds the object is fresh.
+    ttl: Option<i64>,
+    /// What else there is to say.
+    detail: Option<&'static str>,
+}
+
+impl Member {
+    /// The member of a response that the upstream gave with `status`.
+    fn forwarded(fwd: &'static str, status: StatusCode) -> Self {
+        Self {
+            fwd: Some(fwd),
+            fwd_status: Some(status),
+            ..Self::default()
+        }
+    }
+
+    /// The member of an object that a fetch stored when the upstream gave
+    /// `status`.
+    fn stored(fwd: &'static str, status: StatusCode, has_joined: bool) -> Self {
+        Self {
+            is_stored: true,
+            has_joined,
+            ..Self::forwarded(fwd, status)
+        }
+    }
+}
+
+impl Display for Member {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("forebay")?;
+        if self.is_hit {
+            f.write_str("; hit")?;
+        }
+        if let Some(fwd) = self.fwd {
+            write!(f, "; fwd={fwd}")?;
+        }
+        if let Some(status) = self.fwd_status {
+            write!(f, "; fwd-status={}", status.as_u16())?;
+        }
+        if self.is_stored {
+            f.write_str("; stored")?;
+        }
+        if self.has_joined {
+            f.write_str("; collapsed")?;
+        }
+        if let Some(ttl) = self.ttl {
+            write!(f, "; ttl={ttl}")?;
+        }
+        if let Some(detail) = self.detail {
+            write!(f, "; detail={detail}")?;
+        }
+        Ok(())
+    }
 }
 
 /// The member of the response to a request that was passed.
-fn passed(reason: PassReason, status: StatusCode) -> String {
+fn passed(reason: PassReason, status: StatusCode) -> Member {
     let detail = match reason {
-        PassReason::Method => return forwarded("method", status, None),
+        PassReason::Method => return Member::forwarded("method", status),
         PassReason::Authorization => "authorization",
         PassReason::Body => "body",
         PassReason::Connection => "connection",
     };
-    forwarded("bypass", status, Some(detail))
+    Member {
+        detail: Some(detail),
+        ..Member::forwarded("bypass", status)
+    }
 }
 
-/// The member of a response that the upstream gave with `status`. `fwd` and
-/// `detail` are the parameters of RFC 9211: why the upstream was asked, and
-/// what else there is to say.
-fn forwarded(fwd: &str, status: StatusCode, detail: Option<&str>) -> String {
-    let member = format!("forebay; fwd={fwd}; fwd-status={}", status.as_u16());
-    match detail {
-        Some(detail) => format!("{member}; detail={detail}"),
-        None => member,
-    }
+/// A response of the upstream to a request that was looked up. `detail` is
+/// why it is not stored, if there is more to say than its status.
+fn from_upstream(
+    response: Response<UpstreamBody>,
+    fwd: &'static str,
+    detail: Option<&'static str>,
+) -> (Response<Content>, Member) {
+    let member = Member {
+        detail,
+        ..Member::forwarded(fwd, response.status())
+    };
+    (response.map(Content::Upstream), member)
 }
 
 /// The response that an object is at `now`. hyper leaves the body out for a
