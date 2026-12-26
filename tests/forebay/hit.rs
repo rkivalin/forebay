@@ -1,24 +1,17 @@
-use std::{net::SocketAddr, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 
 use forebay::{
     policy::{Key, Times},
     store::{Head, Store},
 };
-use http_body_util::BodyExt;
 use hyper::{HeaderMap, Method, StatusCode, header};
 use tempfile::TempDir;
-use tokio::net::TcpSocket;
 
-use crate::{TestClock, client::Client, get, headers, route_to, start_in};
-
-/// An upstream that refuses every connection as long as the socket is there.
-fn no_upstream() -> (TcpSocket, SocketAddr) {
-    // A socket that does not listen keeps its port from the other tests.
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let address = socket.local_addr().unwrap();
-    (socket, address)
-}
+use crate::{
+    TestClock,
+    client::{self, Client},
+    get, headers, no_upstream, route_to, start_in,
+};
 
 /// Stores an object for `/`, which was born at the time of `clock` and is
 /// fresh for a minute.
@@ -79,7 +72,7 @@ async fn a_fresh_object_is_the_response_with_its_age() {
                 ("cache-status", "forebay; hit; ttl=1"),
             ];
             assert_eq!(*response.headers(), headers(&expected), "{method}");
-            let got = response.collect().await.unwrap().to_bytes();
+            let got = client::body(response).await.unwrap();
             let is_right = got == if method == Method::HEAD { b"" } else { body };
             assert!(is_right, "{method} {status} got {} bytes", got.len());
         }

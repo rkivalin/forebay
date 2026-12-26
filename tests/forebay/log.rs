@@ -3,7 +3,6 @@ use std::{
     fs::{self, File, Permissions},
     io,
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
     sync::Once,
     time::{Duration, SystemTime},
 };
@@ -17,9 +16,9 @@ use tempfile::TempDir;
 
 use crate::{
     client::{Client, status_and_text},
-    get,
+    exchange, fresh, get, head, object_files,
     origin::Origin,
-    passed, start, whole,
+    passed, start, start_for, whole,
 };
 
 thread_local! {
@@ -49,7 +48,7 @@ pub fn collect() {
 }
 
 /// What the test has logged so far.
-fn lines() -> Vec<String> {
+pub fn lines() -> Vec<String> {
     LOG.with_borrow(|log| {
         let log = str::from_utf8(log).unwrap();
         log.lines().map(str::to_owned).collect()
@@ -109,6 +108,34 @@ async fn each_request_is_one_line() {
     }
 }
 
+#[tokio::test]
+async fn a_line_says_whether_an_object_answered() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let response = exchange(&mut client, &mut origin, head("/"), fresh("")).await;
+    status_and_text(response).await;
+    let response = exchange(&mut client, &mut origin, get("/"), fresh("some text")).await;
+    status_and_text(response).await;
+    // Those that join the fetch are misses too.
+    let response = forebay.get_after_fetch("/").await;
+    status_and_text(response).await;
+    status_and_text(client.send(head("/")).await).await;
+    forebay.shutdown().await;
+
+    let lines: Vec<_> = lines()
+        .into_iter()
+        .filter(|line| line.contains("method="))
+        .collect();
+    let (misses, hits) = lines.split_at(lines.len() - 2);
+    assert!(misses.len() >= 2, "{lines:#?}");
+    for line in misses {
+        assert!(line.contains(r#" status=200 cache="miss" "#), "{line}");
+    }
+    assert!(hits[0].contains(r#" status=200 cache="hit" bytes=9 "#));
+    assert!(hits[1].contains(r#" status=200 cache="hit" bytes=0 "#));
+}
+
 /// Stores an object with this path in its key and no body.
 async fn store_object(store: &Store, path: &str, now: SystemTime) {
     let later = now + Duration::from_secs(1);
@@ -128,15 +155,6 @@ async fn store_object(store: &Store, path: &str, now: SystemTime) {
     writer.end(now).await.unwrap();
 }
 
-/// The files of the objects in `dir`.
-fn object_files(dir: &TempDir) -> Vec<PathBuf> {
-    fs::read_dir(dir.path().join("objects"))
-        .unwrap()
-        .flat_map(|dir| fs::read_dir(dir.unwrap().path()).unwrap())
-        .map(|file| file.unwrap().path())
-        .collect()
-}
-
 #[tokio::test]
 async fn a_start_names_a_file_that_it_cannot_read_and_leaves_it_alone() {
     collect();
@@ -144,7 +162,7 @@ async fn a_start_names_a_file_that_it_cannot_read_and_leaves_it_alone() {
     let now = SystemTime::now();
     let key = Key::new("www.example.com", "/");
     store_object(&Store::open(dir.path(), now).unwrap(), "/", now).await;
-    let files = object_files(&dir);
+    let files = object_files(dir.path());
     fs::set_permissions(&files[0], Permissions::from_mode(0o000)).unwrap();
     if File::open(&files[0]).is_ok() {
         eprintln!("nothing is checked: this user may read every file");
@@ -153,7 +171,7 @@ async fn a_start_names_a_file_that_it_cannot_read_and_leaves_it_alone() {
 
     let store = Store::open(dir.path(), now).unwrap();
     assert_eq!(store.times(&key), None);
-    assert_eq!(object_files(&dir), files);
+    assert_eq!(object_files(dir.path()), files);
     let expected = format!(
         "WARN forebay::store: cannot read {}: Permission denied (os error 13)",
         files[0].display()
@@ -177,7 +195,7 @@ async fn a_start_says_what_it_found() {
     let store = Store::open(dir.path(), now).unwrap();
     store_object(&store, "/", now).await;
     store_object(&store, "/longer", now).await;
-    let files = object_files(&dir);
+    let files = object_files(dir.path());
     let bytes: u64 = files
         .iter()
         .map(|file| file.metadata().unwrap().len())

@@ -2,13 +2,13 @@ use hyper::{Method, Response, StatusCode};
 
 use crate::{
     client::{Client, status_and_text},
-    get, headers,
+    exchange, get, headers,
     origin::Origin,
     start_for, whole,
 };
 
 /// The members of `Cache-Status` in a response, one for each header line.
-fn cache_status<B>(response: &Response<B>) -> Vec<&str> {
+fn members<B>(response: &Response<B>) -> Vec<&str> {
     let lines = response.headers().get_all("cache-status").iter();
     lines.map(|line| line.to_str().unwrap()).collect()
 }
@@ -58,11 +58,65 @@ async fn a_pass_says_why_and_with_which_status() {
             exchange.answer(answer);
         });
         assert_eq!(
-            cache_status(&response),
+            members(&response),
             ["Other; hit; ttl=5", "origin; fwd=miss", expected]
         );
         status_and_text(response).await;
     }
+}
+
+#[tokio::test]
+async fn a_fetch_and_a_hit_say_what_happened() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let answer = |cache_control: &'static str| {
+        let mut answer = Response::new(whole("some text"));
+        answer.headers_mut().extend(headers(&[
+            ("cache-control", cache_control),
+            ("cache-status", "Other; hit; ttl=5"),
+        ]));
+        answer
+    };
+    for (fwd, cache_control, after) in [
+        ("uri-miss", "no-store", "; detail=no-store"),
+        ("uri-miss", "max-age=60", "; stored"),
+        ("stale", "max-age=60", "; stored"),
+        ("stale", "private", "; detail=private"),
+        ("uri-miss", "max-age=60", "; stored"),
+    ] {
+        let mut client = Client::connect(forebay.address()).await;
+        let answer = answer(cache_control);
+        let response = exchange(&mut client, &mut origin, get("/"), answer).await;
+        let member = format!("forebay; fwd={fwd}; fwd-status=200{after}");
+        assert_eq!(members(&response), ["Other; hit; ttl=5", &member]);
+        status_and_text(response).await;
+        if after == "; stored" {
+            let response = forebay.get_after_fetch("/").await;
+            let members = members(&response);
+            assert_eq!(members, ["Other; hit; ttl=5", "forebay; hit; ttl=60"]);
+            forebay.clock.advance(60);
+        }
+    }
+
+    let mut responses = Vec::new();
+    let (mut first, mut second) = (
+        Client::connect(forebay.address()).await,
+        Client::connect(forebay.address()).await,
+    );
+    let (response, mut body) = tokio::join!(first.send(get("/")), async {
+        let head = answer("max-age=60").map(|_| ());
+        origin.request().await.answer_in_parts(head)
+    });
+    responses.push(response);
+    responses.push(second.send(get("/")).await);
+    body.send_data("some text".into()).await.unwrap();
+    drop(body);
+    for (response, after) in responses.into_iter().zip(["", "; collapsed"]) {
+        let member = format!("forebay; fwd=stale; fwd-status=200; stored{after}");
+        assert_eq!(members(&response), ["Other; hit; ttl=5", &member]);
+        status_and_text(response).await;
+    }
+    forebay.has_written_all().await;
 }
 
 #[tokio::test]
@@ -89,6 +143,6 @@ async fn a_response_of_forebay_itself_has_none() {
             _ = async { loop { drop(origin.request().await) } } => unreachable!(),
         };
         assert_eq!(response.status(), status);
-        assert_eq!(cache_status(&response), [""; 0], "{status}");
+        assert_eq!(members(&response), [""; 0], "{status}");
     }
 }

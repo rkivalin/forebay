@@ -1,4 +1,9 @@
-use std::{io, net::SocketAddr, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use http_body_util::BodyExt;
 use hyper::{
@@ -13,6 +18,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     sync::{mpsc, oneshot},
+    task::JoinSet,
     time::timeout,
 };
 
@@ -23,6 +29,7 @@ use crate::{Body, BodySender, in_parts};
 /// the connection of every request without a response.
 pub struct Origin {
     address: SocketAddr,
+    connections: Arc<Mutex<JoinSet<hyper::Result<()>>>>,
     exchanges: mpsc::UnboundedReceiver<Exchange>,
 }
 
@@ -41,6 +48,8 @@ impl Origin {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (sender, exchanges) = mpsc::unbounded_channel();
+        let connections = Arc::new(Mutex::new(JoinSet::new()));
+        let accepted = connections.clone();
         tokio::spawn(async move {
             loop {
                 let (stream, peer) = listener.accept().await.unwrap();
@@ -56,18 +65,35 @@ impl Origin {
                     });
                     async { answered.await.map_err(io::Error::other) }
                 });
-                tokio::spawn(
+                accepted.lock().unwrap().spawn(
                     http1::Builder::new()
                         .auto_date_header(false)
                         .serve_connection(TokioIo::new(stream), service),
                 );
             }
         });
-        Self { address, exchanges }
+        Self {
+            address,
+            connections,
+            exchanges,
+        }
     }
 
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Closes every connection, whatever is in progress on it.
+    pub fn break_connections(&self) {
+        self.connections.lock().unwrap().abort_all();
+    }
+
+    /// Fails the test when a request has come.
+    #[track_caller]
+    pub fn got_nothing(&mut self) {
+        if let Ok(exchange) = self.exchanges.try_recv() {
+            panic!("the origin got {:?}", exchange.request);
+        }
     }
 
     /// The next request, in the order in which they came. The test fails when

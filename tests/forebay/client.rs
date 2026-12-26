@@ -9,7 +9,7 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use tokio::{net::TcpStream, task::JoinHandle};
 
-use crate::Body;
+use crate::{Body, in_time};
 
 /// One connection to forebay. It sends a request as the test wrote it, and
 /// adds no header but those that frame the body.
@@ -30,7 +30,7 @@ impl Client {
 
     pub async fn send(&mut self, request: Request<Body>) -> Response<Incoming> {
         self.sender.ready().await.expect("the connection is open");
-        self.sender.send_request(request).await.unwrap()
+        in_time(self.sender.send_request(request)).await.unwrap()
     }
 
     /// Closes the connection, whatever is in progress on it.
@@ -41,19 +41,24 @@ impl Client {
 
     /// Returns when forebay has closed the connection.
     pub async fn closed(self) {
-        let _ = self.connection.await.unwrap();
+        let _ = in_time(self.connection).await.unwrap();
     }
 }
 
 /// The next part of the body of a response.
 pub async fn part(response: &mut Response<Incoming>) -> Bytes {
-    let frame = response.frame().await.expect("the body goes on");
+    let frame = in_time(response.frame()).await.expect("the body goes on");
     frame.unwrap().into_data().unwrap()
+}
+
+/// The whole body of a response, or the error that breaks it off.
+pub async fn body(response: Response<Incoming>) -> hyper::Result<Bytes> {
+    Ok(in_time(response.collect()).await?.to_bytes())
 }
 
 /// The status and the whole body of a response.
 pub async fn status_and_text(response: Response<Incoming>) -> (StatusCode, String) {
     let status = response.status();
-    let body = response.collect().await.unwrap().to_bytes();
+    let body = body(response).await.unwrap();
     (status, String::from_utf8(body.to_vec()).unwrap())
 }

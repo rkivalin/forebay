@@ -5,12 +5,28 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype, and **it does not cache yet**: it answers from an object
-that its directory has while the object is fresh, but it stores none. It
-passes every other request to the upstream of its route. A request that does
-not name its host is not passed and gets a 400, and a `PURGE` gets a 405.
-[doc/design.md](doc/design.md) has the design, with the milestones.
-Nothing of it is ready for use.
+It is a prototype and **not ready for use**. It caches, with the first of
+the three milestones of [doc/design.md](doc/design.md):
+
+- It stores the response to a GET where the headers of the origin allow it
+  and say for how long, and answers from the object while that is fresh, also
+  after a restart.
+- Many requests for one missing object cost the origin one request, and every
+  client gets the body while it arrives.
+- A `Cache-Status` header (RFC 9211) in each response of an origin and a
+  field in the log say what the cache did.
+
+It lacks what the other two bring:
+
+- No revalidation: a stale object is fetched anew, with its whole body.
+- No stale response, whatever `stale-while-revalidate` and `stale-if-error`
+  say: when the origin fails, the client gets the error.
+- No 304 and no part of a response from an object: a client that asks for
+  either gets the whole.
+- No purge: a `PURGE` gets a 405.
+- **No eviction: `size` has no effect, and the directory grows without a
+  bound.** A start removes the objects past their keep time (§6 of the
+  design), and nothing else makes room.
 
 ## Try it
 
@@ -49,7 +65,7 @@ With that in `forebay.toml`, and an origin of yours as the upstream:
 
 ```sh
 target/release/forebay --config forebay.toml
-curl -H 'Host: www.example.com' http://127.0.0.1:6081/
+curl -i -H 'Host: www.example.com' http://127.0.0.1:6081/
 ```
 
 It logs a line for each request on standard error. SIGTERM or Ctrl-C

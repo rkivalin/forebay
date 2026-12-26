@@ -1,13 +1,16 @@
-//! Requests to the upstream.
+//! Requests to the upstream, of which one at a time fetches an object.
 
 use std::{
+    collections::HashMap,
     error::Error,
     io, iter,
     pin::{Pin, pin},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll, ready},
     time::Duration,
 };
 
+use http_body_util::BodyExt;
 use hyper::{
     HeaderMap, Request, Response, StatusCode, Uri, Version,
     body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint},
@@ -19,11 +22,15 @@ use hyper_util::{
     rt::{TokioExecutor, TokioTimer},
 };
 use tokio::{
-    sync::watch,
+    sync::{oneshot, watch},
     time::{Instant, Sleep, sleep, timeout_at},
 };
 
-use crate::policy::CONNECTION_HEADERS;
+use crate::{
+    Clock,
+    policy::{self, CONNECTION_HEADERS, FetchDecision, Key, Times},
+    store::{Head, Reader, Source, Store, Writer},
+};
 
 /// How long a connection to an upstream has to open.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -35,7 +42,18 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the body of a response may stand still.
 const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The headers of a client's request that ask for less than the response.
+const CONDITIONS: [HeaderName; 6] = [
+    header::IF_MATCH,
+    header::IF_NONE_MATCH,
+    header::IF_MODIFIED_SINCE,
+    header::IF_UNMODIFIED_SINCE,
+    header::IF_RANGE,
+    header::RANGE,
+];
+
 /// Where a request goes.
+#[derive(Clone)]
 pub struct Destination {
     host: HeaderValue,
     upstream: Authority,
@@ -63,29 +81,206 @@ pub enum NoResponse {
     UnknownCoding,
 }
 
-/// Sends requests to the upstreams.
+/// What an upstream gave.
+pub struct Answer {
+    /// It is without the headers of the connection.
+    pub response: Response<UpstreamBody>,
+    /// What it means to a fetch.
+    pub decision: FetchDecision,
+}
+
+impl Answer {
+    /// Why it may not be stored, as a token of `Cache-Status`. `None` when it
+    /// may, and when it is a failure.
+    pub fn detail(&self) -> Option<&'static str> {
+        match self.decision {
+            FetchDecision::NotStored(reason) => Some(reason.token()),
+            FetchDecision::Stored(_) | FetchDecision::Failed => None,
+        }
+    }
+}
+
+/// A response to a fetch that is not stored.
+pub struct NotStored {
+    pub response: Response<UpstreamBody>,
+    /// Why it is not, as a token of `Cache-Status`. `None` when it is a
+    /// failure.
+    pub detail: Option<&'static str>,
+}
+
+/// What a fetch gives to a request.
+pub enum Fetched {
+    /// The object, which may still be written.
+    Stored(Reader),
+    /// The response, for the request that started the fetch.
+    NotStored(NotStored),
+    /// Nothing: the response is not stored, and it is another request's.
+    Nothing,
+}
+
+/// Sends requests to the upstreams, and stores what a fetch brings. A clone
+/// shares the connections and the fetches.
+#[derive(Clone)]
 pub struct Fetcher {
     client: Client<HttpConnector, RequestBody>,
+    store: Store,
+    clock: Clock,
+    running: Arc<Running>,
 }
 
 impl Fetcher {
-    pub fn new() -> Self {
+    pub fn new(store: Store, clock: Clock) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
         connector.set_nodelay(true);
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
             .build(connector);
-        Self { client }
+        Self {
+            client,
+            store,
+            clock,
+            running: Arc::default(),
+        }
     }
 
-    /// Sends a request without the headers of the connection, and gives the
-    /// response without those of its own.
+    /// Joins the fetch that runs for `key`, or starts one, which goes on
+    /// when nobody waits for it.
+    ///
+    /// `times` are those that the store gave for the key. When none runs and
+    /// the store has others by now, this gives `None`, and the store is to be
+    /// asked again. A fetch that starts sends a GET with what `request` has.
+    pub fn join<B>(
+        &self,
+        key: &Key,
+        times: Option<Times>,
+        request: &Request<B>,
+        to: &Destination,
+    ) -> Option<Waiting> {
+        let mut fetches = self.running.lock();
+        if let Some(outcome) = fetches.get(key) {
+            return Some(Waiting {
+                outcome: outcome.clone(),
+                own: None,
+            });
+        }
+        if self.store.times(key) != times {
+            return None;
+        }
+        let (outcome, receiver) = watch::channel(None);
+        let (own, own_receiver) = oneshot::channel();
+        fetches.insert(key.clone(), receiver.clone());
+        drop(fetches);
+        let place = Place {
+            key: key.clone(),
+            running: self.running.clone(),
+        };
+        let waiters = Waiters { outcome, own };
+        let fetcher = self.clone();
+        let (request, to) = (fetch_request(request), to.clone());
+        tokio::spawn(async move { fetcher.fetch(place, request, &to, waiters).await });
+        Some(Waiting {
+            outcome: receiver,
+            own: Some(own_receiver),
+        })
+    }
+
+    async fn fetch(
+        &self,
+        place: Place,
+        request: Request<Option<Incoming>>,
+        to: &Destination,
+        waiters: Waiters,
+    ) {
+        let key = &place.key;
+        let answer = match self.send(request, to).await {
+            Ok(answer) => answer,
+            Err(why) => {
+                drop(place);
+                return waiters.tell(Outcome::NoResponse(why));
+            }
+        };
+        let mut detail = answer.detail();
+        let Answer { response, decision } = answer;
+        if let FetchDecision::Stored(times) = decision {
+            if let Some(writer) = self.write_head(key, times, &response).await {
+                waiters.tell(Outcome::Stored(writer.source()));
+                return self.write_body(place, writer, response.into_body()).await;
+            }
+            detail = Some("store-error");
+        }
+        if decision != FetchDecision::Failed
+            && let Err(error) = self.store.remove(key).await
+        {
+            tracing::warn!(
+                "cannot remove the object of {}: {error}",
+                key.without_query()
+            );
+        }
+        drop(place);
+        waiters.give(NotStored { response, detail });
+    }
+
+    /// Starts to store a response, or gives `None` when the store does not
+    /// take it.
+    async fn write_head(
+        &self,
+        key: &Key,
+        times: Times,
+        response: &Response<UpstreamBody>,
+    ) -> Option<Writer> {
+        let mut headers = response.headers().clone();
+        // The one that came may be missing or there twice.
+        headers.remove(header::CONTENT_LENGTH);
+        if let Some(length) = response.body().size_hint().exact() {
+            headers.insert(header::CONTENT_LENGTH, length.into());
+        }
+        let head = Head {
+            times,
+            status: response.status(),
+            headers,
+        };
+        match self.store.write(key, head).await {
+            Ok(writer) => Some(writer),
+            Err(error) => {
+                log_not_stored(key, &error);
+                None
+            }
+        }
+    }
+
+    /// Writes the body as it arrives and puts the object into the store. When
+    /// the body does not come to its end, the store stays as it was.
+    async fn write_body(&self, place: Place, mut writer: Writer, mut body: UpstreamBody) {
+        while let Some(frame) = body.frame().await {
+            let written = match frame.map(Frame::into_data) {
+                Ok(Ok(part)) => writer.write(part).await,
+                // Trailers are not stored.
+                Ok(Err(_)) => Ok(()),
+                Err(_) => {
+                    // A request that comes now is not to join.
+                    drop(place);
+                    return;
+                }
+            };
+            if let Err(error) = written {
+                log_not_stored(&place.key, &error);
+                drop(place);
+                return;
+            }
+        }
+        if let Err(error) = writer.end((self.clock)()).await {
+            log_not_stored(&place.key, &error);
+        }
+    }
+
+    /// Sends a request to its upstream, with a body if it has one, and
+    /// without the headers of the connection.
     pub async fn send(
         &self,
-        mut request: Request<Incoming>,
+        mut request: Request<Option<Incoming>>,
         to: &Destination,
-    ) -> Result<Response<UpstreamBody>, NoResponse> {
+    ) -> Result<Answer, NoResponse> {
         request.headers_mut().insert(header::HOST, to.host.clone());
         *request.uri_mut() = upstream_uri(&to.upstream, request.uri());
         *request.version_mut() = Version::HTTP_11;
@@ -99,6 +294,7 @@ impl Fetcher {
             );
         }
 
+        let sent = (self.clock)();
         let (moved, last_move) = watch::channel(Instant::now());
         let request = request.map(|incoming| RequestBody { incoming, moved });
         let mut response = pin!(self.client.request(request));
@@ -112,25 +308,118 @@ impl Fetcher {
                 Err(_) => return Err(NoResponse::Late),
             }
         };
+        let arrived = (self.clock)();
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             return Err(NoResponse::SwitchedProtocol);
         }
         if has_unknown_coding(response.headers()) {
             return Err(NoResponse::UnknownCoding);
         }
+        let decision = policy::decide_fetch(sent, arrived, response.status(), response.headers());
         *response.version_mut() = Version::HTTP_11;
         remove_connection_headers(response.headers_mut());
-        Ok(response.map(|incoming| UpstreamBody {
+        let response = response.map(|incoming| UpstreamBody {
             incoming,
             timeout: None,
-        }))
+        });
+        Ok(Answer { response, decision })
+    }
+}
+
+/// The fetches that run, each with what tells its outcome.
+#[derive(Default)]
+struct Running(Mutex<HashMap<Key, watch::Receiver<Option<Outcome>>>>);
+
+impl Running {
+    fn lock(&self) -> MutexGuard<'_, HashMap<Key, watch::Receiver<Option<Outcome>>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The place of a fetch among those that run. A request that comes after it
+/// is dropped starts another.
+struct Place {
+    key: Key,
+    running: Arc<Running>,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.running.lock().remove(&self.key);
+    }
+}
+
+/// What everyone who waits for a fetch learns of it.
+#[derive(Clone)]
+enum Outcome {
+    /// The object is written, or it was.
+    Stored(Source),
+    /// There is no object. The response goes to the request that started the
+    /// fetch.
+    NotStored,
+    NoResponse(NoResponse),
+}
+
+/// The requests that wait for a fetch, as it sees them.
+struct Waiters {
+    outcome: watch::Sender<Option<Outcome>>,
+    /// Takes a response that is not stored, for the request that started the
+    /// fetch.
+    own: oneshot::Sender<NotStored>,
+}
+
+impl Waiters {
+    fn tell(self, outcome: Outcome) {
+        self.outcome.send_replace(Some(outcome));
+    }
+
+    /// Gives a response that is not stored to the request that started the
+    /// fetch, if that one still waits.
+    fn give(self, response: NotStored) {
+        let _ = self.own.send(response);
+        self.outcome.send_replace(Some(Outcome::NotStored));
+    }
+}
+
+/// A request that waits for a fetch.
+pub struct Waiting {
+    outcome: watch::Receiver<Option<Outcome>>,
+    /// Gives a response that is not stored, to the request that started the
+    /// fetch.
+    own: Option<oneshot::Receiver<NotStored>>,
+}
+
+impl Waiting {
+    /// Whether another request started the fetch.
+    pub fn has_joined(&self) -> bool {
+        self.own.is_none()
+    }
+
+    /// Waits for what the fetch gives.
+    pub async fn fetched(mut self) -> Result<Fetched, NoResponse> {
+        let outcome = match self.outcome.wait_for(Option::is_some).await {
+            Ok(outcome) => outcome.clone(),
+            Err(_) => None,
+        };
+        match outcome {
+            Some(Outcome::Stored(source)) => Ok(Fetched::Stored(source.reader())),
+            Some(Outcome::NotStored) => match self.own {
+                Some(own) => own
+                    .await
+                    .map(Fetched::NotStored)
+                    .map_err(|_| NoResponse::Broken),
+                None => Ok(Fetched::Nothing),
+            },
+            Some(Outcome::NoResponse(why)) => Err(why),
+            None => Err(NoResponse::Broken),
+        }
     }
 }
 
 /// The body of a request on its way to the upstream. It tells when it last
 /// moved.
 struct RequestBody {
-    incoming: Incoming,
+    incoming: Option<Incoming>,
     moved: watch::Sender<Instant>,
 }
 
@@ -142,17 +431,23 @@ impl HttpBody for RequestBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-        let frame = ready!(Pin::new(&mut self.incoming).poll_frame(cx));
+        let Some(incoming) = &mut self.incoming else {
+            return Poll::Ready(None);
+        };
+        let frame = ready!(Pin::new(incoming).poll_frame(cx));
         self.moved.send_replace(Instant::now());
         Poll::Ready(frame)
     }
 
     fn is_end_stream(&self) -> bool {
-        self.incoming.is_end_stream()
+        self.incoming.as_ref().is_none_or(HttpBody::is_end_stream)
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.incoming.size_hint()
+        match &self.incoming {
+            Some(incoming) => incoming.size_hint(),
+            None => SizeHint::with_exact(0),
+        }
     }
 }
 
@@ -190,6 +485,31 @@ impl HttpBody for UpstreamBody {
     fn size_hint(&self) -> SizeHint {
         self.incoming.size_hint()
     }
+}
+
+/// The request that a fetch sends when `request` starts it.
+fn fetch_request<B>(request: &Request<B>) -> Request<Option<Incoming>> {
+    let mut fetch = Request::new(None);
+    *fetch.uri_mut() = request.uri().clone();
+    *fetch.headers_mut() = request.headers().clone();
+    let headers = fetch.headers_mut();
+    // First, as `Connection` may name what is added.
+    remove_connection_headers(headers);
+    for name in &CONDITIONS {
+        headers.remove(name);
+    }
+    headers.insert(
+        header::ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
+    fetch
+}
+
+fn log_not_stored(key: &Key, error: &io::Error) {
+    tracing::warn!(
+        "cannot store the object of {}: {error}",
+        key.without_query()
+    );
 }
 
 fn upstream_uri(upstream: &Authority, uri: &Uri) -> Uri {
@@ -238,5 +558,44 @@ fn remove_connection_headers(headers: &mut HeaderMap) {
         .collect();
     for name in named.iter().chain(&CONNECTION_HEADERS) {
         headers.remove(name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn no_fetch_starts_when_the_store_has_changed_since_it_was_asked() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = Store::open(dir.path(), now).unwrap();
+        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
+        let key = Key::new("www.example.com", "/");
+        let to = Destination::new("www.example.com", Authority::from_static("127.0.0.1:1"));
+        let join = |times| fetcher.join(&key, times, &Request::new(()), &to);
+
+        let times = Times {
+            born: now,
+            fresh: now,
+            while_revalidate: now,
+            if_error: now,
+            keep: now,
+        };
+        let head = Head {
+            times,
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+        };
+        let writer = store.write(&key, head).await.unwrap();
+        writer.end(now).await.unwrap();
+        assert!(join(None).is_none());
+        assert!(join(Some(times)).is_some_and(|waiting| !waiting.has_joined()));
+        // One that runs is joined, whatever the store has.
+        assert!(join(None).is_some_and(|waiting| waiting.has_joined()));
     }
 }

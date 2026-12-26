@@ -73,6 +73,11 @@ impl Key {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The host and the path, for the log, which has no query.
+    pub fn without_query(&self) -> &str {
+        self.0.split_once('?').map_or(&self.0, |(start, _)| start)
+    }
 }
 
 /// When an object was born, and until when it may be used in which way.
@@ -198,6 +203,23 @@ pub enum NotStoredReason {
     /// It could not be used again: its keep time would not be after the time
     /// when its head arrived.
     NotReusable,
+}
+
+impl NotStoredReason {
+    /// The reason as a token of `Cache-Status`.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::UnreadableCacheControl => "unreadable-cache-control",
+            Self::NoStore => "no-store",
+            Self::Private => "private",
+            Self::SetCookie => "set-cookie",
+            Self::ContentEncoding => "content-encoding",
+            Self::Vary => "vary",
+            Self::NoLifetime => "no-lifetime",
+            Self::NotReusable => "not-reusable",
+        }
+    }
 }
 
 /// Says whether the response to a fetch is stored, and with which times.
@@ -509,6 +531,8 @@ mod tests {
         for (host, path_and_query, expected) in cases {
             let key = Key::new(host, path_and_query);
             assert_eq!(key.as_str(), expected, "{host:?} {path_and_query:?}");
+            let without_query = expected.split('?').next().unwrap();
+            assert_eq!(key.without_query(), without_query);
         }
     }
 

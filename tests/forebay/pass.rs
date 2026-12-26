@@ -2,11 +2,10 @@ use std::net::SocketAddr;
 
 use http_body_util::BodyExt;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, Version, header};
-use tokio::net::TcpSocket;
 
 use crate::{
     client::{Client, part, status_and_text},
-    get, headers, in_parts,
+    get, headers, in_parts, no_upstream,
     origin::{Origin, start_raw},
     passed, start, start_for, whole,
 };
@@ -298,10 +297,8 @@ async fn a_connection_to_the_upstream_is_used_again() {
 
 #[tokio::test]
 async fn a_refused_connection_is_a_502() {
-    // A socket that does not listen keeps its port from the other tests.
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let forebay = start_for(socket.local_addr().unwrap()).await;
+    let (_socket, upstream) = no_upstream();
+    let forebay = start_for(upstream).await;
     let mut client = Client::connect(forebay.address()).await;
     let response = client.send(passed("/")).await;
     assert_eq!(

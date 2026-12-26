@@ -1,0 +1,824 @@
+use std::{fs, path::Path, pin::pin};
+
+use http_body_util::BodyExt;
+use hyper::{
+    Method, Request, Response, StatusCode, Version,
+    body::Incoming,
+    header::{
+        ACCEPT_ENCODING, AGE, CACHE_CONTROL, CONTENT_LENGTH, ETAG, HOST, HeaderMap, HeaderValue,
+        TRANSFER_ENCODING,
+    },
+};
+use tokio::{
+    task::JoinHandle,
+    time::{Instant, pause},
+};
+
+use crate::{
+    Body, Forebay, cache_status,
+    client::{self, Client, part, status_and_text},
+    exchange, files, fresh, get, head, headers, in_time, log, no_upstream, object_files,
+    origin::{Origin, start_raw},
+    route_to, start_for, whole,
+};
+
+/// A request for `/` whose `Accept-Encoding` tells it from that of a fetch.
+fn marked(method: Method) -> Request<Body> {
+    let mut request = get("/");
+    *request.method_mut() = method;
+    let gzip = HeaderValue::from_static("gzip");
+    request.headers_mut().insert(ACCEPT_ENCODING, gzip);
+    request
+}
+
+fn is_of_a_fetch(headers: &HeaderMap) -> bool {
+    headers[ACCEPT_ENCODING] == "identity"
+}
+
+/// Sends each request on a connection of its own, and returns when all of
+/// them wait. The first starts a fetch where one is needed.
+async fn send_all(
+    forebay: &Forebay,
+    requests: impl IntoIterator<Item = Request<Body>>,
+) -> Vec<JoinHandle<Response<Incoming>>> {
+    let mut responses = Vec::new();
+    for request in requests {
+        let mut client = Client::connect(forebay.address()).await;
+        responses.push(tokio::spawn(async move { client.send(request).await }));
+        forebay.has_seen_all().await;
+    }
+    responses
+}
+
+/// Has `response` stored for `/`.
+async fn store(forebay: &Forebay, origin: &mut Origin, response: Response<Body>) {
+    let mut client = Client::connect(forebay.address()).await;
+    let response = exchange(&mut client, origin, get("/"), response).await;
+    status_and_text(response).await;
+    let response = forebay.get_after_fetch("/").await;
+    assert!(cache_status(&response).starts_with("forebay; hit"));
+    status_and_text(response).await;
+}
+
+/// Starts forebay with an object for `/`, which is stale.
+async fn start_with_stale(origin: &mut Origin) -> Forebay {
+    let forebay = start_for(origin.address()).await;
+    store(&forebay, origin, fresh("stale")).await;
+    forebay.clock.advance(60);
+    forebay
+}
+
+/// Checks that a stale object of `start_with_stale` is still there, and no
+/// unfinished file.
+#[track_caller]
+fn check_stays(forebay: &Forebay) {
+    let dir = forebay.dir.path();
+    let objects = object_files(dir);
+    assert_eq!(objects.len(), 1);
+    assert!(fs::read(&objects[0]).unwrap().ends_with(b"stale"));
+    assert!(files(&dir.join("tmp")).is_empty());
+}
+
+#[tokio::test]
+async fn one_request_to_the_origin_serves_everyone_while_the_body_arrives() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let waiting = send_all(&forebay, (0..10).map(|_| get("/"))).await;
+    let answer = Response::builder()
+        .header(CACHE_CONTROL, "max-age=60")
+        .body(())
+        .unwrap();
+    let mut body = origin.request().await.answer_in_parts(answer);
+    let mut responses = Vec::new();
+    for response in waiting {
+        responses.push(response.await.unwrap());
+    }
+    body.send_data("first".into()).await.unwrap();
+    for response in &mut responses {
+        assert_eq!(part(response).await, "first");
+    }
+
+    let mut late = Client::connect(forebay.address()).await;
+    let mut late = late.send(get("/")).await;
+    assert_eq!(part(&mut late).await, "first");
+    responses.push(late);
+    body.send_data("second".into()).await.unwrap();
+    drop(body);
+    for response in responses {
+        assert_eq!(response.headers()[TRANSFER_ENCODING], "chunked");
+        assert_eq!(status_and_text(response).await.1, "second");
+    }
+    let response = forebay.get_after_fetch("/").await;
+    assert_eq!(response.headers()[CONTENT_LENGTH], "11");
+    assert_eq!(status_and_text(response).await.1, "firstsecond");
+    origin.got_nothing();
+}
+
+#[tokio::test]
+async fn an_object_answers_until_it_is_stale_and_is_then_replaced() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut client = Client::connect(forebay.address()).await;
+    for text in ["one", "two"] {
+        let answer = exchange(&mut client, &mut origin, get("/"), fresh(text)).await;
+        assert_eq!(answer.headers()[AGE], "0");
+        assert_eq!(answer.headers()[CONTENT_LENGTH], "3");
+        assert_eq!(status_and_text(answer).await.1, text);
+        for (seconds, age, ttl) in [(0, "0", 60), (20, "20", 40), (39, "59", 1)] {
+            forebay.clock.advance(seconds);
+            let response = forebay.get_after_fetch("/").await;
+            assert_eq!(response.headers()[AGE], age);
+            assert_eq!(cache_status(&response), format!("forebay; hit; ttl={ttl}"));
+            assert_eq!(status_and_text(response).await.1, text);
+            origin.got_nothing();
+        }
+        forebay.clock.advance(1);
+    }
+}
+
+#[tokio::test]
+async fn a_second_forebay_answers_from_the_directory_with_the_origin_gone() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut answer = fresh("some text");
+    answer.headers_mut().extend(headers(&[
+        ("age", "7"),
+        ("etag", "\"a\""),
+        ("connection", "x-named"),
+        ("x-named", "1"),
+    ]));
+    answer
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("max-age=5000000"));
+    *answer.status_mut() = StatusCode::GONE;
+    store(&forebay, &mut origin, answer).await;
+
+    let (_socket, upstream) = no_upstream();
+    let forebay = forebay.restart(&route_to(upstream)).await;
+    // A month.
+    forebay.clock.advance(2_592_000);
+    let mut client = Client::connect(forebay.address()).await;
+    let response = client.send(get("/")).await;
+    let mut got = response.headers().clone();
+    got.remove("date");
+    assert_eq!(
+        got,
+        headers(&[
+            ("cache-control", "max-age=5000000"),
+            ("age", "2592007"),
+            ("etag", "\"a\""),
+            ("content-length", "9"),
+            ("cache-status", "forebay; hit; ttl=2407993"),
+        ])
+    );
+    assert_eq!(
+        status_and_text(response).await,
+        (StatusCode::GONE, "some text".to_owned())
+    );
+}
+
+/// Checks the responses to three requests that waited for a fetch when the
+/// response of the origin is `status` with `lines` and none that the others
+/// may have.
+async fn check_not_shared(
+    forebay: &Forebay,
+    origin: &mut Origin,
+    status: u16,
+    lines: &[(&'static str, &'static str)],
+    detail: &str,
+) {
+    let answer = |text| {
+        let mut answer = Response::new(whole(text));
+        *answer.status_mut() = StatusCode::from_u16(status).unwrap();
+        answer.headers_mut().extend(headers(lines));
+        answer
+    };
+    let methods = [Method::GET, Method::GET, Method::HEAD];
+    let mut waiting = send_all(forebay, methods.map(marked)).await;
+    let first = origin.request().await;
+    assert!(is_of_a_fetch(&first.request.headers));
+    origin.got_nothing();
+    first.answer(answer("first"));
+    let expected = format!("forebay; fwd=stale; fwd-status={status}{detail}");
+    let check = |response: &Response<Incoming>| {
+        assert_eq!(response.status(), status);
+        for &(name, value) in lines {
+            assert_eq!(response.headers()[name], value, "{status} {lines:?}");
+        }
+        assert!(!response.headers().contains_key(AGE));
+        assert_eq!(cache_status(response), expected, "{status} {lines:?}");
+    };
+    let response = waiting.remove(0).await.unwrap();
+    check(&response);
+    assert_eq!(status_and_text(response).await.1, "first");
+
+    for _ in 0..2 {
+        let other = origin.request().await;
+        assert!(!is_of_a_fetch(&other.request.headers), "it is passed");
+        other.answer(answer("other"));
+    }
+    for (response, text) in waiting.into_iter().zip(["other", ""]) {
+        let response = response.await.unwrap();
+        check(&response);
+        assert_eq!(status_and_text(response).await.1, text);
+    }
+    origin.got_nothing();
+}
+
+#[tokio::test]
+async fn a_response_that_is_not_stored_goes_to_one_and_removes_the_object() {
+    for (status, lines, detail) in [
+        (200, &[][..], "no-lifetime"),
+        (200, &[("cache-control", "no-store")], "no-store"),
+        (200, &[("cache-control", "private")], "private"),
+        (200, &[("cache-control", "a b")], "unreadable-cache-control"),
+        (200, &[("cache-control", "max-age=0")], "not-reusable"),
+        (
+            200,
+            &[("cache-control", "max-age=60"), ("set-cookie", "a=1")],
+            "set-cookie",
+        ),
+        (
+            200,
+            &[("cache-control", "max-age=60"), ("vary", "cookie")],
+            "vary",
+        ),
+        (
+            200,
+            &[("cache-control", "max-age=60"), ("content-encoding", "br")],
+            "content-encoding",
+        ),
+        (403, &[("cache-control", "max-age=60")], "status"),
+        (501, &[], "status"),
+    ] {
+        let mut origin = Origin::start().await;
+        let forebay = start_with_stale(&mut origin).await;
+        let detail = format!("; detail={detail}");
+        check_not_shared(&forebay, &mut origin, status, lines, &detail).await;
+        assert!(object_files(forebay.dir.path()).is_empty(), "{lines:?}");
+        assert!(files(&forebay.dir.path().join("tmp")).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_failure_of_the_origin_goes_to_one_and_the_object_stays() {
+    for status in [500, 502, 503, 504] {
+        let mut origin = Origin::start().await;
+        let forebay = start_with_stale(&mut origin).await;
+        let lines = &[("cache-control", "max-age=60"), ("retry-after", "5")];
+        check_not_shared(&forebay, &mut origin, status, lines, "").await;
+        check_stays(&forebay);
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_waited_says_what_its_own_response_is() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut waiting = send_all(&forebay, [get("/"), get("/")]).await;
+    let mut failure = Response::new(whole(""));
+    *failure.status_mut() = StatusCode::BAD_GATEWAY;
+    origin.request().await.answer(failure);
+    let private = Response::builder()
+        .header(CACHE_CONTROL, "private")
+        .body(whole(""))
+        .unwrap();
+    origin.request().await.answer(private);
+    let other = waiting.pop().unwrap().await.unwrap();
+    let first = waiting.pop().unwrap().await.unwrap();
+    assert_eq!(
+        cache_status(&first),
+        "forebay; fwd=uri-miss; fwd-status=502"
+    );
+    assert_eq!(
+        cache_status(&other),
+        "forebay; fwd=uri-miss; fwd-status=200; detail=private"
+    );
+}
+
+#[tokio::test]
+async fn everyone_gets_the_502_when_the_connection_breaks_and_the_object_stays() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with_stale(&mut origin).await;
+    let waiting = send_all(&forebay, (0..3).map(|_| get("/"))).await;
+    drop(origin.request().await);
+    for response in waiting {
+        let response = response.await.unwrap();
+        assert_eq!(cache_status(&response), "");
+        assert_eq!(
+            status_and_text(response).await,
+            (
+                StatusCode::BAD_GATEWAY,
+                "the upstream gave no response\n".to_owned()
+            )
+        );
+    }
+    origin.got_nothing();
+    check_stays(&forebay);
+
+    // The next request is not held to the fetch that failed.
+    store(&forebay, &mut origin, fresh("new")).await;
+}
+
+#[tokio::test]
+async fn a_fetch_uses_no_connection_that_the_origin_has_closed() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with_stale(&mut origin).await;
+    origin.break_connections();
+    forebay.has_seen_all().await;
+    store(&forebay, &mut origin, fresh("new")).await;
+}
+
+#[tokio::test]
+async fn everyone_gets_the_504_when_the_head_is_late_and_the_object_stays() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with_stale(&mut origin).await;
+    let waiting = send_all(&forebay, (0..3).map(|_| get("/"))).await;
+    let exchange = origin.request().await;
+    pause();
+    let start = Instant::now();
+    for response in waiting {
+        assert_eq!(
+            status_and_text(response.await.unwrap()).await,
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                "the upstream did not respond in time\n".to_owned()
+            )
+        );
+    }
+    let elapsed = start.elapsed().as_secs();
+    assert!((59..62).contains(&elapsed), "it took {elapsed} s");
+    drop(exchange);
+    origin.got_nothing();
+    check_stays(&forebay);
+}
+
+#[tokio::test]
+async fn a_response_that_a_pass_does_not_take_is_none_to_a_fetch() {
+    let (_socket, refused) = no_upstream();
+    for (upstream, text) in [
+        (refused, "the upstream gave no response\n"),
+        (
+            start_raw("HTTP/1.1 101 Switching Protocols\r\nupgrade: x\r\nconnection: upgrade\r\n\r\n").await,
+            "the upstream switched to another protocol\n",
+        ),
+        (
+            start_raw("HTTP/1.1 200 OK\r\ncache-control: max-age=60\r\ntransfer-encoding: gzip, chunked\r\n\r\n0\r\n\r\n").await,
+            "the upstream used a transfer coding other than chunked\n",
+        ),
+    ] {
+        let forebay = start_for(upstream).await;
+        let mut client = Client::connect(forebay.address()).await;
+        let response = client.send(get("/")).await;
+        assert_eq!(
+            status_and_text(response).await,
+            (StatusCode::BAD_GATEWAY, text.to_owned())
+        );
+        assert!(object_files(forebay.dir.path()).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_body_that_breaks_off_breaks_the_connections_and_stores_nothing() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with_stale(&mut origin).await;
+    for length in [Some("10"), None] {
+        let waiting = send_all(&forebay, (0..3).map(|_| get("/"))).await;
+        let mut answer = Response::builder().header(CACHE_CONTROL, "max-age=60");
+        if let Some(length) = length {
+            answer = answer.header(CONTENT_LENGTH, length);
+        }
+        let mut body = origin
+            .request()
+            .await
+            .answer_in_parts(answer.body(()).unwrap());
+        body.send_data("first".into()).await.unwrap();
+        let mut responses = Vec::new();
+        for response in waiting {
+            let mut response = response.await.unwrap();
+            assert_eq!(part(&mut response).await, "first");
+            responses.push(response);
+        }
+        if length.is_some() {
+            drop(body);
+        } else {
+            origin.break_connections();
+        }
+        for response in responses {
+            assert!(
+                client::body(response).await.is_err(),
+                "the body is not whole"
+            );
+        }
+        check_stays(&forebay);
+    }
+
+    // The next request is not held to the one that failed.
+    store(&forebay, &mut origin, fresh("new")).await;
+}
+
+#[tokio::test]
+async fn a_body_that_stands_still_breaks_the_connections_after_60_seconds() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with_stale(&mut origin).await;
+    let waiting = send_all(&forebay, (0..3).map(|_| get("/"))).await;
+    let answer = Response::builder()
+        .header(CACHE_CONTROL, "max-age=60")
+        .body(())
+        .unwrap();
+    let mut body = origin.request().await.answer_in_parts(answer);
+    body.send_data("first".into()).await.unwrap();
+    let mut responses = Vec::new();
+    for response in waiting {
+        let mut response = response.await.unwrap();
+        assert_eq!(part(&mut response).await, "first");
+        responses.push(response);
+    }
+    pause();
+    let start = Instant::now();
+    for response in &mut responses {
+        let frame = in_time(response.frame()).await;
+        assert!(frame.expect("the body does not end").is_err());
+    }
+    let elapsed = start.elapsed().as_secs();
+    assert!((59..62).contains(&elapsed), "it took {elapsed} s");
+    check_stays(&forebay);
+}
+
+#[tokio::test]
+async fn a_client_that_goes_away_stops_nothing() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let answer = || {
+        Response::builder()
+            .header(CACHE_CONTROL, "max-age=60")
+            .body(())
+            .unwrap()
+    };
+
+    let mut client = Client::connect(forebay.address()).await;
+    let exchange = tokio::select! {
+        _ = client.send(get("/before")) => unreachable!("the origin has not answered"),
+        exchange = origin.request() => exchange,
+    };
+    client.leave().await;
+    let mut body = exchange.answer_in_parts(answer());
+    body.send_data("before".into()).await.unwrap();
+    drop(body);
+
+    let mut client = Client::connect(forebay.address()).await;
+    let (mut response, mut body) = tokio::join!(client.send(get("/after")), async {
+        origin.request().await.answer_in_parts(answer())
+    });
+    body.send_data("af".into()).await.unwrap();
+    assert_eq!(part(&mut response).await, "af");
+    client.leave().await;
+    drop(response);
+    body.send_data("ter".into()).await.unwrap();
+    drop(body);
+
+    for (uri, text) in [("/before", "before"), ("/after", "after")] {
+        let response = forebay.get_after_fetch(uri).await;
+        assert_eq!(cache_status(&response), "forebay; hit; ttl=60");
+        assert_eq!(status_and_text(response).await.1, text);
+    }
+    origin.got_nothing();
+}
+
+#[tokio::test]
+async fn a_response_for_one_that_went_away_goes_to_nobody_else() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let first = tokio::select! {
+        _ = client.send(marked(Method::GET)) => unreachable!("the origin has not answered"),
+        exchange = origin.request() => exchange,
+    };
+    let mut waiting = send_all(&forebay, [marked(Method::GET)]).await;
+    client.leave().await;
+    first.answer(Response::new(whole("first")));
+    let other = origin.request().await;
+    assert!(!is_of_a_fetch(&other.request.headers), "it is passed");
+    other.answer(Response::new(whole("other")));
+    let response = waiting.remove(0).await.unwrap();
+    assert_eq!(status_and_text(response).await.1, "other");
+}
+
+#[tokio::test]
+async fn a_head_without_an_object_is_passed_and_stores_nothing() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut client = Client::connect(forebay.address()).await;
+    // A fetch that runs changes nothing: there is no object yet.
+    let waiting = send_all(&forebay, [get("/fetched")]).await;
+    let fetch = origin.request().await;
+    for uri in ["/", "/", "/fetched"] {
+        let (response, ()) = tokio::join!(client.send(head(uri)), async {
+            let exchange = origin.request().await;
+            assert_eq!(exchange.request.method, Method::HEAD);
+            assert_eq!(exchange.request.uri, uri);
+            exchange.answer(fresh(""));
+        });
+        assert_eq!(
+            cache_status(&response),
+            "forebay; fwd=uri-miss; fwd-status=200"
+        );
+    }
+    assert!(object_files(forebay.dir.path()).is_empty());
+    assert_eq!(files(&forebay.dir.path().join("tmp")).len(), 0);
+    drop((fetch, waiting));
+}
+
+#[tokio::test]
+async fn a_head_for_a_stale_object_starts_a_get_and_gets_its_head() {
+    for length in [Some("4"), None] {
+        let mut origin = Origin::start().await;
+        let forebay = start_with_stale(&mut origin).await;
+        let mut client = Client::connect(forebay.address()).await;
+        let mut answer = Response::builder().header(CACHE_CONTROL, "max-age=60");
+        if let Some(length) = length {
+            answer = answer.header(CONTENT_LENGTH, length);
+        }
+        let (response, mut body) = tokio::join!(client.send(head("/")), async {
+            let exchange = origin.request().await;
+            assert_eq!(exchange.request.method, Method::GET);
+            exchange.answer_in_parts(answer.body(()).unwrap())
+        });
+        assert_eq!(
+            cache_status(&response),
+            "forebay; fwd=stale; fwd-status=200; stored"
+        );
+        let got = response.headers().get(CONTENT_LENGTH);
+        assert_eq!(got.map(|got| got.to_str().unwrap()), length);
+        assert!(!response.headers().contains_key(TRANSFER_ENCODING));
+        assert_eq!(status_and_text(response).await.1, "");
+
+        body.send_data("text".into()).await.unwrap();
+        drop(body);
+        let response = forebay.get_after_fetch("/").await;
+        assert_eq!(status_and_text(response).await.1, "text");
+        let response = client.send(head("/")).await;
+        assert_eq!(cache_status(&response), "forebay; hit; ttl=60");
+        assert_eq!(response.headers()[CONTENT_LENGTH], "4");
+        assert_eq!(status_and_text(response).await.1, "");
+        origin.got_nothing();
+    }
+}
+
+#[tokio::test]
+async fn a_head_gets_no_body_of_a_get_that_is_not_stored() {
+    for length in [Some("4"), None] {
+        let mut origin = Origin::start().await;
+        let forebay = start_with_stale(&mut origin).await;
+        let mut client = Client::connect(forebay.address()).await;
+        let mut answer = Response::builder();
+        if let Some(length) = length {
+            answer = answer.header(CONTENT_LENGTH, length);
+        }
+        let (response, _body) = tokio::join!(client.send(head("/")), async {
+            let exchange = origin.request().await;
+            assert_eq!(exchange.request.method, Method::GET);
+            exchange.answer_in_parts(answer.body(()).unwrap())
+        });
+        let got = response.headers().get(CONTENT_LENGTH);
+        assert_eq!(got.map(|got| got.to_str().unwrap()), length);
+        assert_eq!(status_and_text(response).await.1, "");
+    }
+}
+
+#[tokio::test]
+async fn a_fetch_asks_for_the_whole_response_without_an_encoding() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    for (method, connection) in [
+        (Method::GET, "close"),
+        // It finds the object of the first, which is stale.
+        (Method::HEAD, "close"),
+        // It names a header that only the fetch has.
+        (Method::GET, "accept-encoding"),
+    ] {
+        let mut client = Client::connect(forebay.address()).await;
+        let mut request = Request::builder()
+            .method(method)
+            .uri("http://WWW.example.com/?a=1&b")
+            .body(whole(""))
+            .unwrap();
+        request.headers_mut().extend(headers(&[
+            ("host", "files.example.com"),
+            ("connection", connection),
+            ("te", "trailers"),
+            ("if-match", "\"a\""),
+            ("if-none-match", "\"a\""),
+            ("if-modified-since", "Tue, 01 Dec 2026 10:00:00 GMT"),
+            ("if-unmodified-since", "Tue, 01 Dec 2026 10:00:00 GMT"),
+            ("if-range", "\"a\""),
+            ("range", "bytes=0-4"),
+            ("cookie", "a=1"),
+            ("cache-control", "no-cache"),
+            ("x-forwarded-for", "192.0.2.1"),
+        ]));
+        if connection == "close" {
+            let encodings = [("accept-encoding", "gzip"), ("accept-encoding", "br")];
+            request.headers_mut().extend(headers(&encodings));
+        }
+        let (response, ()) = tokio::join!(client.send(request), async {
+            let exchange = origin.request().await;
+            assert_eq!(exchange.request.method, Method::GET);
+            assert_eq!(exchange.request.uri, "/?a=1&b");
+            assert_eq!(
+                exchange.request.headers,
+                headers(&[
+                    ("host", "WWW.example.com"),
+                    ("cookie", "a=1"),
+                    ("cache-control", "no-cache"),
+                    ("x-forwarded-for", "192.0.2.1"),
+                    ("accept-encoding", "identity"),
+                ])
+            );
+            exchange.answer(fresh("some text"));
+        });
+        assert_eq!(response.status(), StatusCode::OK);
+        status_and_text(response).await;
+        let response = forebay.get_after_fetch("/?a=1&b").await;
+        assert_eq!(cache_status(&response), "forebay; hit; ttl=60");
+        status_and_text(response).await;
+        forebay.clock.advance(60);
+    }
+}
+
+#[tokio::test]
+async fn an_object_that_is_gone_or_damaged_is_a_miss_and_is_stored_again() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let damages: [fn(&Path); 4] = [
+        |file| fs::remove_file(file).unwrap(),
+        |file| fs::write(file, "").unwrap(),
+        |file| {
+            let bytes = fs::read(file).unwrap();
+            fs::write(file, &bytes[..bytes.len() - 1]).unwrap();
+        },
+        |file| {
+            // The object of another key.
+            let mut bytes = fs::read(file).unwrap();
+            let at = bytes.windows(3).position(|part| part == b"www");
+            bytes[at.expect("the key is in the file")] = b'x';
+            fs::write(file, bytes).unwrap();
+        },
+    ];
+    store(&forebay, &mut origin, fresh("some text")).await;
+    let mut client = Client::connect(forebay.address()).await;
+    for damage in damages {
+        damage(&object_files(forebay.dir.path())[0]);
+        let request = head("/");
+        let response = exchange(&mut client, &mut origin, request, fresh("")).await;
+        let expected = "forebay; fwd=uri-miss; fwd-status=200";
+        assert_eq!(cache_status(&response), expected);
+        let response = exchange(&mut client, &mut origin, get("/"), fresh("new")).await;
+        let expected = "forebay; fwd=uri-miss; fwd-status=200; stored";
+        assert_eq!(cache_status(&response), expected);
+        assert_eq!(status_and_text(response).await.1, "new");
+        let response = forebay.get_after_fetch("/").await;
+        assert_eq!(cache_status(&response), "forebay; hit; ttl=60");
+        assert_eq!(status_and_text(response).await.1, "new");
+    }
+    origin.got_nothing();
+}
+
+#[tokio::test]
+async fn an_error_of_the_store_costs_the_client_nothing_and_is_logged() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    store(&forebay, &mut origin, fresh("some text")).await;
+    // Neither can be read as a file, and nothing can take its name.
+    let file = object_files(forebay.dir.path()).remove(0);
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    let mut client = Client::connect(forebay.address()).await;
+    for _ in 0..2 {
+        let response = exchange(&mut client, &mut origin, get("/"), fresh("new")).await;
+        let expected = "forebay; fwd=uri-miss; fwd-status=200; stored";
+        assert_eq!(cache_status(&response), expected);
+        assert_eq!(status_and_text(response).await.1, "new");
+        forebay.has_written_all().await;
+        forebay.has_seen_all().await;
+    }
+
+    fs::remove_dir(forebay.dir.path().join("tmp")).unwrap();
+    let mut waiting = send_all(&forebay, [get("/a?secret"), get("/a?secret")]).await;
+    origin.request().await.answer(fresh("first"));
+    origin.request().await.answer(fresh("other"));
+    let other = waiting.pop().unwrap().await.unwrap();
+    let first = waiting.pop().unwrap().await.unwrap();
+    let expected = "forebay; fwd=uri-miss; fwd-status=200; detail=store-error";
+    assert_eq!(cache_status(&first), expected);
+    assert_eq!(status_and_text(first).await.1, "first");
+    let expected = "forebay; fwd=uri-miss; fwd-status=200";
+    assert_eq!(cache_status(&other), expected);
+    assert_eq!(status_and_text(other).await.1, "other");
+
+    let lines = log::lines();
+    for expected in [
+        "WARN forebay::handler: cannot read the object of www.example.com/: ",
+        "WARN forebay::fetch: cannot store the object of www.example.com/: ",
+        "WARN forebay::fetch: cannot store the object of www.example.com/a: ",
+    ] {
+        assert!(
+            lines.iter().any(|line| line.contains(expected)),
+            "{expected} is not in {lines:#?}"
+        );
+    }
+    assert!(!lines.iter().any(|line| line.contains("secret")));
+}
+
+#[tokio::test]
+async fn a_body_without_a_length_is_stored_when_the_connection_ends_it() {
+    let answer = "HTTP/1.0 200 OK\r\ncache-control: max-age=60\r\n\r\nsome text";
+    let forebay = start_for(start_raw(answer).await).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let mut request = get("/");
+    *request.version_mut() = Version::HTTP_10;
+    let response = client.send(request).await;
+    assert_eq!(response.version(), Version::HTTP_10);
+    assert_eq!(status_and_text(response).await.1, "some text");
+    let response = forebay.get_after_fetch("/").await;
+    assert_eq!(cache_status(&response), "forebay; hit; ttl=60");
+    assert_eq!(response.headers()[CONTENT_LENGTH], "9");
+    assert_eq!(status_and_text(response).await.1, "some text");
+}
+
+#[tokio::test]
+async fn an_object_that_is_never_fresh_is_fetched_again() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let answer = |text| {
+        Response::builder()
+            .header(CACHE_CONTROL, "no-cache")
+            .header(ETAG, "\"a\"")
+            .body(whole(text))
+            .unwrap()
+    };
+    let response = exchange(&mut client, &mut origin, get("/"), answer("one")).await;
+    assert_eq!(status_and_text(response).await.1, "one");
+    let response = loop {
+        let mut response = pin!(client.send(get("/")));
+        tokio::select! {
+            // The first fetch still ran.
+            response = &mut response => status_and_text(response).await,
+            exchange = origin.request() => {
+                exchange.answer(answer("two"));
+                break response.await;
+            }
+        };
+    };
+    assert_eq!(
+        cache_status(&response),
+        "forebay; fwd=stale; fwd-status=200; stored"
+    );
+    assert_eq!(status_and_text(response).await.1, "two");
+    forebay.has_written_all().await;
+}
+
+#[tokio::test]
+async fn a_shutdown_waits_for_no_fetch() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let _exchange = tokio::select! {
+        _ = client.send(get("/")) => unreachable!("the origin has not answered"),
+        exchange = origin.request() => exchange,
+    };
+    client.leave().await;
+    in_time(forebay.shutdown()).await;
+}
+
+#[tokio::test]
+async fn hosts_paths_and_queries_have_objects_of_their_own() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let request = |uri: &str, host: &'static str| {
+        let mut request = get(uri);
+        let host = HeaderValue::from_static(host);
+        request.headers_mut().insert(HOST, host);
+        request
+    };
+    let cases = [
+        ("/", "www.example.com", "a"),
+        ("/", "files.example.com", "b"),
+        ("/", "www.example.com:8080", "c"),
+        ("/?a", "www.example.com", "d"),
+        ("/a", "www.example.com", "e"),
+    ];
+    for (uri, host, text) in cases {
+        let request = request(uri, host);
+        let response = exchange(&mut client, &mut origin, request, fresh(text)).await;
+        assert_eq!(status_and_text(response).await.1, text);
+    }
+    for (uri, host, text) in cases {
+        let response = client.send(request(uri, host)).await;
+        assert_eq!(status_and_text(response).await.1, text);
+    }
+    origin.got_nothing();
+    forebay.has_written_all().await;
+}

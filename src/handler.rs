@@ -20,7 +20,10 @@ use tokio::time::Instant;
 use crate::{
     Clock,
     config::Route,
-    fetch::{Destination, Fetcher, NoResponse, UpstreamBody, has_unknown_coding},
+    fetch::{
+        Answer, Destination, Fetched, Fetcher, NoResponse, NotStored, UpstreamBody,
+        has_unknown_coding,
+    },
     policy::{self, Key, PassReason, RequestDecision, Times},
     route,
     store::{Reader, Store},
@@ -95,9 +98,9 @@ impl Handler {
     pub fn new(routes: Vec<Route>, store: Store, clock: Clock) -> Self {
         Self {
             routes,
+            fetcher: Fetcher::new(store.clone(), clock.clone()),
             store,
             clock,
-            fetcher: Fetcher::new(),
         }
     }
 
@@ -137,7 +140,7 @@ impl Handler {
         let (response, member) = match decision {
             RequestDecision::Pass(reason) => {
                 log.cache = Some("pass");
-                let response = self.pass(request, &to).await?;
+                let response = self.pass(request, &to).await?.response;
                 let member = passed(reason, response.status());
                 (response.map(Content::Upstream), member)
             }
@@ -146,8 +149,8 @@ impl Handler {
         Ok(with_cache_status(response, &member))
     }
 
-    /// The response from the object with this key, or from the upstream, with
-    /// forebay's member of `Cache-Status`.
+    /// The response from the object with this key, from a fetch or, where that
+    /// gives none, from the upstream, with forebay's member of `Cache-Status`.
     async fn look_up(
         &self,
         request: Request<Incoming>,
@@ -155,28 +158,57 @@ impl Handler {
         to: &Destination,
         log: &mut LogLine,
     ) -> Result<(Response<Content>, String), OwnResponse> {
-        let now = (self.clock)();
-        if let Some(reader) = self.fresh_object(key, now).await {
-            log.cache = Some("hit");
-            let member = hit(&reader.head().times, now);
-            return Ok((object_response(reader, now), member));
-        }
-        log.cache = Some("miss");
-        let response = self.pass(request, to).await?;
-        let member = forwarded("uri-miss", response.status(), None);
+        let is_head = request.method() == Method::HEAD;
+        let (fwd, waiting) = loop {
+            let now = (self.clock)();
+            let times = self.store.times(key);
+            let is_fresh = times.is_some_and(|times| times.is_fresh(now));
+            if is_fresh && let Some(reader) = self.read(key, now).await {
+                log.cache = Some("hit");
+                let member = hit(&reader.head().times, now);
+                return Ok((object_response(reader, now), member));
+            }
+            log.cache = Some("miss");
+            // An object that is fresh and was not given counts as absent.
+            let is_absent = is_fresh || times.is_none();
+            if is_head && is_absent {
+                let response = self.pass(request, to).await?.response;
+                let member = forwarded("uri-miss", response.status(), None);
+                return Ok((response.map(Content::Upstream), member));
+            }
+            if let Some(waiting) = self.fetcher.join(key, times, &request, to) {
+                break (if is_absent { "uri-miss" } else { "stale" }, waiting);
+            }
+        };
+
+        let has_joined = waiting.has_joined();
+        let (response, detail) = match waiting.fetched().await.map_err(no_response)? {
+            Fetched::Stored(reader) => {
+                let mut member = forwarded(fwd, reader.head().status, None) + "; stored";
+                if has_joined {
+                    member += "; collapsed";
+                }
+                let response = object_response(reader, (self.clock)());
+                return Ok((response, member));
+            }
+            Fetched::NotStored(NotStored { response, detail }) => (response, detail),
+            Fetched::Nothing => {
+                let answer = self.pass(request, to).await?;
+                let detail = answer.detail();
+                (answer.response, detail)
+            }
+        };
+        let member = forwarded(fwd, response.status(), detail);
         Ok((response.map(Content::Upstream), member))
     }
 
-    /// Reads the object with this key, if there is one that is fresh. One
-    /// that cannot be read counts as absent.
-    async fn fresh_object(&self, key: &Key, now: SystemTime) -> Option<Reader> {
-        if !self.store.times(key)?.is_fresh(now) {
-            return None;
-        }
+    /// Gives a reader of the object with this key, or `None` when there is
+    /// none that is fresh and can be read.
+    async fn read(&self, key: &Key, now: SystemTime) -> Option<Reader> {
         match self.store.read(key, now).await {
             Ok(reader) => reader.filter(|reader| reader.head().times.is_fresh(now)),
             Err(error) => {
-                tracing::warn!("cannot read the object of {}: {error}", without_query(key));
+                tracing::warn!("cannot read the object of {}: {error}", key.without_query());
                 None
             }
         }
@@ -188,11 +220,12 @@ impl Handler {
         &self,
         request: Request<Incoming>,
         to: &Destination,
-    ) -> Result<Response<UpstreamBody>, OwnResponse> {
+    ) -> Result<Answer, OwnResponse> {
         if has_unknown_coding(request.headers()) {
             return Err(UNKNOWN_CODING);
         }
-        self.fetcher.send(request, to).await.map_err(no_response)
+        let answer = self.fetcher.send(request.map(Some), to).await;
+        answer.map_err(no_response)
     }
 }
 
@@ -455,12 +488,6 @@ fn object_response(reader: Reader, now: SystemTime) -> Response<Content> {
             .insert(header::CONTENT_LENGTH, length.into());
     }
     response.map(|()| Content::Object(ObjectBody::new(reader)))
-}
-
-/// The host and the path of a key, for the log, which has no query.
-fn without_query(key: &Key) -> &str {
-    let key = key.as_str();
-    key.split_once('?').map_or(key, |(path, _)| path)
 }
 
 /// The response to a request that the upstream gave none to.
