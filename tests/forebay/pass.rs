@@ -353,6 +353,8 @@ async fn a_request_with_an_unknown_transfer_coding_is_a_501() {
         &["gzip, chunked"][..],
         &["gzip", "chunked"],
         &["chunked, chunked"],
+        &["chunked", "chunked"],
+        &[", chunked"],
     ] {
         let mut request = get("/");
         *request.method_mut() = Method::POST;
