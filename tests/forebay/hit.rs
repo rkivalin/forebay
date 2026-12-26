@@ -1,4 +1,4 @@
-use std::{path::Path, time::Duration};
+use std::{fs, path::Path, time::Duration};
 
 use forebay::{
     policy::{Key, Times},
@@ -8,9 +8,11 @@ use hyper::{HeaderMap, Method, StatusCode, header};
 use tempfile::TempDir;
 
 use crate::{
-    TestClock,
+    TestClock, cache_status,
     client::{self, Client},
-    get, headers, no_upstream, route_to, start_in,
+    exchange, fresh, get, headers, no_upstream, object_files,
+    origin::Origin,
+    route_to, start_in,
 };
 
 /// Stores an object for `/`, which was born at the time of `clock` and is
@@ -22,24 +24,35 @@ async fn store(
     headers: HeaderMap,
     body: &'static [u8],
 ) {
-    let born = clock.now();
-    let fresh = born + Duration::from_secs(60);
     let head = Head {
-        times: Times {
-            born,
-            fresh,
-            while_revalidate: fresh,
-            if_error: fresh,
-            keep: fresh + Duration::from_secs(60),
-        },
+        times: times(clock, 60, 60),
         status,
         headers,
     };
-    let store = Store::open(dir, born).unwrap();
+    store_head(dir, clock, head, body).await;
+}
+
+/// The times of an object that is born now and is fresh for so many seconds,
+/// and that is served while it is revalidated for so many.
+fn times(clock: &TestClock, fresh: u64, while_revalidate: u64) -> Times {
+    let born = clock.now();
+    let fresh = born + Duration::from_secs(fresh);
+    Times {
+        born,
+        fresh,
+        while_revalidate: born + Duration::from_secs(while_revalidate),
+        if_error: fresh,
+        keep: born + Duration::from_secs(120),
+    }
+}
+
+async fn store_head(dir: &Path, clock: &TestClock, head: Head, body: &'static [u8]) {
+    let now = clock.now();
+    let store = Store::open(dir, now).unwrap();
     let key = Key::new("www.example.com", "/");
     let mut writer = store.write(&key, head).await.unwrap();
     writer.write(body.into()).await.unwrap();
-    writer.end(born).await.unwrap();
+    writer.end(now).await.unwrap();
 }
 
 #[tokio::test]
@@ -80,5 +93,56 @@ async fn a_fresh_object_is_the_response_with_its_age() {
         let response = client.send(get("/")).await;
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         assert!(!response.headers().contains_key(header::AGE));
+    }
+}
+
+#[tokio::test]
+async fn the_times_in_the_file_decide_when_the_object_was_replaced_since_the_lookup() {
+    for (indexed, in_file, member, text) in [
+        (
+            [60, 60],
+            [10, 10],
+            "forebay; fwd=uri-miss; fwd-status=200; stored",
+            "fetched",
+        ),
+        ([10, 60], [60, 60], "forebay; hit; ttl=30", "in the file"),
+        (
+            [60, 60],
+            [10, 60],
+            "forebay; hit; ttl=-20; detail=stale-while-revalidate",
+            "in the file",
+        ),
+    ] {
+        let clock = TestClock::new();
+        let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+        let bodies: [&[u8]; 2] = [b"indexed", b"in the file"];
+        for ((dir, body), [fresh, while_revalidate]) in
+            dirs.iter().zip(bodies).zip([indexed, in_file])
+        {
+            let head = Head {
+                times: times(&clock, fresh, while_revalidate),
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+            };
+            store_head(dir.path(), &clock, head, body).await;
+        }
+        let [dir, other] = dirs;
+        let mut origin = Origin::start().await;
+        let forebay = start_in(dir, clock, &route_to(origin.address())).await;
+        let file = &object_files(forebay.dir.path())[0];
+        fs::copy(&object_files(other.path())[0], file).unwrap();
+
+        forebay.clock.advance(30);
+        let mut client = Client::connect(forebay.address()).await;
+        let response = if member.contains("miss") {
+            exchange(&mut client, &mut origin, get("/"), fresh("fetched")).await
+        } else {
+            client.send(get("/")).await
+        };
+        assert_eq!(cache_status(&response), member);
+        assert_eq!(client::status_and_text(response).await.1, text);
+        if member.ends_with("ttl=30") {
+            origin.got_nothing();
+        }
     }
 }

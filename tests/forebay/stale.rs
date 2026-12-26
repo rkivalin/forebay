@@ -8,7 +8,7 @@ use hyper::{
 use tokio::time::{Instant, pause};
 
 use crate::{
-    Body, Forebay, cache_status,
+    Body, Forebay, Held, cache_status,
     client::{self, Client, part, status_and_text},
     files, get, head, headers, no_upstream, object_files,
     origin::{Exchange, Origin},
@@ -414,4 +414,53 @@ async fn a_failure_while_a_request_is_looked_up_starts_no_fetch() {
     let expected = "forebay; hit; ttl=-1; detail=stale-if-error";
     check_is_old(response, expected, "old").await;
     status_and_text(first.await.unwrap()).await;
+}
+
+/// Checks that a request may join the fetch until its failure is noted.
+/// `held` is the one that takes the time to note it.
+async fn check_is_still_joined(forebay: &Forebay, held: impl Future<Output = Held>) {
+    let held = held.await;
+    let running = forebay.server.running_fetches();
+    assert_eq!(running, 1, "a request in between starts another fetch");
+    drop(held);
+    forebay.no_fetch_runs().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_joins_a_fetch_until_its_failure_is_noted() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with(&mut origin, "max-age=60, stale-if-error=300").await;
+    let address = forebay.address();
+    let send = || {
+        forebay.clock.advance(60);
+        tokio::spawn(async move { Client::connect(address).await.send(get("/")).await })
+    };
+
+    let waiting = send();
+    let exchange = origin.request().await;
+    // The first to take the time is the one who gets the head.
+    let held = forebay.clock.hold(1);
+    exchange.answer(response(503, "no-store", "down"));
+    check_is_still_joined(&forebay, held).await;
+    waiting.await.unwrap();
+
+    let waiting = send();
+    drop(origin.request().await);
+    let exchange = origin.request().await;
+    let held = forebay.clock.hold(0);
+    drop(exchange);
+    check_is_still_joined(&forebay, held).await;
+    waiting.await.unwrap();
+
+    let waiting = send();
+    let answer = Response::builder()
+        .header("cache-control", "max-age=60")
+        .header("content-length", "10")
+        .body(())
+        .unwrap();
+    let body = origin.request().await.answer_in_parts(answer);
+    waiting.await.unwrap();
+    let held = forebay.clock.hold(0);
+    drop(body);
+    check_is_still_joined(&forebay, held).await;
 }
