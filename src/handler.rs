@@ -333,19 +333,20 @@ fn is_connect_timeout(error: &legacy::Error) -> bool {
             .any(|error| error.kind() == io::ErrorKind::TimedOut)
 }
 
-/// Whether the body has a transfer coding that hyper leaves in it, which is
-/// each one but a single `chunked`.
+/// Whether `Transfer-Encoding` is there and says anything but a single
+/// `chunked`, which is the only coding that hyper takes off a body. An empty
+/// element of its list counts as a coding: hyper does not skip it.
 fn has_unknown_coding(headers: &HeaderMap) -> bool {
     let mut codings = headers
         .get_all(header::TRANSFER_ENCODING)
         .iter()
         .flat_map(|value| value.as_bytes().split(|&b| b == b','))
-        .map(<[u8]>::trim_ascii)
-        .filter(|coding| !coding.is_empty());
-    codings
-        .next()
-        .is_some_and(|coding| !coding.eq_ignore_ascii_case(b"chunked"))
-        || codings.next().is_some()
+        .map(<[u8]>::trim_ascii);
+    match (codings.next(), codings.next()) {
+        (None, _) => false,
+        (Some(coding), None) => !coding.eq_ignore_ascii_case(b"chunked"),
+        (Some(_), Some(_)) => true,
+    }
 }
 
 fn remove_connection_headers(headers: &mut HeaderMap) {

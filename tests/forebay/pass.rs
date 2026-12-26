@@ -380,6 +380,12 @@ async fn a_response_with_an_unknown_transfer_coding_is_a_502() {
     for answer in [
         "HTTP/1.1 200 OK\r\ntransfer-encoding: gzip, chunked\r\n\r\n4\r\ntext\r\n0\r\n\r\n",
         "HTTP/1.1 200 OK\r\ntransfer-encoding: gzip\r\n\r\ntext",
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked,\r\n\r\n4\r\ntext\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked , \r\n\r\n4\r\ntext\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: , chunked\r\n\r\n4\r\ntext\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ntransfer-encoding: \r\n\r\n4\r\ntext\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: \r\ntransfer-encoding: chunked\r\n\r\n4\r\ntext\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: \r\n\r\n4\r\ntext\r\n0\r\n\r\n",
     ] {
         let forebay = start_for(start_raw(answer).await).await;
         let mut client = Client::connect(forebay.address()).await;
