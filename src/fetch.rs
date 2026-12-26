@@ -509,10 +509,10 @@ impl Fetcher {
         }
     }
 
-    /// Sends a request that may reach the upstream twice, and once more on a new
-    /// connection when the first one breaks before the head of a response has
-    /// arrived. `revalidated` are the headers of the object that the conditions
-    /// of a fetch are about, if it has any.
+    /// Sends a request that may reach the upstream twice, and once more on a
+    /// new connection when the first one breaks before the head of a response
+    /// has arrived. `revalidated` are the headers of the object that the
+    /// conditions of a fetch are about, if it has any.
     async fn send_repeatable(
         &self,
         request: Request<()>,

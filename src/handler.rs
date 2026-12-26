@@ -218,15 +218,17 @@ impl Handler {
                     log.cache = Some("stale");
                     member.detail = Some(reason.token());
                     if needs_fetch {
-                        // When the store has changed, a fetch or a purge has just
-                        // ended, and when a purge runs, the object is as good as gone.
+                        // When the store has changed, a fetch or a purge
+                        // has just ended, and when a purge runs, the object
+                        // is as good as gone.
                         let _ = self.fetcher.join(key, Some(object), &request, to);
                     }
                 }
                 return Ok((object_response(request.headers(), reader, now), member));
             }
             log.cache = Some("miss");
-            // An object that would be served and was not given counts as absent.
+            // An object that would be served and was not given counts as
+            // absent.
             let is_absent = object.is_none_or(|object| {
                 policy::decide_object(&object, now) != ObjectDecision::NeedsFetch
             });
