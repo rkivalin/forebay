@@ -433,14 +433,18 @@ async fn an_upstream_that_switches_the_protocol_is_a_502() {
 
 #[tokio::test]
 async fn a_purge_is_a_405_and_does_not_reach_the_upstream() {
-    let forebay = start_for(Origin::start().await.address()).await;
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
     let mut client = Client::connect(forebay.address()).await;
     let mut request = get("/");
     *request.method_mut() = Method::from_bytes(b"PURGE").unwrap();
     request
         .headers_mut()
         .insert(header::AUTHORIZATION, "Bearer abc".parse().unwrap());
-    let response = client.send(request).await;
+    let response = tokio::select! {
+        response = client.send(request) => response,
+        exchange = origin.request() => panic!("the upstream got {:?}", exchange.request),
+    };
     assert_eq!(
         status_and_text(response).await,
         (
@@ -448,6 +452,13 @@ async fn a_purge_is_a_405_and_does_not_reach_the_upstream() {
             "forebay purges nothing yet\n".to_owned()
         )
     );
+
+    // The first request that the origin gets is the one after the PURGE.
+    tokio::join!(client.send(get("/")), async {
+        let exchange = origin.request().await;
+        assert_eq!(exchange.request.method, Method::GET);
+        exchange.answer(Response::new(whole("")));
+    });
 }
 
 #[tokio::test]
