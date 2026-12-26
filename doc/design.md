@@ -344,7 +344,8 @@ an object counts as last used when it was born.
 `PURGE` with `Authorization: Bearer` and the token removes the object that
 has the key of the request: its host, its path and its query. The answer
 is 204 whether there was one or not, 403 for another token or none, and
-405 without `[purge]`. It is 500 when the object cannot be removed.
+405 without `[purge]`. It is 500 when the object cannot be removed. A power
+failure just after the answer may bring the object back.
 
 A fetch that runs for the key at that moment is cut off from it. It stores
 nothing, and a request that comes later starts a new fetch. Those who wait
