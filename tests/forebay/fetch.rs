@@ -1,4 +1,4 @@
-use std::{fs, path::Path, pin::pin};
+use std::{fs, path::Path};
 
 use http_body_util::BodyExt;
 use hyper::{
@@ -699,11 +699,12 @@ async fn an_error_of_the_store_costs_the_client_nothing_and_is_logged() {
         let expected = "forebay; fwd=uri-miss; fwd-status=200; stored";
         assert_eq!(cache_status(&response), expected);
         assert_eq!(status_and_text(response).await.1, "new");
-        forebay.has_written_all().await;
-        forebay.has_seen_all().await;
+        forebay.no_fetch_runs().await;
     }
 
-    fs::remove_dir(forebay.dir.path().join("tmp")).unwrap();
+    // No file can be made there any more.
+    let dir = forebay.dir.path();
+    fs::rename(dir.join("tmp"), dir.join("gone")).unwrap();
     let mut waiting = send_all(&forebay, [get("/a?secret"), get("/a?secret")]).await;
     origin.request().await.answer(fresh("first"));
     origin.request().await.answer(fresh("other"));
@@ -760,23 +761,14 @@ async fn an_object_that_is_never_fresh_is_fetched_again() {
     };
     let response = exchange(&mut client, &mut origin, get("/"), answer("one")).await;
     assert_eq!(status_and_text(response).await.1, "one");
-    let response = loop {
-        let mut response = pin!(client.send(get("/")));
-        tokio::select! {
-            // The first fetch still ran.
-            response = &mut response => status_and_text(response).await,
-            exchange = origin.request() => {
-                exchange.answer(answer("two"));
-                break response.await;
-            }
-        };
-    };
+    forebay.no_fetch_runs().await;
+    let response = exchange(&mut client, &mut origin, get("/"), answer("two")).await;
     assert_eq!(
         cache_status(&response),
         "forebay; fwd=stale; fwd-status=200; stored"
     );
     assert_eq!(status_and_text(response).await.1, "two");
-    forebay.has_written_all().await;
+    forebay.no_fetch_runs().await;
 }
 
 #[tokio::test]
@@ -815,10 +807,10 @@ async fn hosts_paths_and_queries_have_objects_of_their_own() {
         let response = exchange(&mut client, &mut origin, request, fresh(text)).await;
         assert_eq!(status_and_text(response).await.1, text);
     }
+    forebay.no_fetch_runs().await;
     for (uri, host, text) in cases {
         let response = client.send(request(uri, host)).await;
         assert_eq!(status_and_text(response).await.1, text);
     }
     origin.got_nothing();
-    forebay.has_written_all().await;
 }

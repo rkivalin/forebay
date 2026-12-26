@@ -117,7 +117,6 @@ async fn a_line_says_whether_an_object_answered() {
     status_and_text(response).await;
     let response = exchange(&mut client, &mut origin, get("/"), fresh("some text")).await;
     status_and_text(response).await;
-    // Those that join the fetch are misses too.
     let response = forebay.get_after_fetch("/").await;
     status_and_text(response).await;
     status_and_text(client.send(head("/")).await).await;
@@ -127,13 +126,16 @@ async fn a_line_says_whether_an_object_answered() {
         .into_iter()
         .filter(|line| line.contains("method="))
         .collect();
-    let (misses, hits) = lines.split_at(lines.len() - 2);
-    assert!(misses.len() >= 2, "{lines:#?}");
-    for line in misses {
-        assert!(line.contains(r#" status=200 cache="miss" "#), "{line}");
+    let expected = [
+        r#"method="HEAD" host="www.example.com" path="/" status=200 cache="miss" bytes=0 "#,
+        r#"method="GET" host="www.example.com" path="/" status=200 cache="miss" bytes=9 "#,
+        r#"method="GET" host="www.example.com" path="/" status=200 cache="hit" bytes=9 "#,
+        r#"method="HEAD" host="www.example.com" path="/" status=200 cache="hit" bytes=0 "#,
+    ];
+    assert_eq!(lines.len(), expected.len(), "{lines:#?}");
+    for (line, expected) in lines.iter().zip(expected) {
+        assert!(line.contains(expected), "{expected} is not in {line}");
     }
-    assert!(hits[0].contains(r#" status=200 cache="hit" bytes=9 "#));
-    assert!(hits[1].contains(r#" status=200 cache="hit" bytes=0 "#));
 }
 
 /// Stores an object with this path in its key and no body.

@@ -39,10 +39,7 @@ use hyper::{
 use tempfile::TempDir;
 use tokio::{net::TcpSocket, sync::oneshot, task::yield_now};
 
-use crate::{
-    client::{Client, status_and_text},
-    origin::Origin,
-};
+use crate::{client::Client, origin::Origin};
 
 /// What `future` gives. The test fails when that takes 10 seconds, also while
 /// tokio's time is paused.
@@ -209,31 +206,23 @@ impl Forebay {
         client.send(get("*")).await;
     }
 
-    /// Returns when no fetch writes a file. A test that may leave one ends
-    /// with this: a fetch that ends later makes the directory again.
-    async fn has_written_all(&self) {
+    /// Returns when no fetch runs. A test that goes on after a fetch waits for
+    /// this: the body has ended for the client before the fetch is over, and a
+    /// request in between joins it.
+    async fn no_fetch_runs(&self) {
         in_time(async {
-            while !files(&self.dir.path().join("tmp")).is_empty() {
+            while self.server.running_fetches() > 0 {
                 yield_now().await;
             }
         })
         .await;
     }
 
-    /// The response to a GET for `uri` once the fetch that ran for it is
-    /// over.
+    /// The response to a GET for `uri` once no fetch runs.
     async fn get_after_fetch(&self, uri: &str) -> Response<Incoming> {
+        self.no_fetch_runs().await;
         let mut client = Client::connect(self.address()).await;
-        in_time(async {
-            loop {
-                let response = client.send(get(uri)).await;
-                if !cache_status(&response).ends_with("; collapsed") {
-                    return response;
-                }
-                status_and_text(response).await;
-            }
-        })
-        .await
+        client.send(get(uri)).await
     }
 }
 

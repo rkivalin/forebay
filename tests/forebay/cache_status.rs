@@ -116,7 +116,7 @@ async fn a_fetch_and_a_hit_say_what_happened() {
         assert_eq!(members(&response), ["Other; hit; ttl=5", &member]);
         status_and_text(response).await;
     }
-    forebay.has_written_all().await;
+    forebay.no_fetch_runs().await;
 }
 
 #[tokio::test]
