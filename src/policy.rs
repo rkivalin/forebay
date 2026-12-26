@@ -7,6 +7,20 @@ use hyper::{
     header::{self, HeaderName},
 };
 
+/// The headers that concern one connection and not the message, next to
+/// those that `Connection` names.
+pub const CONNECTION_HEADERS: [HeaderName; 9] = [
+    header::CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    header::TE,
+    header::TRAILER,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+    HeaderName::from_static("proxy-connection"),
+    header::PROXY_AUTHENTICATE,
+    header::PROXY_AUTHORIZATION,
+];
+
 /// The statuses of the responses that may be stored.
 const STORED_STATUSES: [StatusCode; 5] = [
     StatusCode::OK,
@@ -98,12 +112,16 @@ pub enum PassReason {
     Authorization,
     /// It has a body.
     Body,
+    /// Its `Connection` names a header that it has, other than `Host` and
+    /// the `CONNECTION_HEADERS`. The upstream would not get that header.
+    Connection,
 }
 
 /// Says whether a request is looked up or passed.
 ///
 /// `host` is the one that the route was found for, with its port if it has
-/// one.
+/// one. `headers` are those that came from the client, before the headers of
+/// the connection are removed.
 pub fn decide_request(
     method: &Method,
     host: &str,
@@ -119,6 +137,9 @@ pub fn decide_request(
     if has_body(headers) {
         return RequestDecision::Pass(PassReason::Body);
     }
+    if loses_a_header(headers) {
+        return RequestDecision::Pass(PassReason::Connection);
+    }
     let path_and_query = uri.path_and_query().map_or("", |path| path.as_str());
     RequestDecision::LookUp(Key::new(host, path_and_query))
 }
@@ -129,6 +150,14 @@ fn has_body(headers: &HeaderMap) -> bool {
             .get_all(header::CONTENT_LENGTH)
             .iter()
             .any(|length| length != "0")
+}
+
+/// Whether `Connection` names a header of the request itself.
+fn loses_a_header(headers: &HeaderMap) -> bool {
+    members(headers, header::CONNECTION)
+        .filter_map(|name| HeaderName::from_bytes(name).ok())
+        .filter(|name| *name != header::HOST && !CONNECTION_HEADERS.contains(name))
+        .any(|name| headers.contains_key(name))
 }
 
 /// What happens to a response.
@@ -469,6 +498,74 @@ mod tests {
                 "www.example.com/",
             ),
             ("GET", "/", &["pragma: no-cache"], "www.example.com/"),
+            ("GET", "/", &["connection: close"], "www.example.com/"),
+            (
+                "GET",
+                "/",
+                &["connection: X-Forwarded-For"],
+                "www.example.com/",
+            ),
+            (
+                "GET",
+                "/",
+                &["connection: close", "cookie: a=b"],
+                "www.example.com/",
+            ),
+            (
+                "GET",
+                "/",
+                &["connection: Host", "host: www.example.com"],
+                "www.example.com/",
+            ),
+            (
+                "GET",
+                "/",
+                &["connection: \"cookie\"", "cookie: a=b"],
+                "www.example.com/",
+            ),
+            ("GET", "/", &["connection: connection"], "www.example.com/"),
+            (
+                "GET",
+                "/",
+                &["connection: Keep-Alive", "keep-alive: timeout=5"],
+                "www.example.com/",
+            ),
+            (
+                "GET",
+                "/",
+                &["connection: TE", "te: trailers"],
+                "www.example.com/",
+            ),
+            (
+                "GET",
+                "/",
+                &["connection: trailer", "trailer: x"],
+                "www.example.com/",
+            ),
+            (
+                "GET",
+                "/",
+                &["connection: upgrade", "upgrade: x"],
+                "www.example.com/",
+            ),
+            (
+                "GET",
+                "/",
+                &["connection: proxy-connection", "proxy-connection: x"],
+                "www.example.com/",
+            ),
+            (
+                "GET",
+                "/",
+                &["connection: proxy-authenticate", "proxy-authenticate: x"],
+                "www.example.com/",
+            ),
+            (
+                "GET",
+                "/",
+                &["connection: proxy-authorization", "proxy-authorization: x"],
+                "www.example.com/",
+            ),
         ];
         for &(method, uri, lines, key) in cases {
             let decision = decide_request(
@@ -511,6 +608,74 @@ mod tests {
             (
                 "GET",
                 &["content-length: 0", "content-length: 1"],
+                PassReason::Body,
+            ),
+            (
+                "GET",
+                &["connection: X-Forwarded-For", "x-forwarded-for: 192.0.2.1"],
+                PassReason::Connection,
+            ),
+            (
+                "HEAD",
+                &["connection: X-Forwarded-For", "x-forwarded-for: 192.0.2.1"],
+                PassReason::Connection,
+            ),
+            (
+                "GET",
+                &["connection: close, Cookie", "cookie: a=b"],
+                PassReason::Connection,
+            ),
+            (
+                "GET",
+                &["connection: CLOSE,COOKIE", "cookie: a=b"],
+                PassReason::Connection,
+            ),
+            (
+                "GET",
+                &["connection: cookie", "cookie: a=b"],
+                PassReason::Connection,
+            ),
+            (
+                "GET",
+                &["connection: close", "connection: Cookie", "cookie: a=b"],
+                PassReason::Connection,
+            ),
+            (
+                "GET",
+                &["connection: Host, TE, Cookie", "te: trailers", "cookie:"],
+                PassReason::Connection,
+            ),
+            (
+                "POST",
+                &["connection: cookie", "cookie: a=b"],
+                PassReason::Method,
+            ),
+            (
+                "POST",
+                &["authorization: Basic YTpi", "content-length: 1"],
+                PassReason::Method,
+            ),
+            (
+                "GET",
+                &["authorization: Basic YTpi", "content-length: 1"],
+                PassReason::Authorization,
+            ),
+            (
+                "GET",
+                &["connection: authorization", "authorization: Basic YTpi"],
+                PassReason::Authorization,
+            ),
+            (
+                "GET",
+                &["connection: content-length", "content-length: 1"],
+                PassReason::Body,
+            ),
+            (
+                "GET",
+                &[
+                    "connection: transfer-encoding",
+                    "transfer-encoding: chunked",
+                ],
                 PassReason::Body,
             ),
         ];
