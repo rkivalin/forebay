@@ -137,6 +137,24 @@ async fn an_object_answers_until_it_is_stale_and_is_then_replaced() {
 }
 
 #[tokio::test]
+async fn the_time_that_the_head_took_counts_to_the_age() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut waiting = send_all(&forebay, [get("/")]).await;
+    let exchange = origin.request().await;
+    forebay.clock.advance(10);
+    exchange.answer(fresh("some text"));
+    let response = waiting.remove(0).await.unwrap();
+    assert_eq!(response.headers()[AGE], "10");
+    status_and_text(response).await;
+
+    forebay.clock.advance(5);
+    let response = forebay.get_after_fetch("/").await;
+    assert_eq!(response.headers()[AGE], "15");
+    assert_eq!(cache_status(&response), "forebay; hit; ttl=45");
+}
+
+#[tokio::test]
 async fn a_second_forebay_answers_from_the_directory_with_the_origin_gone() {
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
