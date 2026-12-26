@@ -26,6 +26,9 @@ from them, it says so, and the design holds.
 - The code is one crate, with the modules of §3 of the design. Each gets a
   line here when it exists, and so does every file that a change adds
   outside them.
+- `src/main.rs` is the command line, and `src/lib.rs` the library, which
+  holds everything else.
+- `.github/workflows/ci.yml` runs the checks below on GitHub.
 
 ## Build and test
 

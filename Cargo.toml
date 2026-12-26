@@ -1,0 +1,11 @@
+[package]
+name = "forebay"
+version = "0.1.0"
+edition = "2024"
+description = "A caching reverse proxy"
+authors = ["Roman Kivalin <roman@kivalin.dev>"]
+license = "MIT"
+repository = "https://github.com/rkivalin/forebay"
+
+[dependencies]
+clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
