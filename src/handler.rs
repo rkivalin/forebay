@@ -38,7 +38,7 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The headers that concern one connection and not the message, next to
-/// those that `Connection` names.
+/// those that `Connection` names. `Host` never does.
 const CONNECTION_HEADERS: [HeaderName; 9] = [
     header::CONNECTION,
     HeaderName::from_static("keep-alive"),
@@ -435,6 +435,7 @@ fn remove_connection_headers(headers: &mut HeaderMap) {
         .iter()
         .flat_map(|value| value.as_bytes().split(|&b| b == b','))
         .filter_map(|name| HeaderName::from_bytes(name.trim_ascii()).ok())
+        .filter(|name| name != header::HOST)
         .collect();
     for name in named.iter().chain(&CONNECTION_HEADERS) {
         headers.remove(name);

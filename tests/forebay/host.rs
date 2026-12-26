@@ -208,3 +208,27 @@ async fn the_host_of_the_target_goes_before_the_header() {
     let response = client.send(request).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn the_host_stays_when_connection_names_it() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut client = Client::connect(forebay.address()).await;
+    for connection in ["Host", "Host, X-Example", "x-example,host"] {
+        let mut request = get("/");
+        request.headers_mut().extend(headers(&[
+            ("connection", connection),
+            ("x-example", "1"),
+            ("x-other", "1"),
+        ]));
+        tokio::join!(client.send(request), async {
+            let exchange = origin.request().await;
+            let mut expected = headers(&[("host", "www.example.com"), ("x-other", "1")]);
+            if connection == "Host" {
+                expected.extend(headers(&[("x-example", "1")]));
+            }
+            assert_eq!(exchange.request.headers, expected, "{connection}");
+            exchange.answer(Response::new(whole("")));
+        });
+    }
+}
