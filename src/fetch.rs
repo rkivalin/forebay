@@ -103,7 +103,10 @@ impl Answer {
     pub fn detail(&self) -> Option<&'static str> {
         match self.decision {
             FetchDecision::NotStored(reason) => Some(reason.token()),
-            FetchDecision::Stored(_) | FetchDecision::Failed => None,
+            FetchDecision::Stored(_)
+            | FetchDecision::Refreshed(_)
+            | FetchDecision::NotRefreshed
+            | FetchDecision::Failed => None,
         }
     }
 }
@@ -120,9 +123,11 @@ pub struct NotStored {
 pub enum Fetched {
     /// The object, which may still be written.
     Stored(Reader),
+    /// The object that a 304 refreshed, which may still be written.
+    Refreshed(Reader),
     /// The response, for the request that started the fetch.
     NotStored(NotStored),
-    /// Nothing: the response is not stored, and it is another request's.
+    /// Nothing: there is neither an object nor a response for this request.
     Nothing,
 }
 
@@ -204,9 +209,26 @@ impl Fetcher {
         })
     }
 
-    async fn fetch(&self, place: Place, request: Request<()>, to: &Destination, waiters: Waiters) {
+    async fn fetch(
+        &self,
+        place: Place,
+        mut request: Request<()>,
+        to: &Destination,
+        waiters: Waiters,
+    ) {
         let key = &place.key;
-        let answer = match self.send_fetch(request, to).await {
+        let object = self.read(key).await;
+        let conditions = object.as_ref().map(|object| {
+            let head = object.head();
+            policy::revalidation_conditions(head.status, &head.headers)
+        });
+        let conditions = conditions.unwrap_or_default();
+        let revalidated = object
+            .as_ref()
+            .filter(|_| !conditions.is_empty())
+            .map(|object| &object.head().headers);
+        request.headers_mut().extend(conditions);
+        let answer = match self.send_fetch(request, to, revalidated).await {
             Ok(answer) => answer,
             Err(why) => {
                 drop(place);
@@ -222,6 +244,12 @@ impl Fetcher {
             }
             detail = Some("store-error");
         }
+        if let FetchDecision::Refreshed(times) = decision
+            && let Some(object) = object
+        {
+            let headers = response.into_parts().0.headers;
+            return self.refresh(place, object, times, &headers, waiters).await;
+        }
         if decision != FetchDecision::Failed
             && let Err(error) = self.store.remove(key).await
         {
@@ -231,7 +259,62 @@ impl Fetcher {
             );
         }
         drop(place);
+        if decision == FetchDecision::NotRefreshed {
+            return waiters.tell(Outcome::Nothing);
+        }
         waiters.give(NotStored { response, detail });
+    }
+
+    /// Gives a reader of the object with this key, or `None` when there is
+    /// none that can be read.
+    async fn read(&self, key: &Key) -> Option<Reader> {
+        let read = self.store.read(key, (self.clock)()).await;
+        read.unwrap_or_else(|error| {
+            tracing::warn!("cannot read the object of {}: {error}", key.without_query());
+            None
+        })
+    }
+
+    /// Stores an object again with new times and with the headers of a 304
+    /// laid over its own. When that does not succeed, the store stays as it
+    /// was.
+    async fn refresh(
+        &self,
+        place: Place,
+        mut object: Reader,
+        times: Times,
+        headers: &HeaderMap,
+        waiters: Waiters,
+    ) {
+        let head = Head {
+            times,
+            status: object.head().status,
+            headers: policy::refreshed_headers(&object.head().headers, headers),
+        };
+        let mut writer = match self.store.write(&place.key, head).await {
+            Ok(writer) => writer,
+            Err(error) => {
+                log_not_stored(&place.key, &error);
+                drop(place);
+                return waiters.tell(Outcome::Nothing);
+            }
+        };
+        waiters.tell(Outcome::Refreshed(writer.source()));
+        loop {
+            match writer.copy(&mut object).await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    log_not_stored(&place.key, &error);
+                    // A request that comes now is not to join.
+                    drop(place);
+                    return;
+                }
+            }
+        }
+        if let Err(error) = writer.end((self.clock)()).await {
+            log_not_stored(&place.key, &error);
+        }
     }
 
     /// Starts to store a response, or gives `None` when the store does not
@@ -289,16 +372,20 @@ impl Fetcher {
 
     /// Sends the request of a fetch, and once more on a new connection when the
     /// first one breaks before the head of a response has arrived.
+    /// `revalidated` are the headers of the object that the conditions of the
+    /// request are about, if it has any.
     async fn send_fetch(
         &self,
         request: Request<()>,
         to: &Destination,
+        revalidated: Option<&HeaderMap>,
     ) -> Result<Answer, NoResponse> {
         let first = request.clone().map(|()| None);
-        match self.send_with(&self.client, first, to).await {
+        match self.send_with(&self.client, first, to, revalidated).await {
             Err(NoResponse::Broken) => {
                 let second = request.map(|()| None);
-                self.send_with(&self.unpooled, second, to).await
+                self.send_with(&self.unpooled, second, to, revalidated)
+                    .await
             }
             result => result,
         }
@@ -311,7 +398,7 @@ impl Fetcher {
         request: Request<Option<Incoming>>,
         to: &Destination,
     ) -> Result<Answer, NoResponse> {
-        self.send_with(&self.client, request, to).await
+        self.send_with(&self.client, request, to, None).await
     }
 
     async fn send_with(
@@ -319,6 +406,7 @@ impl Fetcher {
         client: &Client<HttpConnector, RequestBody>,
         mut request: Request<Option<Incoming>>,
         to: &Destination,
+        revalidated: Option<&HeaderMap>,
     ) -> Result<Answer, NoResponse> {
         request.headers_mut().insert(header::HOST, to.host.clone());
         *request.uri_mut() = upstream_uri(&to.upstream, request.uri());
@@ -358,7 +446,8 @@ impl Fetcher {
         if has_unknown_coding(response.headers()) {
             return Err(NoResponse::UnknownCoding);
         }
-        let decision = policy::decide_fetch(sent, arrived, response.status(), response.headers());
+        let (status, headers) = (response.status(), response.headers());
+        let decision = policy::decide_fetch(sent, arrived, status, headers, revalidated);
         *response.version_mut() = Version::HTTP_11;
         remove_connection_headers(response.headers_mut());
         add_date(response.headers_mut(), arrived);
@@ -398,9 +487,13 @@ impl Drop for Place {
 enum Outcome {
     /// The object is written, or it was.
     Stored(Source),
+    /// The object that a 304 refreshed is written, or it was.
+    Refreshed(Source),
     /// There is no object. The response goes to the request that started the
     /// fetch.
     NotStored,
+    /// There is neither an object nor a response to give.
+    Nothing,
     NoResponse(NoResponse),
 }
 
@@ -447,6 +540,8 @@ impl Waiting {
         };
         match outcome {
             Some(Outcome::Stored(source)) => Ok(Fetched::Stored(source.reader())),
+            Some(Outcome::Refreshed(source)) => Ok(Fetched::Refreshed(source.reader())),
+            Some(Outcome::Nothing) => Ok(Fetched::Nothing),
             Some(Outcome::NotStored) => match self.own {
                 Some(own) => own
                     .await

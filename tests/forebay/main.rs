@@ -9,6 +9,7 @@ mod host;
 mod log;
 mod origin;
 mod pass;
+mod revalidation;
 mod shutdown;
 mod start;
 mod timeouts;
@@ -37,9 +38,16 @@ use hyper::{
     header::{AUTHORIZATION, CACHE_CONTROL, HOST, HeaderName},
 };
 use tempfile::TempDir;
-use tokio::{net::TcpSocket, sync::oneshot, task::yield_now};
+use tokio::{
+    net::TcpSocket,
+    sync::oneshot,
+    task::{JoinHandle, yield_now},
+};
 
-use crate::{client::Client, origin::Origin};
+use crate::{
+    client::{Client, status_and_text},
+    origin::Origin,
+};
 
 /// What `future` gives. The test fails when that takes 10 seconds, also while
 /// tokio's time is paused.
@@ -112,6 +120,31 @@ async fn exchange(
 ) -> Response<Incoming> {
     let answered = async { origin.request().await.answer(answer) };
     tokio::join!(client.send(request), answered).0
+}
+
+/// Sends each request on a connection of its own, and returns when all of
+/// them wait. The first starts a fetch where one is needed.
+async fn send_all(
+    forebay: &Forebay,
+    requests: impl IntoIterator<Item = Request<Body>>,
+) -> Vec<JoinHandle<Response<Incoming>>> {
+    let mut responses = Vec::new();
+    for request in requests {
+        let mut client = Client::connect(forebay.address()).await;
+        responses.push(tokio::spawn(async move { client.send(request).await }));
+        forebay.has_seen_all().await;
+    }
+    responses
+}
+
+/// Has `response` stored for `/`.
+async fn store(forebay: &Forebay, origin: &mut Origin, response: Response<Body>) {
+    let mut client = Client::connect(forebay.address()).await;
+    let response = exchange(&mut client, origin, get("/"), response).await;
+    status_and_text(response).await;
+    let response = forebay.get_after_fetch("/").await;
+    assert!(cache_status(&response).starts_with("forebay; hit"));
+    status_and_text(response).await;
 }
 
 /// The member that forebay added to `Cache-Status`, or an empty text when

@@ -186,14 +186,21 @@ impl Handler {
         };
 
         let has_joined = waiting.has_joined();
+        let from_object = |reader, status| {
+            let mut member = forwarded(fwd, status, None) + "; stored";
+            if has_joined {
+                member += "; collapsed";
+            }
+            Ok((object_response(reader, (self.clock)()), member))
+        };
         let (response, detail) = match waiting.fetched().await.map_err(no_response)? {
             Fetched::Stored(reader) => {
-                let mut member = forwarded(fwd, reader.head().status, None) + "; stored";
-                if has_joined {
-                    member += "; collapsed";
-                }
-                let response = object_response(reader, (self.clock)());
-                return Ok((response, member));
+                let status = reader.head().status;
+                return from_object(reader, status);
+            }
+            Fetched::Refreshed(reader) => {
+                log.cache = Some("revalidated");
+                return from_object(reader, StatusCode::NOT_MODIFIED);
             }
             Fetched::NotStored(NotStored { response, detail }) => (response, detail),
             Fetched::Nothing => {
@@ -351,7 +358,8 @@ struct LogLine {
     path: String,
     /// `None` until the response has a head.
     status: Option<u16>,
-    /// What the cache did: hit, miss or pass. `None` when it had no part.
+    /// What the cache did: hit, revalidated, miss or pass. `None` when it had
+    /// no part.
     cache: Option<&'static str>,
     bytes: usize,
 }

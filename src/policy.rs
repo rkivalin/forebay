@@ -346,22 +346,36 @@ pub fn decide_response(
 pub enum FetchDecision {
     /// It is stored, in place of the object.
     Stored(Times),
+    /// It is a 304, and the object is stored again with the
+    /// [`refreshed_headers`] and these times.
+    Refreshed(Times),
+    /// It is a 304, and the object is removed all the same.
+    NotRefreshed,
     /// It is not stored, and the object is removed.
     NotStored(NotStoredReason),
     /// The origin failed, and the object stays.
     Failed,
 }
 
-/// Says what a response means to a fetch. The arguments are those of
+/// Says what a response means to a fetch. `revalidated` are the headers of the
+/// object that the fetch asked about with the [`revalidation_conditions`], or
+/// `None` when it had none. The other arguments are those of
 /// [`decide_response`].
 pub fn decide_fetch(
     sent: SystemTime,
     arrived: SystemTime,
     status: StatusCode,
     headers: &HeaderMap,
+    revalidated: Option<&HeaderMap>,
 ) -> FetchDecision {
     if FAILED_STATUSES.contains(&status) {
         return FetchDecision::Failed;
+    }
+    if status == StatusCode::NOT_MODIFIED
+        && let Some(object) = revalidated
+    {
+        return decide_refresh(sent, arrived, object, headers)
+            .map_or(FetchDecision::NotRefreshed, FetchDecision::Refreshed);
     }
     match decide_response(sent, arrived, status, headers) {
         ResponseDecision::Stored(times) => FetchDecision::Stored(times),
@@ -394,7 +408,7 @@ pub fn revalidation_conditions(status: StatusCode, headers: &HeaderMap) -> Heade
 ///
 /// `object` are the headers of the object. The other arguments are those of
 /// [`decide_response`], for the 304.
-pub fn decide_refresh(
+fn decide_refresh(
     sent: SystemTime,
     arrived: SystemTime,
     object: &HeaderMap,
@@ -1041,8 +1055,37 @@ mod tests {
             let mut headers = HeaderMap::new();
             headers.insert(header::CACHE_CONTROL, cache_control.parse().unwrap());
             let status = StatusCode::from_u16(status).unwrap();
-            let decision = decide_fetch(at(0), at(0), status, &headers);
-            assert_eq!(decision, expected, "{status} {cache_control}");
+            for revalidated in [None, Some(&HeaderMap::new())] {
+                let decision = decide_fetch(at(0), at(0), status, &headers, revalidated);
+                assert_eq!(decision, expected, "{status} {cache_control}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_304_refreshes_the_object_or_removes_it_only_when_it_was_asked_about_one() {
+        let object = headers(&["cache-control: max-age=60", "etag: \"a\""]);
+        let kept = 60 + 7 * DAY;
+        let refreshed = FetchDecision::Refreshed(times([0, 60, 60, 60, kept]));
+        let not_stored = FetchDecision::NotStored(NotStoredReason::Status);
+        for (revalidated, lines, expected) in [
+            (Some(&object), &["etag: \"a\""][..], refreshed),
+            (Some(&object), &["etag: \"b\""], FetchDecision::NotRefreshed),
+            (
+                Some(&object),
+                &["cache-control: no-store"],
+                FetchDecision::NotRefreshed,
+            ),
+            (
+                None,
+                &["etag: \"a\"", "cache-control: max-age=60"],
+                not_stored,
+            ),
+        ] {
+            let headers = headers(lines);
+            let status = StatusCode::NOT_MODIFIED;
+            let decision = decide_fetch(at(0), at(0), status, &headers, revalidated);
+            assert_eq!(decision, expected, "{revalidated:?} {lines:?}");
         }
     }
 

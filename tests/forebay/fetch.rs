@@ -9,17 +9,14 @@ use hyper::{
         HeaderValue, TRANSFER_ENCODING, UPGRADE,
     },
 };
-use tokio::{
-    task::JoinHandle,
-    time::{Instant, advance, pause, resume},
-};
+use tokio::time::{Instant, advance, pause, resume};
 
 use crate::{
     Body, Forebay, cache_status,
     client::{self, Client, part, status_and_text},
     exchange, files, fresh, get, head, headers, in_time, log, no_upstream, object_files,
     origin::{Origin, start_raw, start_raw_told},
-    passed, route_to, start_for, whole,
+    passed, route_to, send_all, start_for, store, whole,
 };
 
 /// A request for `/` whose `Accept-Encoding` tells it from that of a fetch.
@@ -33,31 +30,6 @@ fn marked(method: Method) -> Request<Body> {
 
 fn is_of_a_fetch(headers: &HeaderMap) -> bool {
     headers[ACCEPT_ENCODING] == "identity"
-}
-
-/// Sends each request on a connection of its own, and returns when all of
-/// them wait. The first starts a fetch where one is needed.
-async fn send_all(
-    forebay: &Forebay,
-    requests: impl IntoIterator<Item = Request<Body>>,
-) -> Vec<JoinHandle<Response<Incoming>>> {
-    let mut responses = Vec::new();
-    for request in requests {
-        let mut client = Client::connect(forebay.address()).await;
-        responses.push(tokio::spawn(async move { client.send(request).await }));
-        forebay.has_seen_all().await;
-    }
-    responses
-}
-
-/// Has `response` stored for `/`.
-async fn store(forebay: &Forebay, origin: &mut Origin, response: Response<Body>) {
-    let mut client = Client::connect(forebay.address()).await;
-    let response = exchange(&mut client, origin, get("/"), response).await;
-    status_and_text(response).await;
-    let response = forebay.get_after_fetch("/").await;
-    assert!(cache_status(&response).starts_with("forebay; hit"));
-    status_and_text(response).await;
 }
 
 /// Starts forebay with an object for `/`, which is stale.

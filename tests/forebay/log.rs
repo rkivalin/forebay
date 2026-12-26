@@ -17,9 +17,9 @@ use tokio::runtime::Runtime;
 
 use crate::{
     client::{Client, status_and_text},
-    exchange, files, fresh, get, head, object_files,
+    exchange, files, fresh, get, head, headers, object_files,
     origin::Origin,
-    passed, start, start_for, whole,
+    passed, send_all, start, start_for, store, whole,
 };
 
 thread_local! {
@@ -136,6 +136,34 @@ async fn a_line_says_whether_an_object_answered() {
     assert_eq!(lines.len(), expected.len(), "{lines:#?}");
     for (line, expected) in lines.iter().zip(expected) {
         assert!(line.contains(expected), "{expected} is not in {line}");
+    }
+}
+
+#[tokio::test]
+async fn a_line_says_when_a_304_refreshed_the_object() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut answer = fresh("some text");
+    let etag = headers(&[("etag", "\"a\"")]);
+    answer.headers_mut().extend(etag);
+    store(&forebay, &mut origin, answer).await;
+    forebay.clock.advance(60);
+    let logged = lines().len();
+    let mut waiting = send_all(&forebay, [get("/"), head("/")]).await;
+    let mut not_modified = Response::new(whole(""));
+    *not_modified.status_mut() = StatusCode::NOT_MODIFIED;
+    origin.request().await.answer(not_modified);
+    for response in waiting.drain(..) {
+        status_and_text(response.await.unwrap()).await;
+    }
+    forebay.shutdown().await;
+    let lines = lines().split_off(logged);
+    for expected in [
+        r#"method="GET" host="www.example.com" path="/" status=200 cache="revalidated" bytes=9 "#,
+        r#"method="HEAD" host="www.example.com" path="/" status=200 cache="revalidated" bytes=0 "#,
+    ] {
+        let found = lines.iter().any(|line| line.contains(expected));
+        assert!(found, "{expected} is not in {lines:#?}");
     }
 }
 

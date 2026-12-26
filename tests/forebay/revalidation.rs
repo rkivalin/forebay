@@ -1,0 +1,338 @@
+use std::fs::{self, File};
+
+use hyper::{
+    Method, Request, Response, StatusCode,
+    header::{ACCEPT_ENCODING, IF_MODIFIED_SINCE, IF_NONE_MATCH},
+};
+
+use crate::{
+    Body, Forebay, cache_status,
+    client::{self, Client, part, status_and_text},
+    exchange, files, get, head, headers, object_files,
+    origin::Origin,
+    route_to, send_all, start_for, store, whole,
+};
+
+/// The headers of a response, each with its name.
+type Lines = [(&'static str, &'static str)];
+
+const MODIFIED: &str = "Mon, 30 Nov 2026 10:00:00 GMT";
+
+fn response(status: StatusCode, lines: &Lines, text: &'static str) -> Response<Body> {
+    let mut response = Response::new(whole(text));
+    *response.status_mut() = status;
+    response.headers_mut().extend(headers(lines));
+    response
+}
+
+fn not_modified(lines: &Lines) -> Response<Body> {
+    response(StatusCode::NOT_MODIFIED, lines, "")
+}
+
+/// Starts forebay with an object for `/`, which has a validator and has been
+/// stale for 40 seconds.
+async fn start_with_stale(origin: &mut Origin) -> Forebay {
+    let forebay = start_for(origin.address()).await;
+    let lines = &[
+        ("cache-control", "max-age=60"),
+        ("etag", "\"a\""),
+        ("x-old", "1"),
+        ("x-both", "1"),
+        ("x-both", "2"),
+    ];
+    store(
+        &forebay,
+        origin,
+        response(StatusCode::OK, lines, "old text"),
+    )
+    .await;
+    forebay.clock.advance(100);
+    forebay
+}
+
+#[tokio::test]
+async fn a_revalidation_has_the_validators_of_the_object_and_no_condition_of_the_client() {
+    let etag = ("etag", "\"a\"");
+    let modified = ("last-modified", MODIFIED);
+    let matches = ("if-none-match", "\"a\"");
+    let since = ("if-modified-since", MODIFIED);
+    for (status, validators, conditions) in [
+        (200, &[etag, modified][..], &[matches, since][..]),
+        (200, &[etag], &[matches]),
+        (200, &[modified], &[since]),
+        (200, &[("etag", "W/\"a\"")], &[("if-none-match", "W/\"a\"")]),
+        (200, &[], &[]),
+        (404, &[etag, modified], &[]),
+    ] {
+        let mut origin = Origin::start().await;
+        let forebay = start_for(origin.address()).await;
+        let status = StatusCode::from_u16(status).unwrap();
+        let mut answer = response(status, validators, "one");
+        let max_age = [("cache-control", "max-age=60")];
+        answer.headers_mut().extend(headers(&max_age));
+        store(&forebay, &mut origin, answer).await;
+        forebay.clock.advance(60);
+
+        let mut request = get("/");
+        request.headers_mut().extend(headers(&[
+            ("if-match", "\"b\""),
+            ("if-none-match", "\"b\""),
+            ("if-modified-since", "Sun, 29 Nov 2026 10:00:00 GMT"),
+            ("if-unmodified-since", "Sun, 29 Nov 2026 10:00:00 GMT"),
+            ("if-range", "\"b\""),
+            ("range", "bytes=0-1"),
+            ("cookie", "a=1"),
+        ]));
+        let mut client = Client::connect(forebay.address()).await;
+        let (response, ()) = tokio::join!(client.send(request), async {
+            let exchange = origin.request().await;
+            let mut expected = headers(&[
+                ("host", "www.example.com"),
+                ("cookie", "a=1"),
+                ("accept-encoding", "identity"),
+            ]);
+            expected.extend(headers(conditions));
+            assert_eq!(exchange.request.headers, expected, "{validators:?}");
+            exchange.answer(response(StatusCode::OK, &max_age, "two"));
+        });
+        let expected = "forebay; fwd=stale; fwd-status=200; stored";
+        assert_eq!(cache_status(&response), expected);
+        assert_eq!(status_and_text(response).await.1, "two");
+    }
+}
+
+#[tokio::test]
+async fn a_304_refreshes_the_object_for_everyone_and_after_a_restart() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with_stale(&mut origin).await;
+    let requests = (0..10).map(|at| if at == 5 { head("/") } else { get("/") });
+    let waiting = send_all(&forebay, requests).await;
+    let exchange = origin.request().await;
+    assert_eq!(exchange.request.headers[IF_NONE_MATCH], "\"a\"");
+    exchange.answer(not_modified(&[
+        ("cache-control", "max-age=200, stale-if-error=5"),
+        ("x-both", "3"),
+        ("x-new", "4"),
+        ("content-encoding", "br"),
+        ("connection", "x-old"),
+        ("x-old", "5"),
+    ]));
+    let expected = |age: &'static str, member: &'static str| {
+        headers(&[
+            ("date", "Tue, 01 Dec 2026 10:01:40 GMT"),
+            ("cache-control", "max-age=200, stale-if-error=5"),
+            ("etag", "\"a\""),
+            ("x-old", "1"),
+            ("x-both", "3"),
+            ("x-new", "4"),
+            ("content-length", "8"),
+            ("age", age),
+            ("cache-status", member),
+        ])
+    };
+    for (at, response) in waiting.into_iter().enumerate() {
+        let response = response.await.unwrap();
+        let member = if at == 0 {
+            "forebay; fwd=stale; fwd-status=304; stored"
+        } else {
+            "forebay; fwd=stale; fwd-status=304; stored; collapsed"
+        };
+        assert_eq!(*response.headers(), expected("0", member));
+        let text = if at == 5 { "" } else { "old text" };
+        let expected = (StatusCode::OK, text.to_owned());
+        assert_eq!(status_and_text(response).await, expected);
+    }
+
+    forebay.clock.advance(150);
+    let response = forebay.get_after_fetch("/").await;
+    assert_eq!(*response.headers(), expected("150", "forebay; hit; ttl=50"));
+    assert_eq!(status_and_text(response).await.1, "old text");
+    assert_eq!(object_files(forebay.dir.path()).len(), 1);
+    assert!(files(&forebay.dir.path().join("tmp")).is_empty());
+
+    let forebay = forebay.restart(&route_to(origin.address())).await;
+    forebay.clock.advance(49);
+    let response = forebay.get_after_fetch("/").await;
+    assert_eq!(*response.headers(), expected("199", "forebay; hit; ttl=1"));
+    assert_eq!(status_and_text(response).await.1, "old text");
+    origin.got_nothing();
+}
+
+#[tokio::test]
+async fn the_age_and_the_time_of_a_304_count_to_the_age_of_the_object() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with_stale(&mut origin).await;
+    let mut waiting = send_all(&forebay, [get("/")]).await;
+    let exchange = origin.request().await;
+    forebay.clock.advance(3);
+    exchange.answer(not_modified(&[("age", "7")]));
+    let response = waiting.remove(0).await.unwrap();
+    assert_eq!(response.headers()["age"], "10");
+    status_and_text(response).await;
+    let response = forebay.get_after_fetch("/").await;
+    assert_eq!(cache_status(&response), "forebay; hit; ttl=50");
+}
+
+#[tokio::test]
+async fn a_304_that_does_not_refresh_the_object_removes_it_and_everyone_passes() {
+    for lines in [
+        &[("cache-control", "no-store")][..],
+        &[("cache-control", "max-age=0"), ("age", "604800")],
+        &[("set-cookie", "a=1")],
+        // It is judged by the headers that came.
+        &[
+            ("connection", "cache-control"),
+            ("cache-control", "private"),
+        ],
+        &[("etag", "\"b\"")],
+    ] {
+        let mut origin = Origin::start().await;
+        let forebay = start_with_stale(&mut origin).await;
+        let mark = |mut request: Request<Body>| {
+            let conditions = headers(&[("if-none-match", "\"c\""), ("accept-encoding", "gzip")]);
+            request.headers_mut().extend(conditions);
+            request
+        };
+        let requests = [get("/"), get("/"), head("/")].map(mark);
+        let waiting = send_all(&forebay, requests).await;
+        let revalidation = origin.request().await;
+        assert_eq!(revalidation.request.headers[IF_NONE_MATCH], "\"a\"");
+        origin.got_nothing();
+        revalidation.answer(not_modified(lines));
+        let mut methods = Vec::new();
+        for _ in 0..3 {
+            let pass = origin.request().await;
+            assert_eq!(pass.request.headers[ACCEPT_ENCODING], "gzip");
+            assert_eq!(pass.request.headers[IF_NONE_MATCH], "\"c\"");
+            methods.push(pass.request.method.clone());
+            pass.answer(response(
+                StatusCode::OK,
+                &[("cache-control", "max-age=60")],
+                "new",
+            ));
+        }
+        methods.sort_by_key(|method| method.as_str().to_owned());
+        assert_eq!(methods, [Method::GET, Method::GET, Method::HEAD]);
+        for (response, text) in waiting.into_iter().zip(["new", "new", ""]) {
+            let response = response.await.unwrap();
+            let expected = "forebay; fwd=stale; fwd-status=200";
+            assert_eq!(cache_status(&response), expected, "{lines:?}");
+            assert_eq!(status_and_text(response).await.1, text);
+        }
+        origin.got_nothing();
+        assert!(object_files(forebay.dir.path()).is_empty(), "{lines:?}");
+        assert!(files(&forebay.dir.path().join("tmp")).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_304_that_nobody_asked_for_is_a_response_like_any_other() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let answer = not_modified(&[("cache-control", "max-age=60"), ("etag", "\"a\"")]);
+    let response = exchange(&mut client, &mut origin, get("/"), answer).await;
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        cache_status(&response),
+        "forebay; fwd=uri-miss; fwd-status=304; detail=status"
+    );
+    assert!(object_files(forebay.dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn a_revalidation_that_the_origin_drops_is_sent_once_more_as_it_was() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with_stale(&mut origin).await;
+    let mut waiting = send_all(&forebay, [get("/")]).await;
+    let first = origin.request().await;
+    let request = first.request.clone();
+    drop(first);
+    let second = origin.request().await;
+    assert_eq!(second.request.headers, request.headers);
+    assert_eq!(second.request.headers[IF_NONE_MATCH], "\"a\"");
+    second.answer(not_modified(&[]));
+    let response = waiting.remove(0).await.unwrap();
+    let expected = "forebay; fwd=stale; fwd-status=304; stored";
+    assert_eq!(cache_status(&response), expected);
+    assert_eq!(status_and_text(response).await.1, "old text");
+}
+
+#[tokio::test]
+async fn an_object_is_refreshed_again_and_again() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let lines = &[("cache-control", "no-cache"), ("last-modified", MODIFIED)];
+    let mut client = Client::connect(forebay.address()).await;
+    let answer = response(StatusCode::OK, lines, "some text");
+    let response = exchange(&mut client, &mut origin, get("/"), answer).await;
+    status_and_text(response).await;
+    for _ in 0..3 {
+        forebay.no_fetch_runs().await;
+        // Past the time when the first one would have been removed.
+        forebay.clock.advance(500_000);
+        let (response, ()) = tokio::join!(client.send(get("/")), async {
+            let exchange = origin.request().await;
+            assert_eq!(exchange.request.headers[IF_MODIFIED_SINCE], MODIFIED);
+            exchange.answer(not_modified(&[]));
+        });
+        let expected = "forebay; fwd=stale; fwd-status=304; stored";
+        assert_eq!(cache_status(&response), expected);
+        assert_eq!(status_and_text(response).await.1, "some text");
+    }
+}
+
+#[tokio::test]
+async fn a_304_costs_the_object_nothing_when_the_store_fails() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with_stale(&mut origin).await;
+    let dir = forebay.dir.path();
+    fs::rename(dir.join("tmp"), dir.join("gone")).unwrap();
+    let waiting = send_all(&forebay, [get("/"), get("/")]).await;
+    origin.request().await.answer(not_modified(&[]));
+    for _ in 0..2 {
+        let pass = origin.request().await;
+        assert!(!pass.request.headers.contains_key(IF_NONE_MATCH));
+        pass.answer(response(StatusCode::OK, &[], "new"));
+    }
+    for response in waiting {
+        assert_eq!(status_and_text(response.await.unwrap()).await.1, "new");
+    }
+    let objects = object_files(dir);
+    assert!(fs::read(&objects[0]).unwrap().ends_with(b"old text"));
+}
+
+#[tokio::test]
+async fn a_body_that_cannot_be_copied_to_its_end_breaks_the_connections() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let lines = &[("cache-control", "max-age=60"), ("etag", "\"a\"")];
+    // The store copies 1 MiB at a time, and the first part succeeds.
+    let long = "a".repeat((1 << 20) + 10).leak();
+    store(&forebay, &mut origin, response(StatusCode::OK, lines, long)).await;
+    forebay.clock.advance(60);
+    let waiting = send_all(&forebay, [get("/"), get("/")]).await;
+    let exchange = origin.request().await;
+    let object = object_files(forebay.dir.path()).remove(0);
+    let file = File::options().write(true).open(object).unwrap();
+    file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+    exchange.answer(not_modified(&[]));
+    for response in waiting {
+        let mut response = response.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(part(&mut response).await.starts_with(b"a"));
+        assert!(client::body(response).await.is_err());
+    }
+    forebay.no_fetch_runs().await;
+    assert!(files(&forebay.dir.path().join("tmp")).is_empty());
+
+    // The object is damaged, and is fetched like one that is absent.
+    let mut client = Client::connect(forebay.address()).await;
+    let (response, ()) = tokio::join!(client.send(get("/")), async {
+        let exchange = origin.request().await;
+        assert!(!exchange.request.headers.contains_key(IF_NONE_MATCH));
+        let lines = &[("cache-control", "max-age=60")];
+        exchange.answer(response(StatusCode::OK, lines, "new"));
+    });
+    assert_eq!(status_and_text(response).await.1, "new");
+}
