@@ -215,6 +215,22 @@ async fn a_request_for_the_server_and_not_a_path_is_passed() {
 }
 
 #[tokio::test]
+async fn a_tunnel_is_a_501() {
+    let forebay = start_for(Origin::start().await.address()).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let mut request = get("www.example.com:443");
+    *request.method_mut() = Method::CONNECT;
+    let response = client.send(request).await;
+    assert_eq!(
+        status_and_text(response).await,
+        (
+            StatusCode::NOT_IMPLEMENTED,
+            "forebay opens no tunnel\n".to_owned()
+        )
+    );
+}
+
+#[tokio::test]
 async fn the_length_of_a_body_that_was_not_sent_is_kept() {
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;

@@ -84,6 +84,7 @@ impl Handler {
             bytes: 0,
         };
         let response = match route::find(&self.routes, host.as_deref(), &log.path) {
+            _ if request.method() == Method::CONNECT => own_response(StatusCode::NOT_IMPLEMENTED),
             Some(route) => match self.pass(request, host, &route.upstream).await {
                 Ok(response) => response.map(|incoming| {
                     Either::Left(PassedBody {
@@ -299,6 +300,7 @@ fn remove_connection_headers(headers: &mut HeaderMap) {
 fn own_response(status: StatusCode) -> Response<Either<PassedBody, Full<Bytes>>> {
     let text = match status {
         StatusCode::NOT_FOUND => "no route takes this request\n",
+        StatusCode::NOT_IMPLEMENTED => "forebay opens no tunnel\n",
         StatusCode::GATEWAY_TIMEOUT => "the upstream did not respond in time\n",
         _ => "the upstream gave no response\n",
     };
