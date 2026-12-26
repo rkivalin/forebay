@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    fmt::Display,
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
@@ -71,10 +72,12 @@ impl Address {
         &self.authority
     }
 
-    /// Takes note that a connection to it did not open. It is down from here
-    /// on, until a connection that forebay tries by itself opens.
-    pub fn did_not_open(self: &Arc<Self>) {
+    /// Takes note that a connection to it did not open, for the reason `why`.
+    /// It is down from here on, until a connection that forebay tries by itself
+    /// opens.
+    pub fn did_not_open(self: &Arc<Self>, why: &dyn Display) {
         if !self.is_down.swap(true, Ordering::AcqRel) {
+            tracing::warn!("{} is down: {why}", self.authority);
             tokio::spawn(put_back(Arc::downgrade(self)));
         }
     }
@@ -105,6 +108,7 @@ async fn put_back(address: Weak<Address>) {
             return;
         };
         if address.opens().await {
+            tracing::info!("{} is back", address.authority);
             address.is_down.store(false, Ordering::Release);
             return;
         }

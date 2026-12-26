@@ -2,6 +2,7 @@ use std::{
     cell::RefCell,
     fs::{self, File, Permissions},
     io,
+    net::SocketAddr,
     os::unix::fs::PermissionsExt,
     sync::Once,
     time::{Duration, SystemTime},
@@ -13,13 +14,18 @@ use forebay::{
 };
 use hyper::{HeaderMap, Method, Response, StatusCode, header::HOST};
 use tempfile::TempDir;
-use tokio::runtime::Runtime;
+use tokio::{
+    runtime::Runtime,
+    task::JoinHandle,
+    time::{pause, resume},
+};
 
 use crate::{
+    addresses::{failure, is_back, open, send, start_for_all},
     client::{Client, status_and_text},
-    exchange, files, fresh, get, head, headers, object_files,
+    exchange, files, fresh, get, head, headers, no_upstream, object_files,
     origin::Origin,
-    passed, send_all, start, start_for, store, whole,
+    passed, send_all, silent_upstream, start, start_for, store, whole,
 };
 
 thread_local! {
@@ -197,6 +203,149 @@ async fn a_line_says_when_the_object_was_stale() {
         r#"method="GET" host="www.example.com" path="/" status=200 cache="stale" bytes=9 "#;
     let found = lines.iter().filter(|line| line.contains(expected)).count();
     assert_eq!(found, 3, "{lines:#?}");
+}
+
+/// Checks that the lines of the requests for a path since the first `logged`
+/// lines name these addresses, in any order. `None` is a line that names none.
+#[track_caller]
+fn check_named(logged: usize, expected: &[Option<SocketAddr>]) {
+    let mut lines = lines().split_off(logged);
+    // Those of `has_seen_all` say nothing here.
+    lines.retain(|line| !line.contains("path=\"*\""));
+    let named = |line: &String| {
+        let (_, after) = line.split_once(" time=")?;
+        Some(
+            after
+                .split_once(" upstream=")
+                .map(|(_, name)| name.to_owned()),
+        )
+    };
+    let mut named: Vec<_> = lines.iter().filter_map(named).collect();
+    let mut expected: Vec<_> = expected
+        .iter()
+        .map(|address| address.map(|address| format!("\"{address}\"")))
+        .collect();
+    named.sort();
+    expected.sort();
+    assert_eq!(named, expected, "{lines:#?}");
+}
+
+#[tokio::test]
+async fn a_line_names_the_address_that_gave_the_response() {
+    let mut first = Origin::start().await;
+    let mut second = Origin::start().await;
+    let by_first = Some(first.address());
+    let by_second = Some(second.address());
+    let forebay = start_for_all(&[first.address(), second.address()]).await;
+
+    // A pass, and a purge without a token.
+    let response = send(&forebay, passed("/"));
+    first.request().await.answer(failure(503, "first"));
+    second.request().await.answer(fresh("second"));
+    status_and_text(response.await.unwrap()).await;
+    let mut purge = get("/");
+    *purge.method_mut() = Method::from_bytes(b"PURGE").unwrap();
+    status_and_text(send(&forebay, purge).await.unwrap()).await;
+    check_named(0, &[by_second, None]);
+
+    // A fetch that is started and joined, and hits.
+    let logged = lines().len();
+    let object = |status| {
+        let mut object = failure(status, "object");
+        let times = "max-age=60, stale-while-revalidate=10, stale-if-error=60";
+        let times = headers(&[("cache-control", times), ("etag", "\"a\"")]);
+        object.headers_mut().extend(times);
+        object
+    };
+    let requests = || [get("/"), get("/"), head("/")];
+    let get_all = |waiting: Vec<JoinHandle<_>>| async {
+        for response in waiting {
+            status_and_text(response.await.unwrap()).await;
+        }
+        forebay.no_fetch_runs().await;
+    };
+    let waiting = send_all(&forebay, [get("/"), get("/")]).await;
+    first.request().await.answer(failure(503, "first"));
+    second.request().await.answer(object(200));
+    get_all(waiting).await;
+    get_all(send_all(&forebay, requests()).await).await;
+    check_named(logged, &[by_second, by_second, None, None, None]);
+
+    // While a revalidation runs in the background.
+    let logged = lines().len();
+    forebay.clock.advance(60);
+    for response in send_all(&forebay, requests()).await {
+        status_and_text(response.await.unwrap()).await;
+    }
+    first.request().await.answer(object(304));
+    forebay.no_fetch_runs().await;
+    check_named(logged, &[None; 3]);
+
+    // Those who wait for a 304, for a failure with a response, which leaves
+    // the object, and for one without.
+    let logged = lines().len();
+    forebay.clock.advance(70);
+    let waiting = send_all(&forebay, requests()).await;
+    first.request().await.answer(object(304));
+    get_all(waiting).await;
+    check_named(logged, &[by_first; 3]);
+    let logged = lines().len();
+    forebay.clock.advance(70);
+    let waiting = send_all(&forebay, requests()).await;
+    first.request().await.answer(failure(503, "first"));
+    second.request().await.answer(failure(502, "second"));
+    get_all(waiting).await;
+    check_named(logged, &[by_second; 3]);
+    let logged = lines().len();
+    forebay.clock.advance(10);
+    let waiting = send_all(&forebay, requests()).await;
+    drop(first.request().await);
+    drop(first.request().await);
+    get_all(waiting).await;
+    check_named(logged, &[None; 3]);
+
+    // A response that is not stored goes to one, and the others ask again.
+    let logged = lines().len();
+    forebay.clock.advance(10);
+    let waiting = send_all(&forebay, [get("/"), get("/")]).await;
+    first.request().await.answer(Response::new(whole("one")));
+    first.request().await.answer(failure(503, "first"));
+    second.request().await.answer(Response::new(whole("other")));
+    get_all(waiting).await;
+    check_named(logged, &[by_first, by_second]);
+}
+
+#[tokio::test]
+async fn an_address_that_goes_down_is_one_line_and_one_that_is_back_too() {
+    let (socket, refused) = no_upstream();
+    let ((listener, _first), silent) = silent_upstream().await;
+    let forebay = start_for_all(&[refused, silent]).await;
+    pause();
+    let waiting = [send(&forebay, passed("/")), send(&forebay, passed("/"))];
+    for response in waiting {
+        status_and_text(response.await.unwrap()).await;
+    }
+    status_and_text(send(&forebay, passed("/")).await.unwrap()).await;
+    resume();
+    let _origin = open(socket);
+    listener.accept().await.unwrap();
+    is_back(refused).await;
+    is_back(silent).await;
+
+    let lines: Vec<_> = lines()
+        .into_iter()
+        .filter(|line| line.contains("forebay::upstream"))
+        .collect();
+    let expected = [
+        format!("WARN forebay::upstream: {refused} is down: Connection refused (os error 111)"),
+        format!("WARN forebay::upstream: {silent} is down: no connection opened in 5s"),
+        format!("INFO forebay::upstream: {refused} is back"),
+        format!("INFO forebay::upstream: {silent} is back"),
+    ];
+    assert_eq!(lines.len(), expected.len(), "{lines:#?}");
+    for (line, expected) in lines.iter().zip(&expected) {
+        assert!(line.ends_with(expected), "{expected} is not in {line}");
+    }
 }
 
 /// Starts to write an object with this path in its key.

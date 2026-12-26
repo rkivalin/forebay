@@ -10,14 +10,14 @@ use hyper::{
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, TcpSocket},
-    task::JoinHandle,
-    time::{Instant, pause, resume, sleep},
+    task::{JoinHandle, yield_now},
+    time::{Instant, advance, pause, resume, sleep},
 };
 
 use crate::{
     Body, BodySender, Forebay, cache_status,
     client::{Client, status_and_text},
-    fresh, get, in_time, no_upstream, object_files,
+    fresh, get, in_time, log, no_upstream, object_files,
     origin::{Exchange, Origin},
     passed, silent_upstream, start, start_for, store,
     timeouts::{assert_elapsed, bounded},
@@ -25,23 +25,23 @@ use crate::{
 };
 
 /// One route, which takes every request to an upstream with these addresses.
-fn route_to_all(addresses: &[SocketAddr]) -> String {
+pub fn route_to_all(addresses: &[SocketAddr]) -> String {
     let addresses: Vec<_> = addresses.iter().map(SocketAddr::to_string).collect();
     format!("route = [{{ upstream = {addresses:?} }}]")
 }
 
-async fn start_for_all(addresses: &[SocketAddr]) -> Forebay {
+pub async fn start_for_all(addresses: &[SocketAddr]) -> Forebay {
     start(&route_to_all(addresses)).await
 }
 
 /// Sends a request on a connection of its own, and goes on at once.
-fn send(forebay: &Forebay, request: Request<Body>) -> JoinHandle<Response<Incoming>> {
+pub fn send(forebay: &Forebay, request: Request<Body>) -> JoinHandle<Response<Incoming>> {
     let address = forebay.address();
     tokio::spawn(async move { Client::connect(address).await.send(request).await })
 }
 
 /// A response that would be stored if its status allowed it.
-fn failure(status: u16, text: &'static str) -> Response<Body> {
+pub fn failure(status: u16, text: &'static str) -> Response<Body> {
     let mut response = fresh(text);
     *response.status_mut() = StatusCode::from_u16(status).unwrap();
     response
@@ -369,15 +369,22 @@ async fn a_pass_that_is_not_repeatable_goes_to_one_address() {
 }
 
 /// Has an address whose connections were refused open them.
-fn open(socket: TcpSocket) -> Origin {
+pub fn open(socket: TcpSocket) -> Origin {
     Origin::start_on(socket.listen(16).unwrap())
 }
 
-/// Has forebay put back each address that is down and whose connections open.
-async fn wait_for_a_try() {
+/// Returns when forebay has put `address` back, which opens connections.
+pub async fn is_back(address: SocketAddr) {
     pause();
-    sleep(Duration::from_secs(3)).await;
+    advance(Duration::from_secs(2)).await;
     resume();
+    let expected = format!("{address} is back");
+    in_time(async {
+        while !log::lines().iter().any(|line| line.ends_with(&expected)) {
+            yield_now().await;
+        }
+    })
+    .await;
 }
 
 /// Checks that `origin` gets a request of each kind, and no other does.
@@ -425,7 +432,7 @@ async fn an_address_is_down_until_a_connection_opens() {
 
         let mut first = open(socket);
         check_goes_to(&forebay, &mut second, &mut [&mut first]).await;
-        wait_for_a_try().await;
+        is_back(refused).await;
         check_goes_to(&forebay, &mut first, &mut [&mut second]).await;
     }
 }
@@ -519,7 +526,9 @@ async fn a_request_is_answered_at_once_when_every_address_is_down() {
         for origin in &mut origins {
             origin.got_nothing();
         }
-        wait_for_a_try().await;
+        for &address in &addresses {
+            is_back(address).await;
+        }
         check_goes_to(&forebay, &mut origins[0], &mut []).await;
     }
 }
@@ -608,7 +617,7 @@ async fn an_address_is_the_same_one_in_every_route() {
     check(waiting.await.unwrap(), &Method::GET, 503, "second").await;
     first.got_nothing();
 
-    wait_for_a_try().await;
+    is_back(shared).await;
     let waiting = send(&forebay, passed("/pub/"));
     second.request().await.answer(failure(503, "second"));
     first.request().await.answer(fresh("first"));

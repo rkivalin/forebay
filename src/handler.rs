@@ -15,6 +15,7 @@ use hyper::{
     HeaderMap, Method, Request, Response, StatusCode,
     body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint},
     header::{self, HeaderValue},
+    http::uri::Authority,
 };
 use tokio::time::Instant;
 
@@ -134,6 +135,7 @@ impl Handler {
             status: None,
             cache: None,
             bytes: 0,
+            upstream: None,
         };
         let response = self
             .answer(request, &mut log)
@@ -161,7 +163,7 @@ impl Handler {
         let (response, member) = match decision {
             RequestDecision::Pass(reason) => {
                 log.cache = Some("pass");
-                let response = self.pass(request, &to).await?.response;
+                let response = self.pass(request, &to, log).await?.response;
                 let member = passed(reason, response.status());
                 (response.map(Content::Upstream), member)
             }
@@ -237,7 +239,7 @@ impl Handler {
                 policy::decide_object(&object, now) != ObjectDecision::NeedsFetch
             });
             if is_head && is_absent {
-                let response = self.pass(request, to).await?.response;
+                let response = self.pass(request, to, log).await?.response;
                 let member = Member::forwarded("uri-miss", response.status());
                 return Ok((response.map(Content::Upstream), member));
             }
@@ -251,7 +253,12 @@ impl Handler {
         let fetched = waiting.fetched().await.map_err(no_response)?;
         let now = (self.clock)();
         let (reader, member) = match fetched {
-            Fetched::Stored { object, detail } => {
+            Fetched::Stored {
+                object,
+                detail,
+                from,
+            } => {
+                log.upstream = Some(from);
                 let member = Member {
                     is_stored: detail.is_none(),
                     detail,
@@ -259,16 +266,19 @@ impl Handler {
                 };
                 (object, member)
             }
-            Fetched::Refreshed(reader) => {
+            Fetched::Refreshed { object, from } => {
                 log.cache = Some("revalidated");
+                log.upstream = Some(from);
                 let status = StatusCode::NOT_MODIFIED;
-                (reader, Member::stored(fwd, status, has_joined))
+                (object, Member::stored(fwd, status, has_joined))
             }
-            Fetched::Stale { object, status } => {
+            Fetched::Stale { object, failure } => {
                 log.cache = Some("stale");
+                let fwd_status = failure.as_ref().map(|failure| failure.status);
+                log.upstream = failure.map(|failure| failure.from);
                 let member = Member {
                     fwd: Some(fwd),
-                    fwd_status: status,
+                    fwd_status,
                     has_joined,
                     ttl: Some(object.head().times.ttl(now)),
                     detail: Some(StaleReason::IfError.token()),
@@ -276,11 +286,16 @@ impl Handler {
                 };
                 (object, member)
             }
-            Fetched::NotStored(NotStored { response, detail }) => {
+            Fetched::NotStored(NotStored {
+                response,
+                detail,
+                from,
+            }) => {
+                log.upstream = Some(from);
                 return Ok(from_upstream(response, fwd, detail));
             }
             Fetched::Nothing => {
-                let answer = self.pass(request, to).await?;
+                let answer = self.pass(request, to, log).await?;
                 let detail = answer.detail();
                 return Ok(from_upstream(answer.response, fwd, detail));
             }
@@ -317,12 +332,15 @@ impl Handler {
         &self,
         request: Request<Incoming>,
         to: &Destination,
+        log: &mut LogLine,
     ) -> Result<Answer, OwnResponse> {
         if has_unknown_coding(request.headers()) {
             return Err(UNKNOWN_CODING);
         }
         let answer = self.fetcher.send(request, to).await;
-        answer.map_err(no_response)
+        let answer = answer.map_err(no_response)?;
+        log.upstream = Some(answer.from.clone());
+        Ok(answer)
     }
 }
 
@@ -448,6 +466,9 @@ struct LogLine {
     /// `None` when it had no part.
     cache: Option<&'static str>,
     bytes: usize,
+    /// The address that gave the response that the request waited for. `None`
+    /// when it waited for none, or none came.
+    upstream: Option<Authority>,
 }
 
 impl Drop for LogLine {
@@ -460,6 +481,7 @@ impl Drop for LogLine {
             cache = self.cache,
             bytes = self.bytes,
             time = ?self.start.elapsed(),
+            upstream = self.upstream.as_ref().map(Authority::as_str),
         );
     }
 }

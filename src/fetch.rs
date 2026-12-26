@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     error::Error,
+    fmt::Display,
     io, iter,
     pin::{Pin, pin},
     sync::{
@@ -100,6 +101,8 @@ pub struct Answer {
     pub response: Response<UpstreamBody>,
     /// What it means to a fetch.
     pub decision: FetchDecision,
+    /// The address that gave it.
+    pub from: Authority,
 }
 
 impl Answer {
@@ -122,9 +125,12 @@ pub struct NotStored {
     /// Why it is not, as a token of `Cache-Status`. `None` when it is a
     /// failure.
     pub detail: Option<&'static str>,
+    /// The address that gave it.
+    pub from: Authority,
 }
 
-/// What a fetch gives to a request.
+/// What a fetch gives to a request. `from` is the address that gave the
+/// response of the upstream.
 pub enum Fetched {
     /// The object, which may still be written.
     Stored {
@@ -133,20 +139,28 @@ pub enum Fetched {
         /// `Cache-Status`: its body is too large, or a purge cut the fetch
         /// off. `None` as long as neither is known.
         detail: Option<&'static str>,
+        from: Authority,
     },
     /// The object that a 304 refreshed, which may still be written.
-    Refreshed(Reader),
+    Refreshed { object: Reader, from: Authority },
     /// The stale object that may be served although the fetch failed.
     Stale {
         object: Reader,
-        /// The status that the upstream gave, or `None` when it gave no
-        /// response.
-        status: Option<StatusCode>,
+        /// What the upstream gave, or `None` when it gave no response.
+        failure: Option<Failure>,
     },
     /// The response, for the request that started the fetch.
     NotStored(NotStored),
     /// Nothing: there is neither an object nor a response for this request.
     Nothing,
+}
+
+/// A response that says that the upstream failed.
+#[derive(Clone)]
+pub struct Failure {
+    pub status: StatusCode,
+    /// The address that gave it.
+    pub from: Authority,
 }
 
 /// Sends requests to the upstreams, and stores what a fetch brings, unless a
@@ -314,12 +328,19 @@ impl Fetcher {
             }
         };
         let mut detail = answer.detail();
-        let Answer { response, decision } = answer;
+        let Answer {
+            response,
+            decision,
+            from,
+        } = answer;
         if let FetchDecision::Stored(times) = decision {
             if let Some(writer) = self.write_head(key, times, &response).await {
-                waiters.tell(Outcome::Stored(writer.source()));
+                waiters.tell(Outcome::Stored {
+                    object: writer.source(),
+                    from: from.clone(),
+                });
                 let body = response.into_body();
-                return self.write_body(place, writer, body, waiters).await;
+                return self.write_body(place, writer, body, from, waiters).await;
             }
             detail = Some("store-error");
         }
@@ -330,15 +351,24 @@ impl Fetcher {
                 return waiters.tell(Outcome::Nothing);
             }
             let headers = response.into_parts().0.headers;
-            return self.refresh(place, object, times, &headers, waiters).await;
+            return self
+                .refresh(place, object, times, &headers, from, waiters)
+                .await;
         }
         if decision == FetchDecision::Failed {
-            let status = response.status();
-            let stale = self.fail(&place, object, Some(status)).await;
+            let failure = Failure {
+                status: response.status(),
+                from: from.clone(),
+            };
+            let stale = self.fail(&place, object, Some(failure)).await;
             drop(place);
             return match stale {
                 Some(stale) => waiters.tell(stale),
-                None => waiters.give(NotStored { response, detail }),
+                None => waiters.give(NotStored {
+                    response,
+                    detail,
+                    from,
+                }),
             };
         }
         self.remove(&place).await;
@@ -346,17 +376,21 @@ impl Fetcher {
         if decision == FetchDecision::NotRefreshed {
             return waiters.tell(Outcome::Nothing);
         }
-        waiters.give(NotStored { response, detail });
+        waiters.give(NotStored {
+            response,
+            detail,
+            from,
+        });
     }
 
     /// Notes that a fetch has just failed. Gives what those who wait learn
-    /// when `object`, the one that was there, may still be served. `status`
-    /// is the one that the upstream gave, if it gave a response.
+    /// when `object`, the one that was there, may still be served. `failure`
+    /// is what the upstream gave, if it gave a response.
     async fn fail(
         &self,
         place: &Place,
         object: Option<Reader>,
-        status: Option<StatusCode>,
+        failure: Option<Failure>,
     ) -> Option<Outcome> {
         let now = (self.clock)();
         let _change = place.link.change().await?;
@@ -364,7 +398,7 @@ impl Fetcher {
         let object = object.filter(|object| object.head().times.is_served_on_failure(now))?;
         Some(Outcome::Stale {
             object: object.source(),
-            status,
+            failure,
         })
     }
 
@@ -418,6 +452,7 @@ impl Fetcher {
         mut object: Reader,
         times: Times,
         headers: &HeaderMap,
+        from: Authority,
         waiters: Waiters,
     ) {
         let head = Head {
@@ -433,7 +468,10 @@ impl Fetcher {
                 return waiters.tell(Outcome::Nothing);
             }
         };
-        waiters.tell(Outcome::Refreshed(writer.source()));
+        waiters.tell(Outcome::Refreshed {
+            object: writer.source(),
+            from,
+        });
         loop {
             match writer.copy(&mut object).await {
                 Ok(true) => {}
@@ -492,6 +530,7 @@ impl Fetcher {
         place: Place,
         mut writer: Writer,
         mut body: UpstreamBody,
+        from: Authority,
         waiters: Waiters,
     ) {
         let mut length = 0;
@@ -502,7 +541,10 @@ impl Fetcher {
                     length += part.len() as u64;
                     if !is_too_large && length > self.largest_body {
                         is_too_large = true;
-                        waiters.tell(Outcome::TooLarge(writer.source()));
+                        waiters.tell(Outcome::TooLarge {
+                            object: writer.source(),
+                            from: from.clone(),
+                        });
                     }
                     writer.write(part).await
                 }
@@ -652,12 +694,13 @@ impl Fetcher {
             match timeout_at(deadline, &mut response).await {
                 Ok(Ok(response)) => break response,
                 Ok(Err(error)) if error.is_connect() => {
-                    address.did_not_open();
-                    return Err(if is_timeout(&error) {
-                        NoResponse::NotOpenedInTime
-                    } else {
-                        NoResponse::NotOpened
-                    });
+                    if is_timeout(&error) {
+                        let why = format_args!("no connection opened in {CONNECT_TIMEOUT:?}");
+                        address.did_not_open(&why);
+                        return Err(NoResponse::NotOpenedInTime);
+                    }
+                    address.did_not_open(first_cause(&error));
+                    return Err(NoResponse::NotOpened);
                 }
                 Ok(Err(error)) if is_unreadable_head(&error) => {
                     return Err(NoResponse::UnreadableHead);
@@ -690,7 +733,11 @@ impl Fetcher {
             incoming,
             timeout: None,
         });
-        Ok(Answer { response, decision })
+        Ok(Answer {
+            response,
+            decision,
+            from: address.authority().clone(),
+        })
     }
 }
 
@@ -811,20 +858,30 @@ impl Link {
     }
 }
 
-/// What everyone who waits for a fetch learns of it.
+/// What everyone who waits for a fetch learns of it. `from` is the address that
+/// gave the response of the upstream.
 #[derive(Clone)]
 enum Outcome {
     /// The object is written, or it was.
-    Stored(Source),
+    Stored {
+        object: Source,
+        from: Authority,
+    },
     /// It is written, or it was, and its body is too large to be stored.
-    TooLarge(Source),
+    TooLarge {
+        object: Source,
+        from: Authority,
+    },
     /// The object that a 304 refreshed is written, or it was.
-    Refreshed(Source),
-    /// The fetch failed, and the object that was there may be served. The
-    /// status is the one that the upstream gave, if it gave a response.
+    Refreshed {
+        object: Source,
+        from: Authority,
+    },
+    /// The fetch failed, and the object that was there may be served. `failure`
+    /// is what the upstream gave, if it gave a response.
     Stale {
         object: Source,
-        status: Option<StatusCode>,
+        failure: Option<Failure>,
     },
     /// There is no object to give. The response goes to the request that
     /// started the fetch.
@@ -879,21 +936,26 @@ impl Waiting {
         };
         let is_purged = self.link.is_cut();
         match outcome {
-            Some(Outcome::Stored(source)) => Ok(Fetched::Stored {
-                object: source.reader(),
+            Some(Outcome::Stored { object, from }) => Ok(Fetched::Stored {
+                object: object.reader(),
                 detail: is_purged.then_some("purged"),
+                from,
             }),
-            Some(Outcome::TooLarge(source)) => Ok(Fetched::Stored {
-                object: source.reader(),
+            Some(Outcome::TooLarge { object, from }) => Ok(Fetched::Stored {
+                object: object.reader(),
                 detail: Some(NotStoredReason::TooLarge.token()),
+                from,
             }),
-            Some(Outcome::Refreshed(_) | Outcome::Stale { .. }) if is_purged => {
+            Some(Outcome::Refreshed { .. } | Outcome::Stale { .. }) if is_purged => {
                 Ok(Fetched::Nothing)
             }
-            Some(Outcome::Refreshed(source)) => Ok(Fetched::Refreshed(source.reader())),
-            Some(Outcome::Stale { object, status }) => Ok(Fetched::Stale {
+            Some(Outcome::Refreshed { object, from }) => Ok(Fetched::Refreshed {
                 object: object.reader(),
-                status,
+                from,
+            }),
+            Some(Outcome::Stale { object, failure }) => Ok(Fetched::Stale {
+                object: object.reader(),
+                failure,
             }),
             Some(Outcome::Nothing) => Ok(Fetched::Nothing),
             Some(Outcome::NotStored) => match self.own {
@@ -1028,6 +1090,14 @@ fn is_timeout(error: &legacy::Error) -> bool {
         .any(|error| error.kind() == io::ErrorKind::TimedOut)
 }
 
+/// What an error comes from in the end, without what each layer calls it.
+fn first_cause(error: &legacy::Error) -> &dyn Display {
+    match iter::successors(error.source(), |&error| error.source()).last() {
+        Some(cause) => cause,
+        None => error,
+    }
+}
+
 fn is_unreadable_head(error: &legacy::Error) -> bool {
     error
         .source()
@@ -1111,12 +1181,37 @@ mod tests {
         let key = Key::new("www.example.com", "/");
         let writer = store.write(&key, head(over_at(now))).await.unwrap();
         let object = writer.source();
-        let status = Some(StatusCode::BAD_GATEWAY);
+        let from = Authority::from_static("192.0.2.10:8080");
+        let failure = Some(Failure {
+            status: StatusCode::BAD_GATEWAY,
+            from: from.clone(),
+        });
         for (outcome, before, after) in [
-            (Outcome::Stored(object.clone()), "stored", "purged"),
-            (Outcome::TooLarge(object.clone()), "too-large", "too-large"),
-            (Outcome::Refreshed(object.clone()), "refreshed", "nothing"),
-            (Outcome::Stale { object, status }, "stale", "nothing"),
+            (
+                Outcome::Stored {
+                    object: object.clone(),
+                    from: from.clone(),
+                },
+                "stored",
+                "purged",
+            ),
+            (
+                Outcome::TooLarge {
+                    object: object.clone(),
+                    from: from.clone(),
+                },
+                "too-large",
+                "too-large",
+            ),
+            (
+                Outcome::Refreshed {
+                    object: object.clone(),
+                    from: from.clone(),
+                },
+                "refreshed",
+                "nothing",
+            ),
+            (Outcome::Stale { object, failure }, "stale", "nothing"),
             (Outcome::Nothing, "nothing", "nothing"),
         ] {
             for (is_cut, expected) in [(false, before), (true, after)] {
@@ -1130,14 +1225,18 @@ mod tests {
                     link,
                     own: None,
                 };
-                let got = match waiting.fetched().await {
-                    Ok(Fetched::Stored { detail, .. }) => detail.unwrap_or("stored"),
-                    Ok(Fetched::Refreshed(_)) => "refreshed",
-                    Ok(Fetched::Stale { .. }) => "stale",
-                    Ok(Fetched::Nothing) => "nothing",
-                    Ok(Fetched::NotStored(_)) | Err(_) => "something else",
+                let (got, named) = match waiting.fetched().await {
+                    Ok(Fetched::Stored { detail, from, .. }) => {
+                        (detail.unwrap_or("stored"), Some(from))
+                    }
+                    Ok(Fetched::Refreshed { from, .. }) => ("refreshed", Some(from)),
+                    Ok(Fetched::Stale { failure, .. }) => ("stale", failure.map(|by| by.from)),
+                    Ok(Fetched::Nothing) => ("nothing", None),
+                    Ok(Fetched::NotStored(_)) | Err(_) => ("something else", None),
                 };
                 assert_eq!(got, expected, "{before}, purged: {is_cut}");
+                let expected = (got != "nothing").then_some(&from);
+                assert_eq!(named.as_ref(), expected, "{before}, purged: {is_cut}");
             }
         }
     }
@@ -1209,11 +1308,12 @@ mod tests {
         let headers = HeaderMap::new();
         // The refresh changes nothing before it is known whether it is cut.
         let changing = link.changing.lock().await;
-        let refresh = fetcher.refresh(place, object, times, &headers, waiters);
+        let from = Authority::from_static("192.0.2.10:8080");
+        let refresh = fetcher.refresh(place, object, times, &headers, from, waiters);
         let cut = async {
             // They learn it just before the copy begins.
             let outcome = told.wait_for(Option::is_some).await.unwrap().clone();
-            assert!(matches!(outcome, Some(Outcome::Refreshed(_))));
+            assert!(matches!(outcome, Some(Outcome::Refreshed { .. })));
             if is_cut {
                 link.cut();
             }
