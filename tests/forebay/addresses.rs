@@ -476,21 +476,26 @@ async fn accept_closed(listener: &TcpListener) {
 }
 
 #[tokio::test]
-async fn forebay_tries_every_2_seconds() {
-    let (socket, refused) = no_upstream();
-    let forebay = start_for_all(&[refused]).await;
+async fn forebay_tries_2_seconds_after_each_connection_that_failed() {
     pause();
-    let start = Instant::now();
-    send(&forebay, passed("/")).await.unwrap();
-    // The tries after 2 and 4 seconds are refused.
-    sleep(Duration::from_secs(5)).await;
-    let listener = socket.listen(16).unwrap();
-    accept_closed(&listener).await;
-    assert_eq!(start.elapsed().as_secs(), 6);
-    // It is up, and nothing more is tried.
-    tokio::select! {
-        _ = listener.accept() => panic!("forebay opened another connection"),
-        () = sleep(Duration::from_secs(60)) => {}
+    // The first try opens a connection, then the second, then the third.
+    for (refusing, opened) in [(0, 2), (3, 4), (5, 6)] {
+        let (socket, refused) = no_upstream();
+        let forebay = start_for_all(&[refused]).await;
+        let start = Instant::now();
+        send(&forebay, passed("/")).await.unwrap();
+        sleep(Duration::from_secs(refusing)).await;
+        let listener = socket.listen(16).unwrap();
+        accept_closed(&listener).await;
+        let elapsed = start.elapsed();
+        let opened = Duration::from_secs(opened);
+        let expected = opened..opened + Duration::from_millis(100);
+        assert!(expected.contains(&elapsed), "{elapsed:?}, not {opened:?}");
+        // It is up, and nothing more is tried.
+        tokio::select! {
+            _ = listener.accept() => panic!("forebay opened another connection"),
+            () = sleep(Duration::from_secs(60)) => {}
+        }
     }
 }
 
