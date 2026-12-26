@@ -206,8 +206,10 @@ A response is stored when all of this holds:
 - It says how long it is fresh, with `s-maxage`, `max-age` or `Expires`,
   or it says `no-cache`. A response that says none of these is not stored:
   forebay does not guess a lifetime.
-- It could be used again: it is fresh for some time, or may be served
-  stale for some time, or has a validator.
+- It could be used again: its keep time, below, is after the time when
+  its head arrived. That is, it is fresh for some time, or may be served
+  stale for some time, or has a validator and is not more than 7 days
+  past both.
 
 A stored object has a time when it was **born**: when its head arrived,
 less the age it already had by RFC 9111 §4.2.3. Its `Age` is the time
