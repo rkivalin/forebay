@@ -32,6 +32,8 @@ from them, it says so, and the design holds.
 - `src/server.rs` has the listener, the connections of clients and the
   shutdown. A test starts forebay with its `start`.
 - `src/route.rs` finds the route of a request.
+- `src/token.rs` reads the token of a purge from its file, and says whether a
+  request has it.
 - `src/policy.rs` decides whether a request is looked up, and under what
   key, whether a response is stored, and with which times, what an object is
   at a given time, whether the conditions of a client match it, and what a
@@ -117,7 +119,7 @@ Conventional commits: `type(scope): summary`, e.g.
 - `type` is one of `feat`, `fix`, `docs`, `refactor`, `perf`, `test`,
   `build`, `ci`, `chore`.
 - `scope` is the module touched: `config`, `server`, `route`, `policy`,
-  `store`, `index`, `fetch`, `handler`. Reuse the scopes already in
+  `store`, `index`, `fetch`, `handler`, `token`. Reuse the scopes already in
   `git log`, and leave the scope out when a change spans several.
 - The summary is imperative, starts in lower case, has no final period and
   keeps the whole line within 72 characters. It says what the commit does,
