@@ -34,6 +34,8 @@ from them, it says so, and the design holds.
 - `src/route.rs` finds the route of a request.
 - `src/policy.rs` decides whether a request is looked up, and under what
   key, and whether a response is stored, and with which times.
+- `src/index.rs` keeps in memory what is stored: the size of each object,
+  its times and when it was last used.
 - `src/handler.rs` answers one request: it passes it to the upstream of its
   route or refuses it, and logs it.
 - `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is
