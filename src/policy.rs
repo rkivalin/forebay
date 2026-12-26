@@ -99,6 +99,13 @@ impl Key {
         &self.0
     }
 
+    /// The key of a request for `uri`. `host` is the one that its route was
+    /// found for, with its port if it has one.
+    pub fn of_request(host: &str, uri: &Uri) -> Self {
+        let path_and_query = uri.path_and_query().map_or("", |path| path.as_str());
+        Self::new(host, path_and_query)
+    }
+
     /// The host and the path, for the log, which has no query.
     pub fn without_query(&self) -> &str {
         self.0.split_once('?').map_or(&self.0, |(start, _)| start)
@@ -266,8 +273,7 @@ pub fn decide_request(
     if loses_a_header(headers) {
         return RequestDecision::Pass(PassReason::Connection);
     }
-    let path_and_query = uri.path_and_query().map_or("", |path| path.as_str());
-    RequestDecision::LookUp(Key::new(host, path_and_query))
+    RequestDecision::LookUp(Key::of_request(host, uri))
 }
 
 /// Whether a request may reach the upstream twice: it is a GET or a HEAD
