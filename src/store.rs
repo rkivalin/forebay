@@ -678,6 +678,14 @@ impl Files {
 
     fn remove(&self, id: u128) -> io::Result<()> {
         let _change = self.begin_change()?;
+        // One that is absent costs no wait for the lock. A file that a start
+        // could not read is not in the index, and is removed all the same.
+        if self.index.get(id).is_none()
+            && fs::symlink_metadata(self.path(id))
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            return Ok(());
+        }
         let _names = self.lock_names();
         self.take_name(id)
     }
@@ -1851,6 +1859,31 @@ mod tests {
         fs::remove_file(path(&store, &key("/"))).unwrap();
         store.remove(&key("/")).await.unwrap();
         assert_eq!(store.state(&key("/")), None);
+    }
+
+    // Time is not paused, so that a removal that hangs is bounded.
+    #[tokio::test]
+    async fn the_removal_of_an_absent_object_does_not_wait_for_a_change_of_names() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[]).await;
+        let names = store.files.lock_names();
+        let absent = key("/absent");
+        let removed = timeout(Duration::from_secs(10), store.remove(&absent)).await;
+        removed.expect("nothing is waited for").unwrap();
+        drop(names);
+        assert!(store.state(&key("/")).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_that_the_index_does_not_have_is_removed_too() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let path = path(&store, &key("/"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, file(&key("/"), &head())).unwrap();
+        store.remove(&key("/")).await.unwrap();
+        assert!(!path.exists());
     }
 
     #[tokio::test(start_paused = true)]
