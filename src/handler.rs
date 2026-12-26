@@ -1,11 +1,16 @@
 //! One request, from the route to the response.
 
-use std::time::Duration;
+use std::{
+    error::Error,
+    pin::{Pin, pin},
+    task::{Context, Poll, ready},
+    time::Duration,
+};
 
 use http_body_util::{Either, Full};
 use hyper::{
     HeaderMap, Request, Response, StatusCode, Uri, Version,
-    body::{Bytes, Incoming},
+    body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint},
     header::{self, HeaderName, HeaderValue},
     http::uri::{Authority, PathAndQuery, Scheme},
 };
@@ -13,11 +18,22 @@ use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioTimer},
 };
+use tokio::{
+    sync::watch,
+    time::{Instant, Sleep, sleep, timeout_at},
+};
 
 use crate::{config::Route, route};
 
 /// How long a connection to an upstream has to open.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long an upstream has to send the head of its response, from when the
+/// body of the request last moved.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long the body of a response may stand still.
+const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The headers that concern one connection and not the message, next to
 /// those that `Connection` names.
@@ -34,12 +50,12 @@ const CONNECTION_HEADERS: [HeaderName; 9] = [
 ];
 
 /// The body of a response: from the upstream, or forebay's own.
-pub type Body = Either<Incoming, Full<Bytes>>;
+pub type Body = Either<ResponseBody, Full<Bytes>>;
 
 /// Answers requests.
 pub struct Handler {
     routes: Vec<Route>,
-    client: Client<HttpConnector, Incoming>,
+    client: Client<HttpConnector, RequestBody>,
 }
 
 impl Handler {
@@ -60,7 +76,12 @@ impl Handler {
             return own_response(StatusCode::NOT_FOUND);
         };
         match self.pass(request, host, &route.upstream).await {
-            Ok(response) => response.map(Either::Left),
+            Ok(response) => response.map(|incoming| {
+                Either::Left(ResponseBody {
+                    incoming,
+                    timeout: None,
+                })
+            }),
             Err(status) => own_response(status),
         }
     }
@@ -90,14 +111,86 @@ impl Handler {
             );
         }
 
-        let mut response = self
-            .client
-            .request(request)
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let (moved, last_move) = watch::channel(Instant::now());
+        let request = request.map(|incoming| RequestBody { incoming, moved });
+        let mut response = pin!(self.client.request(request));
+        let mut response = loop {
+            let deadline = *last_move.borrow() + HEAD_TIMEOUT;
+            match timeout_at(deadline, &mut response).await {
+                Ok(Ok(response)) => break response,
+                Ok(Err(_)) => return Err(StatusCode::BAD_GATEWAY),
+                Err(_) if *last_move.borrow() + HEAD_TIMEOUT > deadline => {}
+                Err(_) => return Err(StatusCode::GATEWAY_TIMEOUT),
+            }
+        };
         *response.version_mut() = Version::HTTP_11;
         remove_connection_headers(response.headers_mut());
         Ok(response)
+    }
+}
+
+/// The body of a request on its way to the upstream. It tells when it last
+/// moved.
+struct RequestBody {
+    incoming: Incoming,
+    moved: watch::Sender<Instant>,
+}
+
+impl HttpBody for RequestBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        let frame = ready!(Pin::new(&mut self.incoming).poll_frame(cx));
+        self.moved.send_replace(Instant::now());
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.incoming.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.incoming.size_hint()
+    }
+}
+
+/// The body of a response on its way to the client. It fails when it stands
+/// still for `BODY_TIMEOUT`.
+pub struct ResponseBody {
+    incoming: Incoming,
+    /// Set while the upstream is waited for.
+    timeout: Option<Pin<Box<Sleep>>>,
+}
+
+impl HttpBody for ResponseBody {
+    type Data = Bytes;
+    type Error = Box<dyn Error + Send + Sync>;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if let Poll::Ready(frame) = Pin::new(&mut self.incoming).poll_frame(cx) {
+            self.timeout = None;
+            return Poll::Ready(frame.map(|frame| frame.map_err(Into::into)));
+        }
+        let timeout = self
+            .timeout
+            .get_or_insert_with(|| Box::pin(sleep(BODY_TIMEOUT)));
+        ready!(timeout.as_mut().poll(cx));
+        Poll::Ready(Some(Err("the body of the response stands still".into())))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.incoming.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.incoming.size_hint()
     }
 }
 
@@ -143,6 +236,7 @@ fn remove_connection_headers(headers: &mut HeaderMap) {
 fn own_response(status: StatusCode) -> Response<Body> {
     let text = match status {
         StatusCode::NOT_FOUND => "no route takes this request\n",
+        StatusCode::GATEWAY_TIMEOUT => "the upstream did not respond in time\n",
         _ => "the upstream gave no response\n",
     };
     let mut response = Response::new(Either::Right(Full::from(text)));
