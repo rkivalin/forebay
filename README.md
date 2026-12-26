@@ -6,7 +6,8 @@ origin's headers allow, serves them from there, and keeps them across a
 restart.
 
 It is a prototype and **not ready for use**. It caches, with the first two
-of the three milestones of [doc/design.md](doc/design.md):
+of the three milestones of [doc/design.md](doc/design.md) and the eviction
+of the third:
 
 - It stores the response to a GET where the headers of the origin allow it
   and say for how long, and answers from the object while that is fresh, also
@@ -21,15 +22,16 @@ of the three milestones of [doc/design.md](doc/design.md):
   for 10 seconds, as long as it may be served stale.
 - A client that has the object already, by its `If-None-Match` or
   `If-Modified-Since`, gets a 304.
+- When the object files together pass `size`, it removes objects until they
+  are at nine tenths of it: first those past their keep time (§6 of the
+  design), then the ones that were used longest ago. A file that is still
+  being written does not count, so the disk needs some room above `size`.
 - A `Cache-Status` header (RFC 9211) in each response of an origin and a
   field in the log say what the cache did.
 
-It lacks what the third brings:
+It lacks the rest of the third:
 
 - No purge: a `PURGE` gets a 405.
-- **No eviction: `size` has no effect, and the directory grows without a
-  bound.** A start removes the objects past their keep time (§6 of the
-  design), and nothing else makes room.
 
 A client that asks for a part of an object, with `Range`, gets the whole.
 
