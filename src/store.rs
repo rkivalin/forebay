@@ -158,7 +158,7 @@ impl Store {
 /// an error after what was written, and the store stays as it was.
 pub struct Writer {
     file: UnfinishedFile,
-    /// Whether a part was not written, or may not have been.
+    /// Whether a part was given and is not written, or may not be.
     is_broken: bool,
 }
 
@@ -170,21 +170,25 @@ impl Writer {
 
     /// Writes the next part of the body, and shows it to the readers.
     ///
-    /// After an error, or when it is dropped before it is done, the object
-    /// cannot be completed: the writer takes nothing more and does not end.
-    pub async fn write(&mut self, part: Bytes) -> io::Result<()> {
-        self.check()?;
-        let file = self.file.source.file.clone();
-        let written = self.file.progress.borrow().written;
-        let position = self.file.source.body_start + written;
-        let length = part.len() as u64;
+    /// After an error, or when what this returns is dropped before it is
+    /// done, also before it is first polled, the object cannot be completed:
+    /// the writer takes nothing more and does not end.
+    pub fn write(&mut self, part: Bytes) -> impl Future<Output = io::Result<()>> + Send {
+        let checked = self.check();
         self.is_broken = true;
-        blocking(move || file.write_all_at(&part, position)).await?;
-        self.is_broken = false;
-        self.file.progress.send_modify(|progress| {
-            progress.written += length;
-        });
-        Ok(())
+        async move {
+            checked?;
+            let file = self.file.source.file.clone();
+            let written = self.file.progress.borrow().written;
+            let position = self.file.source.body_start + written;
+            let length = part.len() as u64;
+            blocking(move || file.write_all_at(&part, position)).await?;
+            self.is_broken = false;
+            self.file.progress.send_modify(|progress| {
+                progress.written += length;
+            });
+            Ok(())
+        }
     }
 
     /// Ends the body, and puts the object into the store.
@@ -1116,10 +1120,19 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         runtime_with_one_thread().block_on(async {
-            let mut writer = store.write(&key("/"), head()).await.unwrap();
-            cut_short(writer.write("cut".into())).await;
-            assert!(writer.write("more".into()).await.is_err());
-            assert!(writer.end().await.is_err());
+            for is_polled in [true, false] {
+                let mut writer = store.write(&key("/"), head()).await.unwrap();
+                writer.write("one".into()).await.unwrap();
+                let write = writer.write("cut".into());
+                if is_polled {
+                    cut_short(write).await;
+                } else {
+                    drop(write);
+                }
+                assert!(writer.write("more".into()).await.is_err());
+                assert!(writer.end().await.is_err());
+                assert_eq!(store.times(&key("/")), None);
+            }
         });
     }
 
