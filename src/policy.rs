@@ -54,6 +54,19 @@ const BODY_HEADERS: [HeaderName; 3] = [
     header::CONTENT_RANGE,
 ];
 
+/// The headers of an object that a 304 to a client has. `Cache-Status` holds
+/// what the caches before this one said.
+const NOT_MODIFIED_HEADERS: [HeaderName; 8] = [
+    header::CACHE_CONTROL,
+    header::CACHE_STATUS,
+    header::CONTENT_LOCATION,
+    header::DATE,
+    header::ETAG,
+    header::EXPIRES,
+    header::LAST_MODIFIED,
+    header::VARY,
+];
+
 /// The largest number of seconds that a header may give. A larger one
 /// counts as this one.
 const MAX_SECONDS: u64 = 1 << 31;
@@ -472,6 +485,18 @@ pub fn is_not_modified(request: &HeaderMap, status: StatusCode, object: &HeaderM
     since
         .zip(modified)
         .is_some_and(|(since, modified)| modified <= since)
+}
+
+/// The headers that a 304 to a client has of `object`, the headers of the
+/// object that it has already.
+pub fn not_modified_headers(object: &HeaderMap) -> HeaderMap {
+    let mut headers = object.clone();
+    for name in object.keys() {
+        if !NOT_MODIFIED_HEADERS.contains(name) {
+            headers.remove(name);
+        }
+    }
+    headers
 }
 
 /// The entity tags of a header that is a list of them, from all its lines. A
@@ -1473,6 +1498,31 @@ mod tests {
                 assert!(!found, "{status} {condition}");
             }
         }
+    }
+
+    #[test]
+    fn a_304_to_a_client_has_some_headers_of_the_object() {
+        let kept = [
+            "cache-control: max-age=60",
+            "cache-control: public",
+            "cache-status: Other; hit",
+            "content-location: /a.txt",
+            "date: Tue, 14 Nov 2023 22:13:20 GMT",
+            "etag: \"a\"",
+            "expires: Tue, 14 Nov 2023 22:14:20 GMT",
+            "last-modified: Tue, 14 Nov 2023 00:00:00 GMT",
+            "vary: accept-encoding",
+        ];
+        let others = [
+            "age: 5",
+            "content-length: 9",
+            "content-type: text/plain",
+            "link: </a>",
+            "x-a: 1",
+        ];
+        let object = headers(&[&kept[..], &others].concat());
+        assert_eq!(not_modified_headers(&object), headers(&kept));
+        assert_eq!(not_modified_headers(&headers(&others)), HeaderMap::new());
     }
 
     #[test]

@@ -14,7 +14,7 @@ use http_body_util::Full;
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode,
     body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint},
-    header::{self, HeaderName, HeaderValue},
+    header::{self, HeaderValue},
 };
 use tokio::time::Instant;
 
@@ -73,19 +73,6 @@ const LATE_RESPONSE: OwnResponse = (
     StatusCode::GATEWAY_TIMEOUT,
     "the upstream did not respond in time\n",
 );
-
-/// The headers of an object that a 304 has. `Cache-Status` holds what the
-/// caches before this one said.
-const NOT_MODIFIED_HEADERS: [HeaderName; 8] = [
-    header::CACHE_CONTROL,
-    header::CACHE_STATUS,
-    header::CONTENT_LOCATION,
-    header::DATE,
-    header::ETAG,
-    header::EXPIRES,
-    header::LAST_MODIFIED,
-    header::VARY,
-];
 
 /// Where the body of a response comes from.
 enum Content {
@@ -614,11 +601,7 @@ fn object_response(request: &HeaderMap, reader: Reader, now: SystemTime) -> Resp
     let is_not_modified = policy::is_not_modified(request, head.status, &head.headers);
     if is_not_modified {
         *response.status_mut() = StatusCode::NOT_MODIFIED;
-        let headers = head.headers.iter();
-        let kept = headers.filter(|(name, _)| NOT_MODIFIED_HEADERS.contains(name));
-        for (name, value) in kept {
-            response.headers_mut().append(name, value.clone());
-        }
+        *response.headers_mut() = policy::not_modified_headers(&head.headers);
     } else {
         *response.status_mut() = head.status;
         *response.headers_mut() = head.headers.clone();
