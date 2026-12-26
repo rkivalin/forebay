@@ -1,17 +1,17 @@
-use std::{fs, path::Path};
+use std::{fs, net::SocketAddr, path::Path, time::Duration};
 
 use http_body_util::BodyExt;
 use hyper::{
     Method, Request, Response, StatusCode, Version,
     body::Incoming,
     header::{
-        ACCEPT_ENCODING, AGE, CACHE_CONTROL, CONTENT_LENGTH, ETAG, HOST, HeaderMap, HeaderValue,
-        TRANSFER_ENCODING,
+        ACCEPT_ENCODING, AGE, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, ETAG, HOST, HeaderMap,
+        HeaderValue, TRANSFER_ENCODING, UPGRADE,
     },
 };
 use tokio::{
     task::JoinHandle,
-    time::{Instant, pause},
+    time::{Instant, advance, pause, resume},
 };
 
 use crate::{
@@ -19,7 +19,7 @@ use crate::{
     client::{self, Client, part, status_and_text},
     exchange, files, fresh, get, head, headers, in_time, log, no_upstream, object_files,
     origin::{Origin, start_raw},
-    route_to, start_for, whole,
+    passed, route_to, start_for, whole,
 };
 
 /// A request for `/` whose `Accept-Encoding` tells it from that of a fetch.
@@ -77,6 +77,41 @@ fn check_stays(forebay: &Forebay) {
     assert_eq!(objects.len(), 1);
     assert!(fs::read(&objects[0]).unwrap().ends_with(b"stale"));
     assert!(files(&dir.join("tmp")).is_empty());
+}
+
+/// Has forebay keep `count` connections to the origin, and gives their ends.
+async fn keep_connections(forebay: &Forebay, origin: &mut Origin, count: usize) -> Vec<SocketAddr> {
+    let waiting = send_all(forebay, (0..count).map(|_| passed("/passed"))).await;
+    let mut exchanges = Vec::new();
+    for _ in 0..count {
+        exchanges.push(origin.request().await);
+    }
+    let peers = exchanges.iter().map(|exchange| exchange.peer).collect();
+    for exchange in exchanges {
+        exchange.answer(Response::new(whole("")));
+    }
+    for response in waiting {
+        status_and_text(response.await.unwrap()).await;
+    }
+    forebay.has_seen_all().await;
+    peers
+}
+
+/// What `future` gives while the origin closes the connection of every
+/// request, with how many it got.
+async fn while_dropped<F: Future>(origin: &mut Origin, future: F) -> (F::Output, usize) {
+    let mut requests = 0;
+    let output = tokio::select! {
+        output = future => output,
+        _ = async {
+            loop {
+                drop(origin.request().await);
+                requests += 1;
+            }
+        } => unreachable!(),
+    };
+    origin.got_nothing();
+    (output, requests)
 }
 
 #[tokio::test]
@@ -343,9 +378,16 @@ async fn everyone_gets_the_502_when_the_connection_breaks_and_the_object_stays()
     let mut origin = Origin::start().await;
     let forebay = start_with_stale(&mut origin).await;
     let waiting = send_all(&forebay, (0..3).map(|_| get("/"))).await;
-    drop(origin.request().await);
-    for response in waiting {
-        let response = response.await.unwrap();
+    let (responses, requests) = while_dropped(&mut origin, async {
+        let mut responses = Vec::new();
+        for response in waiting {
+            responses.push(response.await.unwrap());
+        }
+        responses
+    })
+    .await;
+    assert_eq!(requests, 2);
+    for response in responses {
         assert_eq!(cache_status(&response), "");
         assert_eq!(
             status_and_text(response).await,
@@ -355,11 +397,145 @@ async fn everyone_gets_the_502_when_the_connection_breaks_and_the_object_stays()
             )
         );
     }
-    origin.got_nothing();
     check_stays(&forebay);
 
     // The next request is not held to the fetch that failed.
     store(&forebay, &mut origin, fresh("new")).await;
+}
+
+#[tokio::test]
+async fn a_fetch_that_the_origin_drops_is_sent_once_more_on_a_new_connection() {
+    for (kept, all_close) in [(0, false), (1, false), (3, false), (3, true)] {
+        let mut origin = Origin::start().await;
+        let forebay = start_with_stale(&mut origin).await;
+        // The one of the stale object is not to be kept.
+        origin.break_connections();
+        forebay.has_seen_all().await;
+        let peers = keep_connections(&forebay, &mut origin, kept).await;
+        let logged = log::lines().len();
+
+        let waiting = send_all(&forebay, (0..3).map(|_| marked(Method::GET))).await;
+        let first = origin.request().await;
+        assert_eq!(peers.contains(&first.peer), kept > 0, "{kept} are kept");
+        let (peer, request) = (first.peer, first.request.clone());
+        if all_close {
+            origin.break_connections();
+        } else {
+            drop(first);
+        }
+        let second = origin.request().await;
+        assert_ne!(second.peer, peer);
+        assert!(
+            !peers.contains(&second.peer),
+            "the second request came on a connection that was kept"
+        );
+        assert_eq!(second.request.method, request.method);
+        assert_eq!(second.request.uri, request.uri);
+        assert_eq!(second.request.headers, request.headers);
+        second.answer(fresh("some text"));
+
+        for (at, response) in waiting.into_iter().enumerate() {
+            let response = response.await.unwrap();
+            let joined = if at > 0 { "; collapsed" } else { "" };
+            let expected = format!("forebay; fwd=stale; fwd-status=200; stored{joined}");
+            assert_eq!(cache_status(&response), expected);
+            assert_eq!(status_and_text(response).await.1, "some text");
+        }
+        let response = forebay.get_after_fetch("/").await;
+        assert_eq!(cache_status(&response), "forebay; hit; ttl=60");
+        assert_eq!(status_and_text(response).await.1, "some text");
+        origin.got_nothing();
+        let lines = log::lines().split_off(logged);
+        let is_of_a_request =
+            |line: &&String| line.contains(r#"path="/" "#) || line.contains(r#"path="*" "#);
+        let others: Vec<_> = lines.iter().filter(|line| !is_of_a_request(line)).collect();
+        assert!(others.is_empty(), "{others:#?}");
+    }
+}
+
+#[tokio::test]
+async fn the_age_counts_from_the_request_that_got_the_response() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut waiting = send_all(&forebay, [get("/")]).await;
+    let first = origin.request().await;
+    forebay.clock.advance(10);
+    drop(first);
+    let second = origin.request().await;
+    forebay.clock.advance(5);
+    second.answer(fresh("some text"));
+    let response = waiting.remove(0).await.unwrap();
+    assert_eq!(response.headers()[AGE], "5");
+    status_and_text(response).await;
+}
+
+#[tokio::test]
+async fn the_second_request_of_a_fetch_has_60_seconds_of_its_own() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with_stale(&mut origin).await;
+    let mut waiting = send_all(&forebay, [get("/")]).await;
+    let first = origin.request().await;
+    pause();
+    advance(Duration::from_secs(40)).await;
+    resume();
+    drop(first);
+    let second = origin.request().await;
+    pause();
+    let start = Instant::now();
+    let response = waiting.remove(0).await.unwrap();
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    let elapsed = start.elapsed().as_secs();
+    assert!((59..62).contains(&elapsed), "it took {elapsed} s");
+    drop(second);
+    origin.got_nothing();
+    check_stays(&forebay);
+}
+
+#[tokio::test]
+async fn a_pass_that_the_origin_drops_is_not_sent_again() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    for kept in [0, 1] {
+        keep_connections(&forebay, &mut origin, kept).await;
+        let mut client = Client::connect(forebay.address()).await;
+        let (response, requests) = while_dropped(&mut origin, client.send(passed("/"))).await;
+        assert_eq!(requests, 1);
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    }
+}
+
+#[tokio::test]
+async fn a_response_that_forebay_refuses_is_not_asked_for_again() {
+    let mut switched = fresh("");
+    *switched.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    let upgrade = HeaderValue::from_static("upgrade");
+    switched.headers_mut().insert(CONNECTION, upgrade);
+    let protocol = HeaderValue::from_static("x");
+    switched.headers_mut().insert(UPGRADE, protocol);
+    let mut coded = fresh("");
+    let coding = HeaderValue::from_static("gzip, chunked");
+    coded.headers_mut().insert(TRANSFER_ENCODING, coding);
+    for (answer, text) in [
+        (switched, "the upstream switched to another protocol\n"),
+        (
+            coded,
+            "the upstream used a transfer coding other than chunked\n",
+        ),
+    ] {
+        let mut origin = Origin::start().await;
+        let forebay = start_for(origin.address()).await;
+        let mut waiting = send_all(&forebay, [get("/")]).await;
+        origin.request().await.answer(answer);
+        let response = tokio::select! {
+            response = waiting.remove(0) => response.unwrap(),
+            second = origin.request() => panic!("the origin got {:?}", second.request),
+        };
+        assert_eq!(
+            status_and_text(response).await,
+            (StatusCode::BAD_GATEWAY, text.to_owned())
+        );
+        origin.got_nothing();
+    }
 }
 
 #[tokio::test]
@@ -452,6 +628,11 @@ async fn a_body_that_breaks_off_breaks_the_connections_and_stores_nothing() {
                 "the body is not whole"
             );
         }
+        tokio::select! {
+            () = forebay.no_fetch_runs() => {}
+            second = origin.request() => panic!("the origin got {:?}", second.request),
+        }
+        origin.got_nothing();
         check_stays(&forebay);
     }
 

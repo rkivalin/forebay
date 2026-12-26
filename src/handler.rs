@@ -497,7 +497,7 @@ fn object_response(reader: Reader, now: SystemTime) -> Response<Content> {
 /// The response to a request that the upstream gave none to.
 fn no_response(why: NoResponse) -> OwnResponse {
     match why {
-        NoResponse::Broken => NO_RESPONSE,
+        NoResponse::NotOpened | NoResponse::Broken => NO_RESPONSE,
         NoResponse::Late => LATE_RESPONSE,
         NoResponse::SwitchedProtocol => SWITCHED_PROTOCOL,
         NoResponse::UnknownCoding => UNKNOWN_UPSTREAM_CODING,

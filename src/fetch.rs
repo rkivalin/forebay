@@ -71,7 +71,9 @@ impl Destination {
 /// Why an upstream gave no response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoResponse {
-    /// The connection did not open, or it broke.
+    /// The connection did not open.
+    NotOpened,
+    /// The connection broke.
     Broken,
     /// The connection did not open in time, or the head did not arrive.
     Late,
@@ -124,6 +126,8 @@ pub enum Fetched {
 #[derive(Clone)]
 pub struct Fetcher {
     client: Client<HttpConnector, RequestBody>,
+    /// Opens a connection for each request, and keeps none.
+    unpooled: Client<HttpConnector, RequestBody>,
     store: Store,
     clock: Clock,
     running: Arc<Running>,
@@ -136,9 +140,13 @@ impl Fetcher {
         connector.set_nodelay(true);
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
+            .build(connector.clone());
+        let unpooled = Client::builder(TokioExecutor::new())
+            .pool_max_idle_per_host(0)
             .build(connector);
         Self {
             client,
+            unpooled,
             store,
             clock,
             running: Arc::default(),
@@ -191,15 +199,9 @@ impl Fetcher {
         })
     }
 
-    async fn fetch(
-        &self,
-        place: Place,
-        request: Request<Option<Incoming>>,
-        to: &Destination,
-        waiters: Waiters,
-    ) {
+    async fn fetch(&self, place: Place, request: Request<()>, to: &Destination, waiters: Waiters) {
         let key = &place.key;
-        let answer = match self.send(request, to).await {
+        let answer = match self.send_fetch(request, to).await {
             Ok(answer) => answer,
             Err(why) => {
                 drop(place);
@@ -280,10 +282,36 @@ impl Fetcher {
         }
     }
 
+    /// Sends the request of a fetch, and once more on a new connection when the
+    /// first one breaks before the head of a response has arrived.
+    async fn send_fetch(
+        &self,
+        request: Request<()>,
+        to: &Destination,
+    ) -> Result<Answer, NoResponse> {
+        let first = request.clone().map(|()| None);
+        match self.send_with(&self.client, first, to).await {
+            Err(NoResponse::Broken) => {
+                let second = request.map(|()| None);
+                self.send_with(&self.unpooled, second, to).await
+            }
+            result => result,
+        }
+    }
+
     /// Sends a request to its upstream, with a body if it has one, and
     /// without the headers of the connection.
     pub async fn send(
         &self,
+        request: Request<Option<Incoming>>,
+        to: &Destination,
+    ) -> Result<Answer, NoResponse> {
+        self.send_with(&self.client, request, to).await
+    }
+
+    async fn send_with(
+        &self,
+        client: &Client<HttpConnector, RequestBody>,
         mut request: Request<Option<Incoming>>,
         to: &Destination,
     ) -> Result<Answer, NoResponse> {
@@ -303,12 +331,13 @@ impl Fetcher {
         let sent = (self.clock)();
         let (moved, last_move) = watch::channel(Instant::now());
         let request = request.map(|incoming| RequestBody { incoming, moved });
-        let mut response = pin!(self.client.request(request));
+        let mut response = pin!(client.request(request));
         let mut response = loop {
             let deadline = *last_move.borrow() + HEAD_TIMEOUT;
             match timeout_at(deadline, &mut response).await {
                 Ok(Ok(response)) => break response,
                 Ok(Err(error)) if is_connect_timeout(&error) => return Err(NoResponse::Late),
+                Ok(Err(error)) if error.is_connect() => return Err(NoResponse::NotOpened),
                 Ok(Err(_)) => return Err(NoResponse::Broken),
                 Err(_) if *last_move.borrow() + HEAD_TIMEOUT > deadline => {}
                 Err(_) => return Err(NoResponse::Late),
@@ -495,8 +524,8 @@ impl HttpBody for UpstreamBody {
 }
 
 /// The request that a fetch sends when `request` starts it.
-fn fetch_request<B>(request: &Request<B>) -> Request<Option<Incoming>> {
-    let mut fetch = Request::new(None);
+fn fetch_request<B>(request: &Request<B>) -> Request<()> {
+    let mut fetch = Request::new(());
     *fetch.uri_mut() = request.uri().clone();
     *fetch.headers_mut() = request.headers().clone();
     let headers = fetch.headers_mut();

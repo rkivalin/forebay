@@ -9,7 +9,7 @@ use tokio::{
 
 use crate::{
     client::{Client, part, status_and_text},
-    in_parts,
+    get, in_parts,
     origin::Origin,
     passed, start_for, whole,
 };
@@ -48,10 +48,15 @@ async fn a_connection_that_does_not_open_is_a_504_after_5_seconds() {
     let forebay = start_for(address).await;
     let mut client = Client::connect(forebay.address()).await;
     pause();
-    let start = Instant::now();
-    let response = bounded(client.send(passed("/"))).await;
-    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-    assert_elapsed(start, 5);
+    for request in [passed("/"), get("/")] {
+        let start = Instant::now();
+        let response = bounded(client.send(request)).await;
+        assert_eq!(
+            status_and_text(response).await.0,
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        assert_elapsed(start, 5);
+    }
 }
 
 #[tokio::test]
