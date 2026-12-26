@@ -1,6 +1,39 @@
 //! The rules of RFC 9111 as functions: no I/O, and the time is an argument.
 
-use hyper::{HeaderMap, Method, Uri, header};
+use std::{
+    borrow::Cow,
+    time::{Duration, SystemTime},
+};
+
+use hyper::{
+    HeaderMap, Method, StatusCode, Uri,
+    header::{self, HeaderName},
+};
+
+/// The statuses of the responses that may be stored.
+const STORED_STATUSES: [StatusCode; 5] = [
+    StatusCode::OK,
+    StatusCode::MOVED_PERMANENTLY,
+    StatusCode::PERMANENT_REDIRECT,
+    StatusCode::NOT_FOUND,
+    StatusCode::GONE,
+];
+
+/// The directives that forbid a stale response.
+const NEVER_STALE: [&str; 4] = [
+    "must-revalidate",
+    "proxy-revalidate",
+    "s-maxage",
+    "no-cache",
+];
+
+/// The largest number of seconds that a header may give. A larger one
+/// counts as this one.
+const MAX_SECONDS: u64 = 1 << 31;
+
+/// How long an object with a validator is kept once it may not be served
+/// without a revalidation.
+const KEEP_FOR_REVALIDATION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// What a request must share with an object to be answered by it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -20,6 +53,33 @@ impl Key {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// When an object was born, and until when it may be used in which way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Times {
+    /// When the origin made it, as far as its headers tell.
+    pub born: SystemTime,
+    /// Until then it is served as it is.
+    pub fresh: SystemTime,
+    /// Until then it is served stale and revalidated in the background.
+    pub while_revalidate: SystemTime,
+    /// Until then it is served stale when a fetch fails.
+    pub if_error: SystemTime,
+    /// Until then its file stays.
+    pub keep: SystemTime,
+}
+
+impl Times {
+    /// The age at `now` in whole seconds, as the `Age` header has it.
+    pub fn age(&self, now: SystemTime) -> u64 {
+        since(self.born, now).as_secs()
+    }
+
+    /// Whether it is served at `now` as it is.
+    pub fn is_fresh(&self, now: SystemTime) -> bool {
+        now < self.fresh
     }
 }
 
@@ -74,8 +134,262 @@ fn has_body(headers: &HeaderMap) -> bool {
             .any(|length| length != "0")
 }
 
+/// What happens to a response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponseDecision {
+    Stored(Times),
+    NotStored(NotStoredReason),
+}
+
+/// Why a response is not stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotStoredReason {
+    /// Responses with its status are not stored.
+    Status,
+    /// Its `Cache-Control` has `no-store`.
+    NoStore,
+    /// Its `Cache-Control` has `private`.
+    Private,
+    /// It has a `Set-Cookie`.
+    SetCookie,
+    /// It has a `Content-Encoding`.
+    ContentEncoding,
+    /// Its `Vary` names something other than `Accept-Encoding`.
+    Vary,
+    /// It does not say how long it is fresh.
+    NoLifetime,
+    /// It is stale, may not be served stale and has no validator.
+    NotReusable,
+}
+
+/// Says whether the response to a fetch is stored, and with which times.
+///
+/// `sent` is when the request of the fetch was sent, and `arrived` when the
+/// head of the response came.
+pub fn decide_response(
+    sent: SystemTime,
+    arrived: SystemTime,
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> ResponseDecision {
+    match times(sent, arrived, status, headers) {
+        Ok(times) => ResponseDecision::Stored(times),
+        Err(reason) => ResponseDecision::NotStored(reason),
+    }
+}
+
+fn times(
+    sent: SystemTime,
+    arrived: SystemTime,
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> Result<Times, NotStoredReason> {
+    let cache_control = CacheControl::of(headers);
+    if !STORED_STATUSES.contains(&status) {
+        return Err(NotStoredReason::Status);
+    }
+    if cache_control.has("no-store") {
+        return Err(NotStoredReason::NoStore);
+    }
+    if cache_control.has("private") {
+        return Err(NotStoredReason::Private);
+    }
+    if headers.contains_key(header::SET_COOKIE) {
+        return Err(NotStoredReason::SetCookie);
+    }
+    if headers.contains_key(header::CONTENT_ENCODING) {
+        return Err(NotStoredReason::ContentEncoding);
+    }
+    if !members(headers, header::VARY)
+        .all(|name| name.eq_ignore_ascii_case(header::ACCEPT_ENCODING.as_ref()))
+    {
+        return Err(NotStoredReason::Vary);
+    }
+
+    let date = http_date(headers, header::DATE).unwrap_or(arrived);
+    let lifetime = lifetime(&cache_control, headers, date).ok_or(NotStoredReason::NoLifetime)?;
+    let born = arrived - age_at_arrival(sent, arrived, date, headers);
+    let fresh = born + lifetime;
+    let never_stale = NEVER_STALE.iter().any(|name| cache_control.has(name));
+    let stale_until = |name| match cache_control.argument(name) {
+        Some(span) if !never_stale => fresh + seconds(span),
+        _ => fresh,
+    };
+    let while_revalidate = stale_until("stale-while-revalidate");
+    let if_error = stale_until("stale-if-error");
+
+    let last_use = while_revalidate.max(if_error);
+    let has_validator =
+        headers.contains_key(header::ETAG) || headers.contains_key(header::LAST_MODIFIED);
+    if last_use <= arrived && !has_validator {
+        return Err(NotStoredReason::NotReusable);
+    }
+    let keep = if has_validator {
+        last_use + KEEP_FOR_REVALIDATION
+    } else {
+        last_use
+    };
+    Ok(Times {
+        born,
+        fresh,
+        while_revalidate,
+        if_error,
+        keep,
+    })
+}
+
+/// How long a response is fresh from when it was born, or `None` when it
+/// does not say.
+fn lifetime(
+    cache_control: &CacheControl,
+    headers: &HeaderMap,
+    date: SystemTime,
+) -> Option<Duration> {
+    if cache_control.has("no-cache") {
+        return Some(Duration::ZERO);
+    }
+    let max_age = cache_control
+        .argument("s-maxage")
+        .or_else(|| cache_control.argument("max-age"));
+    if let Some(max_age) = max_age {
+        return Some(seconds(max_age));
+    }
+    headers.contains_key(header::EXPIRES).then(|| {
+        http_date(headers, header::EXPIRES)
+            .map(|expires| since(date, expires))
+            .unwrap_or_default()
+    })
+}
+
+/// The age of a response when it arrives, by RFC 9111 §4.2.3.
+fn age_at_arrival(
+    sent: SystemTime,
+    arrived: SystemTime,
+    date: SystemTime,
+    headers: &HeaderMap,
+) -> Duration {
+    let apparent = since(date, arrived);
+    let age = members(headers, header::AGE).next().map(seconds);
+    let corrected = age.unwrap_or_default() + since(sent, arrived);
+    apparent.max(corrected)
+}
+
+/// The time from `start` to `end`, or zero when `end` is before `start`.
+fn since(start: SystemTime, end: SystemTime) -> Duration {
+    end.duration_since(start).unwrap_or_default()
+}
+
+/// The directives of all `Cache-Control` headers, each with its argument.
+/// The argument is empty when there is none.
+struct CacheControl<'a>(Vec<(&'a [u8], Cow<'a, [u8]>)>);
+
+impl<'a> CacheControl<'a> {
+    fn of(headers: &'a HeaderMap) -> Self {
+        let directives = members(headers, header::CACHE_CONTROL).map(|member| {
+            let end = member.iter().position(|&b| !is_token_byte(b));
+            let (name, rest) = member.split_at(end.unwrap_or(member.len()));
+            (name, unquoted(rest.strip_prefix(b"=").unwrap_or(rest)))
+        });
+        Self(directives.collect())
+    }
+
+    /// The argument of the first directive with this name.
+    fn argument(&self, name: &str) -> Option<&[u8]> {
+        self.0
+            .iter()
+            .find(|(found, _)| found.eq_ignore_ascii_case(name.as_bytes()))
+            .map(|(_, argument)| argument.as_ref())
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.argument(name).is_some()
+    }
+}
+
+/// The members of a header that is a list, from all its lines.
+fn members(headers: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &[u8]> {
+    headers
+        .get_all(name)
+        .iter()
+        .flat_map(|line| split_list(line.as_bytes()))
+        .map(<[u8]>::trim_ascii)
+        .filter(|member| !member.is_empty())
+}
+
+/// Splits a line at the commas outside its quoted strings. A line with a
+/// quote that nothing closes is split at every comma.
+fn split_list(line: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let end = line.iter().fold(Place::Token, |place, &b| place.after(b));
+    let is_closed = end == Place::Token;
+    let mut place = Place::Token;
+    line.split(move |&b| {
+        place = place.after(b);
+        b == b',' && (place == Place::Token || !is_closed)
+    })
+}
+
+/// Where in a list a byte is.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Token,
+    Quoted,
+    Escaped,
+}
+
+impl Place {
+    fn after(self, byte: u8) -> Self {
+        match (self, byte) {
+            (Self::Token, b'"') | (Self::Escaped, _) => Self::Quoted,
+            (Self::Quoted, b'"') => Self::Token,
+            (Self::Quoted, b'\\') => Self::Escaped,
+            _ => self,
+        }
+    }
+}
+
+/// What a quoted string holds. Anything else is given as it is.
+fn unquoted(argument: &[u8]) -> Cow<'_, [u8]> {
+    let Some(quoted) = argument
+        .strip_prefix(b"\"")
+        .and_then(|rest| rest.strip_suffix(b"\""))
+    else {
+        return argument.into();
+    };
+    let mut is_escape = false;
+    quoted
+        .iter()
+        .copied()
+        .filter(|&b| {
+            is_escape = b == b'\\' && !is_escape;
+            !is_escape
+        })
+        .collect()
+}
+
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
+/// A number of seconds, or zero when `digits` has anything but digits.
+fn seconds(digits: &[u8]) -> Duration {
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return Duration::ZERO;
+    }
+    let number = digits.iter().fold(0, |number, digit| {
+        (number * 10 + u64::from(digit - b'0')).min(MAX_SECONDS)
+    });
+    Duration::from_secs(number)
+}
+
+/// The date that a header holds, or `None` when it holds none.
+fn http_date(headers: &HeaderMap, name: HeaderName) -> Option<SystemTime> {
+    httpdate::parse_http_date(headers.get(name)?.to_str().ok()?).ok()
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::UNIX_EPOCH;
+
     use hyper::header::{HeaderName, HeaderValue};
 
     use super::*;
@@ -197,5 +511,594 @@ mod tests {
                 "{method} {lines:?}"
             );
         }
+    }
+
+    const DAY: i64 = 24 * 60 * 60;
+    const MAX: i64 = 1 << 31;
+
+    /// The time that many seconds after Tue, 14 Nov 2023 22:13:20 GMT, which
+    /// is when the head of a response arrives.
+    fn at(seconds: i64) -> SystemTime {
+        let arrived = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let distance = Duration::from_secs(seconds.unsigned_abs());
+        if seconds < 0 {
+            arrived - distance
+        } else {
+            arrived + distance
+        }
+    }
+
+    /// Times from their distances to `at(0)` in seconds.
+    fn times([born, fresh, while_revalidate, if_error, keep]: [i64; 5]) -> Times {
+        Times {
+            born: at(born),
+            fresh: at(fresh),
+            while_revalidate: at(while_revalidate),
+            if_error: at(if_error),
+            keep: at(keep),
+        }
+    }
+
+    /// Decides on a 200 that arrived in no time.
+    fn decide(lines: &[&'static str]) -> ResponseDecision {
+        decide_response(at(0), at(0), StatusCode::OK, &headers(lines))
+    }
+
+    #[track_caller]
+    fn check_stored(cases: &[(&[&'static str], [i64; 5])]) {
+        for &(lines, expected) in cases {
+            let expected = ResponseDecision::Stored(times(expected));
+            assert_eq!(decide(lines), expected, "{lines:?}");
+        }
+    }
+
+    #[track_caller]
+    fn check_not_stored(cases: &[(&[&'static str], NotStoredReason)]) {
+        for &(lines, reason) in cases {
+            let expected = ResponseDecision::NotStored(reason);
+            assert_eq!(decide(lines), expected, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn an_age_is_in_whole_seconds_and_never_below_zero() {
+        let times = times([0, 60, 60, 60, 60]);
+        let cases = [
+            (at(-10), 0),
+            (at(0), 0),
+            (at(0) + Duration::from_millis(1999), 1),
+            (at(2), 2),
+            (at(31 * DAY), 31 * DAY as u64),
+        ];
+        for (now, age) in cases {
+            assert_eq!(times.age(now), age, "{now:?}");
+        }
+    }
+
+    #[test]
+    fn an_object_is_fresh_before_its_fresh_time() {
+        let times = times([0, 60, 120, 180, 240]);
+        let cases = [
+            (at(-1), true),
+            (at(0), true),
+            (at(60) - Duration::from_millis(1), true),
+            (at(60), false),
+            (at(61), false),
+        ];
+        for (now, is_fresh) in cases {
+            assert_eq!(times.is_fresh(now), is_fresh, "{now:?}");
+        }
+    }
+
+    #[test]
+    fn a_response_is_stored_by_its_status() {
+        let headers = headers(&["cache-control: max-age=60"]);
+        for code in 100..600 {
+            let status = StatusCode::from_u16(code).unwrap();
+            let expected = if [200, 301, 308, 404, 410].contains(&code) {
+                ResponseDecision::Stored(times([0, 60, 60, 60, 60]))
+            } else {
+                ResponseDecision::NotStored(NotStoredReason::Status)
+            };
+            let decision = decide_response(at(0), at(0), status, &headers);
+            assert_eq!(decision, expected, "{status}");
+        }
+    }
+
+    #[test]
+    fn the_headers_keep_a_response_out() {
+        use NotStoredReason::*;
+        check_not_stored(&[
+            (&["cache-control: max-age=60, no-store"], NoStore),
+            (&["cache-control: max-age=60, No-Store"], NoStore),
+            (&["cache-control: no-store=x, max-age=60"], NoStore),
+            (
+                &["cache-control: max-age=60", "cache-control: no-store"],
+                NoStore,
+            ),
+            (
+                &["cache-control: max-age=60, must-understand, no-store"],
+                NoStore,
+            ),
+            (&["cache-control: private, max-age=60"], Private),
+            (&["cache-control: PRIVATE, max-age=60"], Private),
+            (&["cache-control: private=\"x-user\", max-age=60"], Private),
+            (&["cache-control: private =x, max-age=60"], Private),
+            (&["cache-control: max-age=60", "set-cookie: a=b"], SetCookie),
+            (&["cache-control: max-age=60", "set-cookie:"], SetCookie),
+            (
+                &["cache-control: max-age=60", "content-encoding: gzip"],
+                ContentEncoding,
+            ),
+            (
+                &["cache-control: max-age=60", "content-encoding: identity"],
+                ContentEncoding,
+            ),
+            (&["cache-control: max-age=60", "vary: *"], Vary),
+            (&["cache-control: max-age=60", "vary: Cookie"], Vary),
+            (
+                &["cache-control: max-age=60", "vary: Accept-Encoding, Cookie"],
+                Vary,
+            ),
+            (
+                &[
+                    "cache-control: max-age=60",
+                    "vary: Accept-Encoding",
+                    "vary: Cookie",
+                ],
+                Vary,
+            ),
+            (
+                &["cache-control: max-age=60", "vary: Accept-Encoding, *"],
+                Vary,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_vary_on_accept_encoding_alone_is_stored() {
+        let times = [0, 60, 60, 60, 60];
+        check_stored(&[
+            (
+                &["cache-control: max-age=60", "vary: Accept-Encoding"],
+                times,
+            ),
+            (
+                &["cache-control: max-age=60", "vary: accept-encoding"],
+                times,
+            ),
+            (
+                &[
+                    "cache-control: max-age=60",
+                    "vary: Accept-Encoding, ACCEPT-ENCODING",
+                ],
+                times,
+            ),
+            (
+                &["cache-control: max-age=60", "vary: ,Accept-Encoding,"],
+                times,
+            ),
+            (&["cache-control: max-age=60", "vary:"], times),
+        ]);
+    }
+
+    #[test]
+    fn a_response_without_a_lifetime_is_not_stored() {
+        use NotStoredReason::NoLifetime;
+        check_not_stored(&[
+            (&[], NoLifetime),
+            (
+                &[
+                    "etag: \"a\"",
+                    "last-modified: Tue, 14 Nov 2023 00:00:00 GMT",
+                ],
+                NoLifetime,
+            ),
+            (
+                &["cache-control: public, stale-if-error=60", "etag: \"a\""],
+                NoLifetime,
+            ),
+            (
+                &["cache-control: must-revalidate", "etag: \"a\""],
+                NoLifetime,
+            ),
+            (&["cache-control: x-max-age=60"], NoLifetime),
+            (&["cache-control: x=\"a, max-age=60, b\""], NoLifetime),
+            (&["cache-control: x=\"a\\\", max-age=60, b\""], NoLifetime),
+            (&["pragma: no-cache", "etag: \"a\""], NoLifetime),
+        ]);
+    }
+
+    #[test]
+    fn a_response_that_could_not_be_used_again_is_not_stored() {
+        use NotStoredReason::NotReusable;
+        check_not_stored(&[
+            (&["cache-control: max-age=0"], NotReusable),
+            (&["cache-control: no-cache"], NotReusable),
+            (&["cache-control: no-cache, max-age=60"], NotReusable),
+            (&["cache-control: max-age=60", "age: 60"], NotReusable),
+            (
+                &[
+                    "cache-control: max-age=60, stale-while-revalidate=10",
+                    "age: 70",
+                ],
+                NotReusable,
+            ),
+            (
+                &["cache-control: max-age=60, stale-if-error=10", "age: 70"],
+                NotReusable,
+            ),
+            (
+                &["cache-control: max-age=0, stale-if-error=60, must-revalidate"],
+                NotReusable,
+            ),
+            (&["expires: 0"], NotReusable),
+        ]);
+        check_stored(&[
+            (&["cache-control: max-age=60", "age: 59"], [-59, 1, 1, 1, 1]),
+            (
+                &[
+                    "cache-control: max-age=60, stale-while-revalidate=11",
+                    "age: 70",
+                ],
+                [-70, -10, 1, -10, 1],
+            ),
+            (
+                &["cache-control: max-age=60, stale-if-error=11", "age: 70"],
+                [-70, -10, -10, 1, 1],
+            ),
+            (
+                &["cache-control: no-cache", "etag: \"a\""],
+                [0, 0, 0, 0, 7 * DAY],
+            ),
+            (&["cache-control: no-cache", "etag:"], [0, 0, 0, 0, 7 * DAY]),
+            (
+                &["cache-control: no-cache", "last-modified: x"],
+                [0, 0, 0, 0, 7 * DAY],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_lifetime_is_s_maxage_then_max_age_then_expires() {
+        let tomorrow = "expires: Wed, 15 Nov 2023 22:13:20 GMT";
+        let etag = "etag: \"a\"";
+        check_stored(&[
+            (
+                &["cache-control: max-age=60, s-maxage=30", tomorrow],
+                [0, 30, 30, 30, 30],
+            ),
+            (
+                &["cache-control: s-maxage=90, max-age=60"],
+                [0, 90, 90, 90, 90],
+            ),
+            (
+                &["cache-control: max-age=60", tomorrow],
+                [0, 60, 60, 60, 60],
+            ),
+            (&[tomorrow], [0, DAY, DAY, DAY, DAY]),
+            (
+                &["cache-control: public", tomorrow],
+                [0, DAY, DAY, DAY, DAY],
+            ),
+            (
+                &["cache-control: s-maxage=x, max-age=60", tomorrow, etag],
+                [0, 0, 0, 0, 7 * DAY],
+            ),
+            (
+                &["cache-control: max-age=x", tomorrow, etag],
+                [0, 0, 0, 0, 7 * DAY],
+            ),
+            (
+                &["cache-control: no-cache, s-maxage=30", tomorrow, etag],
+                [0, 0, 0, 0, 7 * DAY],
+            ),
+            (
+                &["cache-control: max-age=60, no-cache", etag],
+                [0, 0, 0, 0, 7 * DAY],
+            ),
+            (
+                &["cache-control: max-age=60, no-cache=\"x-user\"", etag],
+                [0, 0, 0, 0, 7 * DAY],
+            ),
+            (
+                &["cache-control: no-cache", "age: 10", etag],
+                [-10, -10, -10, -10, 7 * DAY - 10],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn an_expires_counts_from_the_date() {
+        let etag = "etag: \"a\"";
+        let stale = [0, 0, 0, 0, 7 * DAY];
+        check_stored(&[
+            (
+                &[
+                    "date: Tue, 14 Nov 2023 22:13:10 GMT",
+                    "expires: Tue, 14 Nov 2023 22:14:10 GMT",
+                ],
+                [-10, 50, 50, 50, 50],
+            ),
+            (
+                &[
+                    "date: Tue, 14 Nov 2023 22:14:20 GMT",
+                    "expires: Tue, 14 Nov 2023 22:14:50 GMT",
+                ],
+                [0, 30, 30, 30, 30],
+            ),
+            (
+                &["date: yesterday", "expires: Tue, 14 Nov 2023 22:14:20 GMT"],
+                [0, 60, 60, 60, 60],
+            ),
+            (&["expires: Tue, 14 Nov 2023 22:13:19 GMT", etag], stale),
+            (&["expires: Thu, 01 Jan 1970 00:00:00 GMT", etag], stale),
+            (&["expires: 0", etag], stale),
+            (&["expires: -1", etag], stale),
+            (&["expires:", etag], stale),
+            (
+                &["expires: 0", "expires: Tue, 14 Nov 2023 22:14:20 GMT", etag],
+                stale,
+            ),
+            (
+                &["expires: Fri, 31 Dec 9999 23:59:59 GMT"],
+                [
+                    0,
+                    251_702_300_799,
+                    251_702_300_799,
+                    251_702_300_799,
+                    251_702_300_799,
+                ],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_date_has_three_forms() {
+        let expected = [-10, 60, 60, 60, 60];
+        check_stored(&[
+            (
+                &[
+                    "date: Tue, 14 Nov 2023 22:13:10 GMT",
+                    "expires: Tue, 14 Nov 2023 22:14:20 GMT",
+                ],
+                expected,
+            ),
+            (
+                &[
+                    "date: Tuesday, 14-Nov-23 22:13:10 GMT",
+                    "expires: Tuesday, 14-Nov-23 22:14:20 GMT",
+                ],
+                expected,
+            ),
+            (
+                &[
+                    "date: Tue Nov 14 22:13:10 2023",
+                    "expires: Tue Nov 14 22:14:20 2023",
+                ],
+                expected,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_response_is_born_before_it_arrives_by_its_age() {
+        let max_age = "cache-control: max-age=100";
+        let ten_ago = "date: Tue, 14 Nov 2023 22:13:10 GMT";
+        check_stored(&[
+            (&[max_age], [0, 100, 100, 100, 100]),
+            (&[max_age, ten_ago], [-10, 90, 90, 90, 90]),
+            (
+                &[max_age, "date: Tue, 14 Nov 2023 22:13:30 GMT"],
+                [0, 100, 100, 100, 100],
+            ),
+            (&[max_age, "date: ten seconds ago"], [0, 100, 100, 100, 100]),
+            (&[max_age, "age: 20"], [-20, 80, 80, 80, 80]),
+            (&[max_age, "age: 20", ten_ago], [-20, 80, 80, 80, 80]),
+            (&[max_age, "age: 5", ten_ago], [-10, 90, 90, 90, 90]),
+            (&[max_age, "age: old"], [0, 100, 100, 100, 100]),
+            (&[max_age, "age: -20"], [0, 100, 100, 100, 100]),
+            (&[max_age, "age: 20, 30"], [-20, 80, 80, 80, 80]),
+            (&[max_age, "age: 20", "age: 30"], [-20, 80, 80, 80, 80]),
+            (
+                &[max_age, "age: 99999999999999999999", "etag: \"a\""],
+                [-MAX, 100 - MAX, 100 - MAX, 100 - MAX, 100 - MAX + 7 * DAY],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn the_time_that_a_response_took_adds_to_its_age_header() {
+        let ten_ago = "date: Tue, 14 Nov 2023 22:13:10 GMT";
+        let cases: &[(i64, &[&str], i64)] = &[
+            (-5, &[], -5),
+            (-5, &["age: 20"], -25),
+            (-5, &["age: 4", ten_ago], -10),
+            (-5, &["age: 6", ten_ago], -11),
+            (5, &["age: 20"], -20),
+        ];
+        for &(sent, lines, born) in cases {
+            let mut headers = headers(lines);
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("max-age=100"),
+            );
+            let decision = decide_response(at(sent), at(0), StatusCode::OK, &headers);
+            let fresh = born + 100;
+            let expected = ResponseDecision::Stored(times([born, fresh, fresh, fresh, fresh]));
+            assert_eq!(decision, expected, "sent at {sent}, {lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_stale_object_is_served_only_where_the_origin_said_so() {
+        let etag = "etag: \"a\"";
+        check_stored(&[
+            (&["cache-control: max-age=60"], [0, 60, 60, 60, 60]),
+            (
+                &["cache-control: max-age=60", etag],
+                [0, 60, 60, 60, 60 + 7 * DAY],
+            ),
+            (
+                &["cache-control: max-age=60, stale-while-revalidate=10"],
+                [0, 60, 70, 60, 70],
+            ),
+            (
+                &["cache-control: max-age=60, stale-if-error=20"],
+                [0, 60, 60, 80, 80],
+            ),
+            (
+                &["cache-control: max-age=60, stale-while-revalidate=30, stale-if-error=20"],
+                [0, 60, 90, 80, 90],
+            ),
+            (
+                &[
+                    "cache-control: max-age=60, stale-while-revalidate=10, stale-if-error=20",
+                    etag,
+                ],
+                [0, 60, 70, 80, 80 + 7 * DAY],
+            ),
+            (
+                &["cache-control: max-age=0, stale-while-revalidate=10"],
+                [0, 0, 10, 0, 10],
+            ),
+            (
+                &[
+                    "cache-control: stale-while-revalidate=10",
+                    "expires: Tue, 14 Nov 2023 22:14:20 GMT",
+                ],
+                [0, 60, 70, 60, 70],
+            ),
+            (
+                &["cache-control: max-age=60, stale-while-revalidate=x, stale-if-error"],
+                [0, 60, 60, 60, 60],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_directive_forbids_a_stale_response() {
+        let stale = "cache-control: stale-while-revalidate=10, stale-if-error=20";
+        let etag = "etag: \"a\"";
+        let fresh = [0, 60, 60, 60, 60];
+        check_stored(&[
+            (&[stale, "cache-control: max-age=60"], [0, 60, 70, 80, 80]),
+            (
+                &[stale, "cache-control: max-age=60, must-revalidate"],
+                fresh,
+            ),
+            (
+                &[stale, "cache-control: max-age=60, Must-Revalidate"],
+                fresh,
+            ),
+            (
+                &[stale, "cache-control: max-age=60, proxy-revalidate"],
+                fresh,
+            ),
+            (&[stale, "cache-control: s-maxage=60"], fresh),
+            (
+                &[stale, "cache-control: s-maxage=x", etag],
+                [0, 0, 0, 0, 7 * DAY],
+            ),
+            (
+                &[stale, "cache-control: no-cache", etag],
+                [0, 0, 0, 0, 7 * DAY],
+            ),
+            (
+                &[stale, "cache-control: no-cache=\"x-user\"", etag],
+                [0, 0, 0, 0, 7 * DAY],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_number_of_seconds_is_digits_only() {
+        let zero = [0, 0, 0, 0, 7 * DAY];
+        let etag = "etag: \"a\"";
+        check_stored(&[
+            (&["cache-control: max-age=060"], [0, 60, 60, 60, 60]),
+            (
+                &["cache-control: max-age=2147483647"],
+                [0, MAX - 1, MAX - 1, MAX - 1, MAX - 1],
+            ),
+            (
+                &["cache-control: max-age=2147483648"],
+                [0, MAX, MAX, MAX, MAX],
+            ),
+            (
+                &["cache-control: max-age=2147483649"],
+                [0, MAX, MAX, MAX, MAX],
+            ),
+            (
+                &["cache-control: max-age=99999999999999999999"],
+                [0, MAX, MAX, MAX, MAX],
+            ),
+            (
+                &["cache-control: max-age=60, stale-while-revalidate=99999999999999999999"],
+                [0, 60, 60 + MAX, 60, 60 + MAX],
+            ),
+            (&["cache-control: max-age", etag], zero),
+            (&["cache-control: max-age=", etag], zero),
+            (&["cache-control: max-age=\"\"", etag], zero),
+            (&["cache-control: max-age=-60", etag], zero),
+            (&["cache-control: max-age=+60", etag], zero),
+            (&["cache-control: max-age=60.5", etag], zero),
+            (&["cache-control: max-age=60s", etag], zero),
+            (&["cache-control: max-age= 60", etag], zero),
+            (&["cache-control: max-age =60", etag], zero),
+        ]);
+    }
+
+    #[test]
+    fn the_directives_are_one_list() {
+        let expected = [0, 60, 70, 60, 70];
+        let etag = "etag: \"a\"";
+        check_stored(&[
+            (
+                &["cache-control: MAX-AGE=60,Stale-While-Revalidate=10"],
+                expected,
+            ),
+            (
+                &["cache-control: , max-age=60 ,, stale-while-revalidate=10,"],
+                expected,
+            ),
+            (
+                &[
+                    "cache-control: stale-while-revalidate=10",
+                    "cache-control: max-age=60",
+                ],
+                expected,
+            ),
+            (
+                &["cache-control: max-age=\"60\", stale-while-revalidate=\"\\10\""],
+                expected,
+            ),
+            (
+                &[
+                    "cache-control: x=\"a, no-store, \\\", private\", max-age=60",
+                    "cache-control: stale-while-revalidate=10",
+                ],
+                expected,
+            ),
+            (
+                &["cache-control: max-age=60, max-age=90, stale-while-revalidate=10"],
+                expected,
+            ),
+            (
+                &[
+                    "cache-control: max-age=60, stale-while-revalidate=10",
+                    "cache-control: max-age=90, stale-while-revalidate=20",
+                ],
+                expected,
+            ),
+            (
+                &["cache-control: max-age=x, max-age=60", etag],
+                [0, 0, 0, 0, 7 * DAY],
+            ),
+        ]);
+        check_not_stored(&[(
+            &["cache-control: max-age=60, x=\"a, no-store"],
+            NotStoredReason::NoStore,
+        )]);
     }
 }

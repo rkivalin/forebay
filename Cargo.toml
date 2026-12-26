@@ -10,6 +10,7 @@ repository = "https://github.com/rkivalin/forebay"
 [dependencies]
 clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 http-body-util = "0.1.5"
+httpdate = "1.0.4"
 hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["client-legacy", "http1", "server-graceful", "tokio"] }
 serde = { version = "1.0.230", features = ["derive"] }
