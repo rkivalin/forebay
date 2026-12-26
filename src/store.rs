@@ -132,7 +132,9 @@ impl Store {
     /// blocks for it.
     ///
     /// Readers go on to read. A new writer, one that ends and a removal get
-    /// an error from then on, and nothing is made in the directory.
+    /// an error from then on, and nothing is made in the directory. A
+    /// [`read`](Self::read) still gives an object whose file is there, which
+    /// may be one of the next store, and an error for one whose file is gone.
     pub async fn close(&self) {
         let files = self.files.clone();
         let closed = blocking(move || {
@@ -1688,7 +1690,9 @@ mod tests {
     async fn a_store_that_is_closed_leaves_the_directory_to_the_next() {
         let dir = TempDir::new().unwrap();
         let closed = open(&dir);
-        put(&closed, &key("/"), head(), &[b"old"]).await;
+        for key in [key("/"), key("/gone")] {
+            put(&closed, &key, head(), &[b"old"]).await;
+        }
         let old = closed.read(&key("/"), *NOW).await.unwrap().unwrap();
         let mut writers = Vec::new();
         // The directory of the second is not there yet.
@@ -1702,11 +1706,14 @@ mod tests {
 
         let store = open(&dir);
         put(&store, &key("/"), head(), &[b"new"]).await;
+        store.remove(&key("/gone")).await.unwrap();
         let before = tree(dir.path());
+        let read = closed.read(&key("/gone"), *NOW).await;
         let write = closed.write(&key("/"), head()).await;
         let mut errors = vec![
             closed.remove(&key("/")).await.unwrap_err(),
             write.err().expect("a closed store starts no writer"),
+            read.err().expect("the file is gone"),
         ];
         for writer in writers {
             errors.push(writer.end(*NOW).await.unwrap_err());
@@ -1715,6 +1722,7 @@ mod tests {
             assert_eq!(error.to_string(), "the store is closed");
         }
         assert_eq!(tree(dir.path()), before);
+        assert_eq!(stored(&closed, &key("/")).await.unwrap(), b"new");
         drop(closed);
         assert_taken(dir.path());
         assert_eq!(stored(&store, &key("/")).await.unwrap(), b"new");
