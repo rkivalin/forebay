@@ -55,6 +55,14 @@ type OwnResponse = (StatusCode, &'static str);
 
 const NO_ROUTE: OwnResponse = (StatusCode::NOT_FOUND, "no route takes this request\n");
 const NO_TUNNEL: OwnResponse = (StatusCode::NOT_IMPLEMENTED, "forebay opens no tunnel\n");
+const UNKNOWN_CODING: OwnResponse = (
+    StatusCode::NOT_IMPLEMENTED,
+    "forebay knows no transfer coding but chunked\n",
+);
+const UNKNOWN_UPSTREAM_CODING: OwnResponse = (
+    StatusCode::BAD_GATEWAY,
+    "the upstream used a transfer coding other than chunked\n",
+);
 const NO_RESPONSE: OwnResponse = (StatusCode::BAD_GATEWAY, "the upstream gave no response\n");
 const LATE_RESPONSE: OwnResponse = (
     StatusCode::GATEWAY_TIMEOUT,
@@ -120,6 +128,9 @@ impl Handler {
         host: Option<String>,
         upstream: &Authority,
     ) -> Result<Response<Incoming>, OwnResponse> {
+        if has_unknown_coding(request.headers()) {
+            return Err(UNKNOWN_CODING);
+        }
         if request.uri().authority().is_some()
             && let Some(host) = host.and_then(|host| HeaderValue::try_from(host).ok())
         {
@@ -152,6 +163,9 @@ impl Handler {
                 Err(_) => return Err(LATE_RESPONSE),
             }
         };
+        if has_unknown_coding(response.headers()) {
+            return Err(UNKNOWN_UPSTREAM_CODING);
+        }
         *response.version_mut() = Version::HTTP_11;
         remove_connection_headers(response.headers_mut());
         Ok(response)
@@ -305,6 +319,21 @@ fn is_connect_timeout(error: &legacy::Error) -> bool {
         && iter::successors(error.source(), |&error| error.source())
             .filter_map(|error| error.downcast_ref::<io::Error>())
             .any(|error| error.kind() == io::ErrorKind::TimedOut)
+}
+
+/// Whether the body has a transfer coding that hyper leaves in it, which is
+/// each one but a single `chunked`.
+fn has_unknown_coding(headers: &HeaderMap) -> bool {
+    let mut codings = headers
+        .get_all(header::TRANSFER_ENCODING)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|&b| b == b','))
+        .map(<[u8]>::trim_ascii)
+        .filter(|coding| !coding.is_empty());
+    codings
+        .next()
+        .is_some_and(|coding| !coding.eq_ignore_ascii_case(b"chunked"))
+        || codings.next().is_some()
 }
 
 fn remove_connection_headers(headers: &mut HeaderMap) {

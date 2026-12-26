@@ -6,7 +6,7 @@ use tokio::net::TcpSocket;
 use crate::{
     client::{Client, part, status_and_text},
     get, headers, in_parts,
-    origin::Origin,
+    origin::{Origin, start_raw},
     start, start_for, whole,
 };
 
@@ -343,4 +343,65 @@ async fn a_connection_that_breaks_before_the_head_is_a_502() {
         drop(origin.request().await);
     });
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn a_request_with_an_unknown_transfer_coding_is_a_501() {
+    let forebay = start_for(Origin::start().await.address()).await;
+    for codings in [
+        &["gzip, chunked"][..],
+        &["gzip", "chunked"],
+        &["chunked, chunked"],
+    ] {
+        let mut request = get("/");
+        *request.method_mut() = Method::POST;
+        *request.body_mut() = whole("some text");
+        for coding in codings {
+            request
+                .headers_mut()
+                .append(header::TRANSFER_ENCODING, coding.parse().unwrap());
+        }
+        let mut client = Client::connect(forebay.address()).await;
+        let response = client.send(request).await;
+        assert_eq!(
+            status_and_text(response).await,
+            (
+                StatusCode::NOT_IMPLEMENTED,
+                "forebay knows no transfer coding but chunked\n".to_owned()
+            ),
+            "{codings:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_response_with_an_unknown_transfer_coding_is_a_502() {
+    for answer in [
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: gzip, chunked\r\n\r\n4\r\ntext\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: gzip\r\n\r\ntext",
+    ] {
+        let forebay = start_for(start_raw(answer).await).await;
+        let mut client = Client::connect(forebay.address()).await;
+        let response = client.send(get("/")).await;
+        assert_eq!(
+            status_and_text(response).await,
+            (
+                StatusCode::BAD_GATEWAY,
+                "the upstream used a transfer coding other than chunked\n".to_owned()
+            ),
+            "{answer:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_name_of_the_chunked_coding_has_no_case() {
+    let answer = "HTTP/1.1 200 OK\r\ntransfer-encoding: Chunked\r\n\r\n4\r\ntext\r\n0\r\n\r\n";
+    let forebay = start_for(start_raw(answer).await).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let response = client.send(get("/")).await;
+    assert_eq!(
+        status_and_text(response).await,
+        (StatusCode::OK, "text".to_owned())
+    );
 }
