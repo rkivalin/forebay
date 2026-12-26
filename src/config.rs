@@ -28,6 +28,7 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Cache {
+    #[serde(deserialize_with = "dir")]
     pub dir: PathBuf,
     /// The bound of the sizes of the object files together, in bytes.
     #[serde(deserialize_with = "size")]
@@ -39,6 +40,7 @@ pub struct Cache {
 #[serde(deny_unknown_fields)]
 pub struct Purge {
     /// The file that holds the token.
+    #[serde(deserialize_with = "token_file")]
     pub token_file: PathBuf,
 }
 
@@ -115,12 +117,30 @@ fn routes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Route>, D::E
     Ok(routes)
 }
 
+fn dir<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
+    file_path("dir", deserializer)
+}
+
+fn token_file<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
+    file_path("token_file", deserializer)
+}
+
+fn file_path<'de, D: Deserializer<'de>>(key: &str, deserializer: D) -> Result<PathBuf, D::Error> {
+    let path = PathBuf::deserialize(deserializer)?;
+    if path.as_os_str().is_empty() {
+        return Err(de::Error::custom(format!(
+            "`{key}` is empty: it must be a path"
+        )));
+    }
+    Ok(path)
+}
+
 fn size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
     let size = String::deserialize(deserializer)?;
     parse_size(&size).ok_or_else(|| {
         de::Error::custom(format!(
-            "`size` is {size:?}: it must be a whole number with a unit, one of \
-             kB, MB, GB, TB, KiB, MiB, GiB and TiB, as in \"5GB\""
+            "`size` is {size:?}: it must be a whole number above zero with a \
+             unit, one of kB, MB, GB, TB, KiB, MiB, GiB and TiB, as in \"5GB\""
         ))
     })
 }
@@ -138,7 +158,8 @@ fn parse_size(size: &str) -> Option<u64> {
         "TiB" => 1024_u64.pow(4),
         _ => return None,
     };
-    number.parse::<u64>().ok()?.checked_mul(unit)
+    let bytes = number.parse::<u64>().ok()?.checked_mul(unit)?;
+    (bytes > 0).then_some(bytes)
 }
 
 fn host<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
@@ -153,9 +174,11 @@ fn host<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D:
 
 fn path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     let path = String::deserialize(deserializer)?;
-    if !path.starts_with('/') {
+    let never_matches = |c: char| c == '?' || c == '#' || c.is_whitespace();
+    if !path.starts_with('/') || path.contains(never_matches) {
         return Err(de::Error::custom(format!(
-            "`path` is {path:?}: it must begin with \"/\""
+            "`path` is {path:?}: it must begin with \"/\" and have no \"?\", \
+             no \"#\" and no white space"
         )));
     }
     Ok(Some(path))
@@ -173,7 +196,8 @@ fn upstream<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Authority, D::
 
 fn parse_upstream(upstream: &str) -> Option<Authority> {
     let (host, port) = upstream.rsplit_once(':')?;
-    let port_is_valid = port.parse::<u16>().is_ok_and(|port| port != 0);
+    let port_is_valid =
+        port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|port| port != 0);
     if !is_host(host) || !port_is_valid {
         return None;
     }
@@ -272,6 +296,8 @@ upstream = "192.0.2.11:8080"
             ("", None),
             ("5", None),
             ("GB", None),
+            ("0GB", None),
+            ("+5GB", None),
             ("5gb", None),
             ("5KB", None),
             ("1.5GB", None),
@@ -292,6 +318,7 @@ upstream = "192.0.2.11:8080"
             ("origin.example.com:", false),
             ("origin.example.com:0", false),
             ("origin.example.com:65536", false),
+            ("192.0.2.10:+80", false),
             (":8080", false),
             ("http://192.0.2.10:8080", false),
             ("user@192.0.2.10:8080", false),
@@ -317,6 +344,13 @@ upstream = "192.0.2.11:8080"
                 "missing field `upstream`",
             ),
             ("127.0.0.1:6081", "127.0.0.1", "listen = \"127.0.0.1\""),
+            ("/var/cache/forebay", "", "`dir` is empty"),
+            ("/etc/forebay/purge-token", "", "`token_file` is empty"),
+            (
+                "5GB",
+                "0GB",
+                "`size` is \"0GB\": it must be a whole number above zero",
+            ),
             ("5GB", "5", "`size` is \"5\": it must be a whole number"),
             ("\"5GB\"", "5", "size = 5"),
             (
@@ -333,6 +367,26 @@ upstream = "192.0.2.11:8080"
                 "/pub/",
                 "pub/",
                 "`path` is \"pub/\": it must begin with \"/\"",
+            ),
+            (
+                "/pub/",
+                "/pub?a",
+                "`path` is \"/pub?a\": it must begin with \"/\" and have no",
+            ),
+            (
+                "/pub/",
+                "/pub#a",
+                "`path` is \"/pub#a\": it must begin with \"/\" and have no",
+            ),
+            (
+                "/pub/",
+                "/pub a",
+                "`path` is \"/pub a\": it must begin with \"/\" and have no",
+            ),
+            (
+                "192.0.2.10:8080",
+                "192.0.2.10:+80",
+                "`upstream` is \"192.0.2.10:+80\": it must be",
             ),
             (
                 "192.0.2.10:8080",
