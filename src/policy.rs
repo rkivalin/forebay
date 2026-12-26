@@ -929,6 +929,14 @@ mod tests {
     }
 
     #[test]
+    fn a_response_without_a_date_counts_as_made_when_it_arrives() {
+        let headers = headers(&["expires: Tue, 14 Nov 2023 22:14:20 GMT"]);
+        let decision = decide_response(at(-5), at(0), StatusCode::OK, &headers);
+        let expected = ResponseDecision::Stored(times([-5, 55, 55, 55, 55]));
+        assert_eq!(decision, expected);
+    }
+
+    #[test]
     fn a_stale_object_is_served_only_where_the_origin_said_so() {
         let etag = "etag: \"a\"";
         check_stored(&[
