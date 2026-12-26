@@ -78,8 +78,8 @@ impl Store {
     /// forebay did not finish, every file that is not an object of this
     /// version of the format, and the objects that are past their keep time
     /// at `now`. A file that the system does not let it read or remove is
-    /// logged and left alone, and is not in the store. It blocks until all
-    /// of this is done.
+    /// logged and left alone, and is not in the store. At the end it logs
+    /// what it found. It blocks until all of this is done.
     pub fn open(dir: &Path, now: SystemTime) -> io::Result<Self> {
         let files = Files {
             objects: dir.join("objects"),
@@ -90,8 +90,14 @@ impl Store {
         for dir in [&files.objects, &files.tmp] {
             fs::create_dir_all(dir).map_err(|error| about("make", dir, error))?;
         }
-        files.empty_tmp()?;
-        files.fill_index(now)?;
+        let left_over = files.empty_tmp()?;
+        let (objects, removed) = files.fill_index(now)?;
+        tracing::info!(
+            objects,
+            bytes = files.index.size(),
+            removed = left_over + removed,
+            "opened the store"
+        );
         Ok(Self {
             files: Arc::new(files),
         })
@@ -347,19 +353,23 @@ impl Files {
         self.names.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn empty_tmp(&self) -> io::Result<()> {
+    /// Gives how many files it removed, where a directory counts as one.
+    fn empty_tmp(&self) -> io::Result<u64> {
+        let mut count = 0;
         for (path, file_type) in list(&self.tmp)? {
             let removed = if file_type.is_dir() {
                 fs::remove_dir_all(&path)
             } else {
                 fs::remove_file(&path)
             };
-            log_if_left(&path, removed);
+            count += u64::from(log_if_left(&path, removed));
         }
-        Ok(())
+        Ok(count)
     }
 
-    fn fill_index(&self, now: SystemTime) -> io::Result<()> {
+    /// Gives how many objects it found and how many files it removed.
+    fn fill_index(&self, now: SystemTime) -> io::Result<(u64, u64)> {
+        let (mut objects, mut removed) = (0, 0);
         let mut dirs = vec![self.objects.clone()];
         while let Some(dir) = dirs.pop() {
             for (path, file_type) in list(&dir)? {
@@ -373,13 +383,13 @@ impl Files {
                     Ok(None)
                 };
                 match read {
-                    Ok(Some(object)) if self.add(&path, &object, now) => {}
-                    Ok(_) => log_if_left(&path, fs::remove_file(&path)),
+                    Ok(Some(object)) if self.add(&path, &object, now) => objects += 1,
+                    Ok(_) => removed += u64::from(log_if_left(&path, fs::remove_file(&path))),
                     Err(error) => tracing::warn!("{}", about("read", &path, error)),
                 }
             }
         }
-        Ok(())
+        Ok((objects, removed))
     }
 
     /// Adds the object in the file at `path` to the index, and says whether
@@ -712,10 +722,13 @@ fn about(action: &str, path: &Path, error: io::Error) -> io::Error {
     )
 }
 
-fn log_if_left(path: &Path, removed: io::Result<()>) {
+/// Says whether a file was removed, and logs why it was not.
+fn log_if_left(path: &Path, removed: io::Result<()>) -> bool {
     if let Err(error) = removed {
         tracing::warn!("{}", about("remove", path, error));
+        return false;
     }
+    true
 }
 
 /// Has `work` done in a thread where it may block, and does not wait for it.

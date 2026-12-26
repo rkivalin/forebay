@@ -164,3 +164,33 @@ async fn a_start_names_a_file_that_it_cannot_read_and_leaves_it_alone() {
     let store = Store::open(dir.path(), now).unwrap();
     assert!(store.times(&key).is_some());
 }
+
+#[tokio::test]
+async fn a_start_says_what_it_found() {
+    collect();
+    let dir = TempDir::new().unwrap();
+    let now = SystemTime::now();
+    let store = Store::open(dir.path(), now).unwrap();
+    store_object(&store, "/", now).await;
+    store_object(&store, "/longer", now).await;
+    let files = object_files(&dir);
+    let bytes: u64 = files
+        .iter()
+        .map(|file| file.metadata().unwrap().len())
+        .sum();
+    fs::write(files[0].with_file_name("foreign"), "").unwrap();
+    for name in ["tmp/1", "tmp/2"] {
+        fs::write(dir.path().join(name), "left").unwrap();
+    }
+
+    Store::open(dir.path(), now).unwrap();
+    let lines = lines();
+    let expected = [
+        "INFO forebay::store: opened the store objects=0 bytes=0 removed=0".to_owned(),
+        format!("INFO forebay::store: opened the store objects=2 bytes={bytes} removed=3"),
+    ];
+    assert_eq!(lines.len(), expected.len(), "{lines:#?}");
+    for (line, expected) in lines.iter().zip(&expected) {
+        assert!(line.ends_with(expected), "{expected} is not in {line}");
+    }
+}
