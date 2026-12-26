@@ -978,7 +978,11 @@ fn remove_connection_headers(headers: &mut HeaderMap) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
+    use std::{
+        fs::{self, File},
+        future::ready,
+        time::SystemTime,
+    };
 
     use tempfile::TempDir;
 
@@ -1040,6 +1044,101 @@ mod tests {
                 };
                 assert_eq!(got, expected, "{before}, purged: {is_cut}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_that_waited_until_the_fetch_was_cut_off_does_not_begin() {
+        for is_cut in [false, true] {
+            let link = Link::default();
+            let changing = link.changing.lock().await;
+            let mut change = pin!(link.change());
+            tokio::select! {
+                biased;
+                _ = &mut change => panic!("another change is in progress"),
+                () = ready(()) => {}
+            }
+            if is_cut {
+                link.cut();
+            }
+            drop(changing);
+            assert_eq!(change.await.is_some(), !is_cut);
+        }
+    }
+
+    /// Stores an object with this body.
+    async fn put(store: &Store, key: &Key, times: Times, body: &'static str) {
+        let mut writer = store.write(key, head(times)).await.unwrap();
+        writer.write(body.into()).await.unwrap();
+        writer.end(times.born).await.unwrap();
+    }
+
+    /// The body of the object with this key.
+    async fn stored(store: &Store, key: &Key, now: SystemTime) -> Option<Bytes> {
+        let mut reader = store.read(key, now).await.unwrap()?;
+        reader.part().await.unwrap()
+    }
+
+    /// Has a 304 refresh an object whose body is `old`, or cannot be read,
+    /// after another with the body `new` has taken its place. Gives the body
+    /// that is stored then. `is_cut` says whether the fetch is cut off once it
+    /// has begun to write.
+    async fn refresh(is_readable: bool, is_cut: bool) -> Option<Bytes> {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = Store::open(dir.path(), u64::MAX, now).unwrap();
+        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
+        let key = Key::new("www.example.com", "/");
+        let times = over_at(now);
+        put(&store, &key, times, "old").await;
+        let object = store.read(&key, now).await.unwrap().unwrap();
+        if !is_readable {
+            let objects = fs::read_dir(dir.path().join("objects")).unwrap();
+            let files = objects.flat_map(|dir| fs::read_dir(dir.unwrap().path()).unwrap());
+            for file in files {
+                let file = File::options().write(true).open(file.unwrap().path());
+                file.unwrap().set_len(0).unwrap();
+            }
+        }
+        put(&store, &key, times, "new").await;
+
+        let link = Arc::new(Link::default());
+        let place = Place {
+            key: key.clone(),
+            link: link.clone(),
+            running: fetcher.running.clone(),
+        };
+        let (outcome, mut told) = watch::channel(None);
+        let (own, _) = oneshot::channel();
+        let waiters = Waiters { outcome, own };
+        let headers = HeaderMap::new();
+        // The refresh changes nothing before it is known whether it is cut.
+        let changing = link.changing.lock().await;
+        let refresh = fetcher.refresh(place, object, times, &headers, waiters);
+        let cut = async {
+            // They learn it just before the copy begins.
+            let outcome = told.wait_for(Option::is_some).await.unwrap().clone();
+            assert!(matches!(outcome, Some(Outcome::Refreshed(_))));
+            if is_cut {
+                link.cut();
+            }
+            drop(changing);
+        };
+        tokio::join!(refresh, cut);
+        stored(&store, &key, now).await
+    }
+
+    #[tokio::test]
+    async fn a_304_whose_fetch_is_cut_off_while_the_body_is_copied_changes_nothing() {
+        for (is_readable, is_cut, expected) in [
+            (true, false, Some("old")),
+            (true, true, Some("new")),
+            (false, false, None),
+            (false, true, Some("new")),
+        ] {
+            let stored = refresh(is_readable, is_cut).await;
+            let expected = expected.map(Bytes::from);
+            assert_eq!(stored, expected, "readable: {is_readable}, cut: {is_cut}");
         }
     }
 
