@@ -33,7 +33,8 @@ reaches.
 
 ## 2. Terms
 
-- The **upstream** of a route is the origin that it sends requests to.
+- The **upstream** of a route is the origin that it sends requests to. It
+  has one **address** or several: servers that give the same answers.
 - An **object** is a stored response. Its **key** is what a request must
   share with it to be answered by it.
 - An object is **fresh** until a time that its headers give, and **stale**
@@ -104,7 +105,7 @@ token_file = "/etc/forebay/purge-token"
 
 [[route]]
 host = "www.example.com"
-upstream = "192.0.2.10:8080"
+upstream = ["192.0.2.10:8080", "192.0.2.20:8080"]
 
 [[route]]
 host = "files.example.com"
@@ -116,10 +117,14 @@ upstream = "192.0.2.11:8080"
   regard to case, on `path` as a prefix, or on both. A route with neither
   takes every request. The first route in the file that matches takes the
   request, and a request that no route takes gets a 404.
-- An upstream is one address, spoken to in plain HTTP/1.1 over connections
+- An upstream is one address or a list of them. An address is a name or
+  an IP address with a port, spoken to in plain HTTP/1.1 over connections
   that are kept and reused. A name is resolved when a connection is made. A
   connection that carried a HEAD is not used again: an upstream that sends a
   body to a HEAD would have it taken for the next response.
+- A request goes to the first address of the list that is up, and §7 says
+  when it goes on to the next one and when an address is down. An empty
+  list is refused, and so is one that names an address twice.
 - A connection to the upstream has 5 seconds to open, the head of a
   response 60 seconds to arrive, counted from when the body of the
   request last moved, and a body may stand still for 60 seconds. These
@@ -284,15 +289,39 @@ at once. Without this every request would wait for an origin that is down
 before it got the stale object.
 
 A fetch whose connection breaks before the head of a response has arrived
-is sent once more, on a new connection. The upstream may have closed a
-connection that forebay kept just as the request was written to it, and
-forebay cannot tell that from an upstream that broke off over the request.
-A fetch is a GET without a body, so asking twice does no harm. Nothing
-else is tried again: not a connection that does not open, not a head that
-is late, and not the second request. A pass that is a GET or a HEAD without
-a body is sent once more in the same way. Any other pass is sent again only
-when nothing of it was written yet. The upstream's timeouts are the only
-limit on how long a request waits for a fetch.
+is sent once more to the same address, on a new connection. The upstream
+may have closed a connection that forebay kept just as the request was
+written to it, and forebay cannot tell that from an upstream that broke
+off over the request. A fetch is a GET without a body, so asking twice
+does no harm. A pass that is a GET or a HEAD without a body is sent once
+more in the same way. Any other pass is sent again only when nothing of
+it was written yet.
+
+A fetch goes on to the next address of its upstream that is up in two
+cases: the connection to an address did not open, or the address answered
+with a 502, 503 or 504, which says that this server cannot answer now and
+nothing about the others. Each address is asked once at most, in the
+order of the list. What the fetch gives is the last response that came,
+and it is without a response only when no address gave one. Nothing else
+moves a fetch on: not a head that is late, not a connection that broke
+twice, and not a 500. A pass that is a GET or a HEAD without a body goes
+on in the same way. Any other pass goes to the first address that is up
+and to no other.
+
+An address is **down** from the moment a connection to it does not open,
+for whatever request, and no request is sent to it while it is. forebay
+then tries by itself to open a connection to it, every 2 seconds, and the
+first one that opens puts the address back. An address is the same one in
+every route that names it, so a server that is gone costs one request the
+wait and not one of each route. When every address of an upstream is
+down, a request is answered at once, as one whose connection did not
+open: a fetch has failed, and a pass gets a 502. An address that opens
+connections and answers with errors is not down, and each request that
+may go on finds that out for itself.
+
+The upstream's timeouts are the only limit on how long a request waits
+for a fetch, and the 5 seconds to open count anew for each address that
+is asked.
 
 ## 8. The store
 
@@ -372,7 +401,9 @@ such as the 404 without a route, has none.
 
 forebay logs one line for each request on standard error: the method,
 the host and the path, the status, what the cache did, the bytes and the
-time it took.
+time it took, and the address that gave the response where the request
+waited for the upstream. It logs a line when an address goes down and one
+when it is back.
 
 On SIGTERM forebay stops listening, lets the requests in progress finish
 and leaves. A fetch that it cuts leaves a file under `tmp/` for the next
@@ -399,24 +430,24 @@ start to remove.
 2. **Stale.** Revalidation and the 304, the client's conditions, the
    stale response while a revalidation runs and when a fetch fails.
 3. **Bounds.** Eviction and purge.
+4. **Addresses.** An upstream of more than one address: the order, the
+   next address after a failure, and the addresses that are down.
 
-The prototype is then tried in front of a real origin and measured against
-an established cache.
+After the third the prototype is tried in front of a real origin and
+measured against an established cache. The fourth is what that trial asks
+for first.
 
 ## 13. Later
 
 Ideas, in no order. None is designed, and any may change or be dropped.
 Each says where it would meet the code that the prototype has.
 
-- **More than one address in an upstream.** A fetch moves to the next
-  address when a connection fails, and only the failure of all of them is
-  a failure by §7, so a stale object is served when the whole upstream is
-  down and not when one node is. Then the memory of a failure per address,
-  so that a dead one is skipped for a while; probes that find it dead
-  before a request does; the order: in turn, or the first that is up.
-  `fetch` asks an upstream for a connection and all of this is behind that
-  call. Until then an upstream can be a listener of the front proxy, which
-  balances.
+- **The addresses of an upstream otherwise.** Probes with a path and a
+  status, which find an address that answers with errors before a request
+  does; the addresses in turn, or by weight; a pass with a body that goes
+  on to the next address when nothing of it was written; a `Host` for
+  each address. `fetch` asks an upstream for an address, and all of this
+  is behind that call.
 - **The upstream otherwise**: TLS, a `Host` of its own, timeouts as
   settings, more tries of a fetch.
 - **Compression by the origin.** forebay sends the upstream one of a few
@@ -467,11 +498,11 @@ Each says where it would meet the code that the prototype has.
   turn the cache off, and every request of it is then a pass. These are
   more kinds of route and more decisions at the request, and `fetch` and
   the store do not change. It asks for other ideas of this list first:
-  WebSocket, more than one address with probes, a changed configuration
-  without a restart, a start that listens at once, timeouts by route and
-  metrics by route. Every site then waits on forebay, where a cache alone
-  can be gone around when it fails, so a host moves when what it needs is
-  there, one at a time.
+  WebSocket, probes of the addresses, a changed configuration without a
+  restart, a start that listens at once, timeouts by route and metrics by
+  route. Every site then waits on forebay, where a cache alone can be gone
+  around when it fails, so a host moves when what it needs is there, one
+  at a time.
 - **In place of the front proxy.** A listener with TLS, certificates read
   from files and read again on a signal, and HTTP/2. Limits on what a slow
   or hostile client may hold. TCP passed through for what is not HTTP.
