@@ -4,7 +4,8 @@ use std::{
     array,
     fs::{self, File, FileType, TryLockError},
     hash::{BuildHasher, RandomState},
-    io, mem,
+    io::{self, Read, Seek, SeekFrom},
+    mem,
     ops::Deref,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
@@ -52,6 +53,9 @@ const MAX_META_LENGTH: usize = 1 << 20;
 
 /// The most that a reader gives at once.
 const MAX_PART_LENGTH: u64 = 64 << 10;
+
+/// The most that a writer copies at once.
+const MAX_COPY_LENGTH: u64 = 1 << 20;
 
 /// The file that marks a directory as a cache of forebay. A store holds the
 /// lock on it as long as it is open.
@@ -249,12 +253,38 @@ impl Writer {
             let position = self.file.source.body_start + written;
             let length = part.len() as u64;
             blocking(move || file.write_all_at(&part, position)).await?;
-            self.is_broken = false;
-            self.file.progress.send_modify(|progress| {
-                progress.written += length;
-            });
+            self.show(length);
             Ok(())
         }
+    }
+
+    /// Copies the next part of what `from` has not given yet, without
+    /// reading it into memory where the system can do that, and shows it to
+    /// the readers. It gives `false` when `from` is at the end of its body.
+    ///
+    /// After an error, or when it is dropped in the middle, the object cannot
+    /// be completed, as after a part that was not [written](Self::write).
+    pub async fn copy(&mut self, from: &mut Reader) -> io::Result<bool> {
+        self.check()?;
+        self.is_broken = true;
+        let length = from.next_length(MAX_COPY_LENGTH).await?;
+        if length > 0 {
+            let (source, target) = (from.source.file.clone(), self.file.source.file.clone());
+            let start = from.source.body_start + from.position;
+            let position = self.file.source.body_start + self.file.progress.borrow().written;
+            blocking(move || copy(&source, start, &target, position, length)).await?;
+            from.position += length;
+        }
+        self.show(length);
+        Ok(length > 0)
+    }
+
+    /// Shows the readers a part that is written.
+    fn show(&mut self, length: u64) {
+        self.is_broken = false;
+        self.file.progress.send_modify(|progress| {
+            progress.written += length;
+        });
     }
 
     /// Ends the body, and puts the object into the store. The object counts
@@ -306,11 +336,19 @@ impl Source {
 
 /// A file that is closed in a thread where that may block: when the file is
 /// removed, its blocks are freed there.
-struct OpenFile(Option<File>);
+struct OpenFile {
+    file: Option<File>,
+    /// Held by the one who copies from the file, which moves its offset.
+    /// Everyone else reads and writes by position.
+    offset: Mutex<()>,
+}
 
 impl OpenFile {
     fn new(file: File) -> Arc<Self> {
-        Arc::new(Self(Some(file)))
+        Arc::new(Self {
+            file: Some(file),
+            offset: Mutex::default(),
+        })
     }
 }
 
@@ -318,13 +356,13 @@ impl Deref for OpenFile {
     type Target = File;
 
     fn deref(&self) -> &File {
-        self.0.as_ref().expect("only a drop takes the file")
+        self.file.as_ref().expect("only a drop takes the file")
     }
 }
 
 impl Drop for OpenFile {
     fn drop(&mut self) {
-        let file = self.0.take();
+        let file = self.file.take();
         in_background(move || drop(file));
     }
 }
@@ -359,6 +397,26 @@ impl Reader {
     ///
     /// No part is lost when this is dropped before it is done.
     pub async fn part(&mut self) -> io::Result<Option<Bytes>> {
+        let length = self.next_length(MAX_PART_LENGTH).await?;
+        if length == 0 {
+            return Ok(None);
+        }
+        let file = self.source.file.clone();
+        let start = self.source.body_start + self.position;
+        let part = blocking(move || {
+            let mut part = vec![0; length as usize];
+            file.read_exact_at(&mut part, start)?;
+            Ok(Bytes::from(part))
+        })
+        .await?;
+        self.position += length;
+        Ok(Some(part))
+    }
+
+    /// The length of the next part, which is `most` or less and zero at the
+    /// end of the body. It waits for a part that is not written yet, and
+    /// gives an error when none will come.
+    async fn next_length(&mut self, most: u64) -> io::Result<u64> {
         let position = self.position;
         let progress = self
             .source
@@ -372,21 +430,28 @@ impl Reader {
                 "the body was not written to its end",
             ));
         };
-        let length = (progress.written - position).min(MAX_PART_LENGTH);
-        if length == 0 {
-            return Ok(None);
-        }
-        let file = self.source.file.clone();
-        let start = self.source.body_start + position;
-        let part = blocking(move || {
-            let mut part = vec![0; length as usize];
-            file.read_exact_at(&mut part, start)?;
-            Ok(Bytes::from(part))
-        })
-        .await?;
-        self.position += length;
-        Ok(Some(part))
+        Ok((progress.written - position).min(most))
     }
+}
+
+/// Copies `length` bytes from one position to another.
+fn copy(
+    source: &OpenFile,
+    start: u64,
+    target: &OpenFile,
+    position: u64,
+    length: u64,
+) -> io::Result<()> {
+    let _offset = source.offset.lock().unwrap_or_else(PoisonError::into_inner);
+    let (mut source, mut target) = (&**source, &**target);
+    source.seek(SeekFrom::Start(start))?;
+    target.seek(SeekFrom::Start(position))?;
+    // Between two files it is `copy_file_range`, where they allow it.
+    let copied = io::copy(&mut source.take(length), &mut target)?;
+    if copied < length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
 }
 
 /// The files of a store, and the index of those that have their names.
@@ -1263,6 +1328,100 @@ mod tests {
             assert_eq!(reader.body_length(), None);
         }
         assert_eq!(stored(&store, &key("/")).await.unwrap(), b"old");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_is_copied_from_another_object_in_parts() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let long: Vec<u8> = (0..2 * MAX_COPY_LENGTH + 5)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        put(&store, &key("/"), head(), &[&long]).await;
+        let mut old = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+        let mut follower = Reader {
+            source: old.source.clone(),
+            position: 0,
+        };
+        let start = part(&mut follower).await.unwrap();
+
+        let new_head = Head {
+            headers: HeaderMap::new(),
+            ..head()
+        };
+        let mut writer = store.write(&key("/"), new_head.clone()).await.unwrap();
+        writer.write("first ".into()).await.unwrap();
+        let mut reader = writer.source().reader();
+        assert_eq!(part(&mut reader).await.unwrap(), "first ");
+        assert_waits(&mut reader).await;
+        for part_length in [MAX_COPY_LENGTH, MAX_COPY_LENGTH, 5] {
+            assert!(writer.copy(&mut old).await.unwrap());
+            let mut copied = 0;
+            while copied < part_length {
+                copied += part(&mut reader).await.unwrap().len() as u64;
+            }
+            assert_eq!(copied, part_length);
+            assert_waits(&mut reader).await;
+        }
+        assert!(!writer.copy(&mut old).await.unwrap());
+        writer.write(" last".into()).await.unwrap();
+        writer.end(*NOW).await.unwrap();
+
+        assert_eq!(part(&mut reader).await.unwrap(), " last");
+        let expected = [b"first ", &long[..], b" last"].concat();
+        let new = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+        assert_eq!(*new.head(), new_head);
+        assert!(body(new).await == expected, "the copy is another body");
+        // One that has begun to read the old object goes on with it.
+        let rest = body(follower).await;
+        assert!([&start[..], &rest].concat() == long, "the old body changed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_file_is_copied_by_several_at_once() {
+        const NAMES: [&str; 4] = ["/a", "/b", "/c", "/d"];
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let long: Vec<u8> = (0..4 * MAX_COPY_LENGTH).map(|i| (i % 251) as u8).collect();
+        put(&store, &key("/"), head(), &[&long]).await;
+        let old = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+        let mut copies = JoinSet::new();
+        for name in NAMES {
+            let mut writer = store.write(&key(name), head()).await.unwrap();
+            let mut old = old.source.reader();
+            copies.spawn(async move {
+                while writer.copy(&mut old).await.unwrap() {}
+                writer.end(*NOW).await.unwrap();
+            });
+        }
+        copies.join_all().await;
+        for name in NAMES {
+            let copied = stored(&store, &key(name)).await.unwrap();
+            assert!(copied == long, "{name} is another body");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_that_could_not_copy_a_part_does_not_end() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"old"]).await;
+        let mut old = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+        let file = File::options()
+            .write(true)
+            .open(path(&store, &key("/")))
+            .unwrap();
+        file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+        let mut writer = store.write(&key("/a"), head()).await.unwrap();
+        let mut reader = writer.source().reader();
+        let error = writer.copy(&mut old).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(writer.copy(&mut old).await.is_err());
+        assert!(writer.write("more".into()).await.is_err());
+        assert!(writer.end(*NOW).await.is_err());
+        assert!(bounded(reader.part()).await.is_err());
+        assert_eq!(store.times(&key("/a")), None);
+        assert_eq!(files_in(&store.files.tmp), BTreeSet::new());
     }
 
     #[test]
