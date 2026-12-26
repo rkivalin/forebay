@@ -725,19 +725,22 @@ impl Files {
     }
 
     fn make_room(&self, now: SystemTime) {
-        if self.index.size() <= self.size {
-            return;
-        }
         // A change to the index that waited for the ranks would have every
         // lookup wait behind it.
         let names = self.lock_names();
+        if self.index.size() <= self.size {
+            return;
+        }
         let ranks = self.index.ranks(now);
         drop(names);
         let mut queue = ranks.queue();
         let nine_tenths = self.size - self.size.div_ceil(10);
         let (mut objects, mut bytes) = (0_u64, 0);
-        while self.index.size() > nine_tenths {
+        loop {
             let _names = self.lock_names();
+            if self.index.size() <= nine_tenths {
+                break;
+            }
             let Some((id, size)) = queue.next(&self.index) else {
                 break;
             };
@@ -1107,7 +1110,7 @@ mod tests {
         future::ready,
         os::unix::fs::symlink,
         pin::pin,
-        sync::{LazyLock, mpsc},
+        sync::{LazyLock, OnceLock, mpsc},
         thread,
         time::Instant,
     };
@@ -2453,6 +2456,97 @@ mod tests {
         assert!(!path(&store, &key("/old")).exists());
         assert!(store.state(&key("/new")).is_some());
         assert!([&begin[..], &body(reader).await].concat() == old);
+    }
+
+    /// A thread that a test waits for.
+    #[derive(Default)]
+    struct Waiter(OnceLock<PathBuf>);
+
+    impl Waiter {
+        /// Does `work` in the thread that calls this, which the test sees from
+        /// here on.
+        fn run<T>(&self, work: impl FnOnce() -> T) -> T {
+            let thread = fs::read_link("/proc/thread-self").unwrap();
+            self.0.set(Path::new("/proc").join(thread)).unwrap();
+            work()
+        }
+
+        /// Returns when the thread waits for a lock: it sleeps, and does so
+        /// each of many times that it is looked at.
+        #[track_caller]
+        fn sleeps(&self) {
+            let sleeps = || {
+                let Some(thread) = self.0.get() else {
+                    return false;
+                };
+                let status = fs::read_to_string(thread.join("status"));
+                status.is_ok_and(|status| status.contains("State:\tS"))
+            };
+            spin_until(|| (0..100).all(|_| sleeps()));
+        }
+    }
+
+    /// Opens a store with room for so many of `SMALL`, and puts all of them
+    /// into it without making room.
+    fn open_with_all(dir: &TempDir, room: u64) -> Store {
+        let store = Store::open(dir.path(), room * small_size(), *NOW).unwrap();
+        for (i, name) in SMALL.iter().enumerate() {
+            let path = path(&store, &key(name));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, file(&key(name), &head())).unwrap();
+            let object = Object {
+                size: small_size(),
+                state: state(head().times),
+                last_used: after(i),
+            };
+            let id = id(key(name).as_str().as_bytes());
+            store.files.index.insert(id, object);
+        }
+        store
+    }
+
+    /// Removes one of `SMALL` for a test that holds the lock on the names.
+    fn take(files: &Files, name: &str) {
+        files.take_name(id(key(name).as_str().as_bytes())).unwrap();
+    }
+
+    #[test]
+    fn no_room_is_made_when_a_removal_before_it_was_enough() {
+        let dir = TempDir::new().unwrap();
+        let store = open_with_all(&dir, 10);
+        let files = &store.files;
+        let eviction = Waiter::default();
+        thread::scope(|scope| {
+            let names = files.lock_names();
+            scope.spawn(|| eviction.run(|| files.evict(after(11))));
+            eviction.sleeps();
+            take(files, "/a");
+            drop(names);
+        });
+        assert_eq!(left(&store), SMALL[..10]);
+    }
+
+    #[test]
+    fn no_more_is_removed_when_another_removal_has_made_the_rest_of_the_room() {
+        let dir = TempDir::new().unwrap();
+        let store = open_with_all(&dir, 10);
+        let files = &store.files;
+        let (eviction, other) = (Waiter::default(), Waiter::default());
+        thread::scope(|scope| {
+            let names = files.lock_names();
+            scope.spawn(|| eviction.run(|| files.evict(after(11))));
+            eviction.sleeps();
+            let waiting = scope.spawn(|| other.run(|| files.lock_names()));
+            other.sleeps();
+            drop(names);
+            // The queue is made, and nothing is removed.
+            let names = waiting.join().unwrap();
+            eviction.sleeps();
+            take(files, "/9");
+            take(files, "/a");
+            drop(names);
+        });
+        assert_eq!(left(&store), SMALL[..9]);
     }
 
     #[test]
