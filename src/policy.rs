@@ -30,6 +30,14 @@ const STORED_STATUSES: [StatusCode; 5] = [
     StatusCode::GONE,
 ];
 
+/// The statuses of the responses that say that the origin failed.
+const FAILED_STATUSES: [StatusCode; 4] = [
+    StatusCode::INTERNAL_SERVER_ERROR,
+    StatusCode::BAD_GATEWAY,
+    StatusCode::SERVICE_UNAVAILABLE,
+    StatusCode::GATEWAY_TIMEOUT,
+];
+
 /// The directives that forbid a stale response.
 const NEVER_STALE: [&str; 4] = [
     "must-revalidate",
@@ -208,6 +216,34 @@ pub fn decide_response(
     match times(sent, arrived, status, headers) {
         Ok(times) => ResponseDecision::Stored(times),
         Err(reason) => ResponseDecision::NotStored(reason),
+    }
+}
+
+/// What a response means to a fetch, and to the object that is there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchDecision {
+    /// It is stored, in place of the object.
+    Stored(Times),
+    /// It is not stored, and the object is removed.
+    NotStored(NotStoredReason),
+    /// The origin failed, and the object stays.
+    Failed,
+}
+
+/// Says what a response means to a fetch. The arguments are those of
+/// [`decide_response`].
+pub fn decide_fetch(
+    sent: SystemTime,
+    arrived: SystemTime,
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> FetchDecision {
+    if FAILED_STATUSES.contains(&status) {
+        return FetchDecision::Failed;
+    }
+    match decide_response(sent, arrived, status, headers) {
+        ResponseDecision::Stored(times) => FetchDecision::Stored(times),
+        ResponseDecision::NotStored(reason) => FetchDecision::NotStored(reason),
     }
 }
 
@@ -739,6 +775,32 @@ mod tests {
         for &(lines, reason) in cases {
             let expected = ResponseDecision::NotStored(reason);
             assert_eq!(decide(lines), expected, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_response_replaces_the_object_or_removes_it_or_is_a_failure() {
+        let stored = FetchDecision::Stored(times([0, 60, 60, 60, 60]));
+        let not_stored = FetchDecision::NotStored;
+        let cases = [
+            (200, "max-age=60", stored),
+            (404, "max-age=60", stored),
+            (200, "no-store", not_stored(NotStoredReason::NoStore)),
+            (206, "max-age=60", not_stored(NotStoredReason::Status)),
+            (403, "max-age=60", not_stored(NotStoredReason::Status)),
+            (500, "max-age=60", FetchDecision::Failed),
+            (501, "max-age=60", not_stored(NotStoredReason::Status)),
+            (502, "max-age=60", FetchDecision::Failed),
+            (503, "no-store", FetchDecision::Failed),
+            (504, "max-age=60", FetchDecision::Failed),
+            (505, "max-age=60", not_stored(NotStoredReason::Status)),
+        ];
+        for (status, cache_control, expected) in cases {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CACHE_CONTROL, cache_control.parse().unwrap());
+            let status = StatusCode::from_u16(status).unwrap();
+            let decision = decide_fetch(at(0), at(0), status, &headers);
+            assert_eq!(decision, expected, "{status} {cache_control}");
         }
     }
 
