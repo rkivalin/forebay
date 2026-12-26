@@ -48,7 +48,7 @@ fn times(clock: &TestClock, fresh: u64, while_revalidate: u64) -> Times {
 
 async fn store_head(dir: &Path, clock: &TestClock, head: Head, body: &'static [u8]) {
     let now = clock.now();
-    let store = Store::open(dir, now).unwrap();
+    let store = Store::open(dir, u64::MAX, now).unwrap();
     let key = Key::new("www.example.com", "/");
     let mut writer = store.write(&key, head).await.unwrap();
     writer.write(body.into()).await.unwrap();

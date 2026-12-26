@@ -790,7 +790,7 @@ mod tests {
     async fn no_fetch_starts_when_the_store_has_changed_since_it_was_asked() {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
-        let store = Store::open(dir.path(), now).unwrap();
+        let store = Store::open(dir.path(), u64::MAX, now).unwrap();
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
         let key = Key::new("www.example.com", "/");
         let to = Destination::new("www.example.com", Authority::from_static("127.0.0.1:1"));

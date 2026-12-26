@@ -4,6 +4,7 @@
 mod cache_status;
 mod client;
 mod conditions;
+mod eviction;
 mod fetch;
 mod hit;
 mod host;
@@ -341,10 +342,20 @@ async fn try_start(
     clock: &TestClock,
     routes: &str,
 ) -> io::Result<Server> {
+    try_start_with_size(listen, dir, clock, "10MB", routes).await
+}
+
+async fn try_start_with_size(
+    listen: SocketAddr,
+    dir: &Path,
+    clock: &TestClock,
+    size: &str,
+    routes: &str,
+) -> io::Result<Server> {
     let config: Config = format!(
         r#"
         listen = "{listen}"
-        cache = {{ dir = {dir:?}, size = "1MB" }}
+        cache = {{ dir = {dir:?}, size = "{size}" }}
         {routes}
         "#
     )

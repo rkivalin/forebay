@@ -19,7 +19,11 @@ use hyper::{
     header::{HeaderName, HeaderValue},
 };
 use sha2::{Digest, Sha256};
-use tokio::{runtime::Handle, sync::watch, task::spawn_blocking};
+use tokio::{
+    runtime::Handle,
+    sync::{self, watch},
+    task::spawn_blocking,
+};
 
 use crate::{
     index::{Index, Object},
@@ -90,6 +94,12 @@ pub struct Store {
 impl Store {
     /// Opens the store in `dir`, and makes the directory if there is none.
     ///
+    /// When the sizes of the objects together pass `size` in bytes, the store
+    /// removes objects until they are at nine tenths of it: first those past
+    /// their keep time, then the ones that were used longest ago. It logs how
+    /// much it removed. A file that the system does not let it remove is
+    /// logged and stays, and the next object goes in its place.
+    ///
     /// The file `forebay_marker` marks the directory. It is written into one
     /// that is empty. One that has anything else and no such file is refused,
     /// with an error, and stays as it was. So is one where another store is
@@ -99,16 +109,19 @@ impl Store {
     /// forebay did not finish, every file that is not an object of this
     /// version of the format, and the objects that are past their keep time
     /// at `now`. A file that the system does not let it read or remove is
-    /// logged and left alone, and is not in the store. At the end it logs
-    /// what it found. It blocks until all of this is done.
-    pub fn open(dir: &Path, now: SystemTime) -> io::Result<Self> {
+    /// logged and left alone, and is not in the store. Then it logs what it
+    /// found, and makes room when that passes `size`. It blocks until all of
+    /// this is done.
+    pub fn open(dir: &Path, size: u64, now: SystemTime) -> io::Result<Self> {
         let lock = lock(dir)?;
         let (changes, changed) = mpsc::channel();
         let files = Files {
             objects: dir.join("objects"),
             tmp: dir.join("tmp"),
+            size,
             index: Index::default(),
-            names: Mutex::default(),
+            names: sync::Mutex::default(),
+            eviction: Mutex::default(),
             changes: Mutex::new(Some(changes)),
             lock: Mutex::new(Some((lock, changed))),
         };
@@ -123,6 +136,7 @@ impl Store {
             removed = left_over + removed,
             "opened the store"
         );
+        files.evict(now);
         let files = Arc::new(files);
         Ok(Self {
             _closer: Arc::new(Closer(files.clone())),
@@ -132,14 +146,15 @@ impl Store {
 
     /// Closes the store for all of its clones: when this returns, another can
     /// open in the directory. It waits for the writers that have begun to
-    /// [`end`](Writer::end), whose objects are in the store then, and for no
-    /// other writer and no reader. So does the drop of the last clone, which
-    /// blocks for it.
+    /// [`end`](Writer::end), whose objects are in the store then and have made
+    /// room, and for no other writer and no reader. So does the drop of the
+    /// last clone, which blocks for it.
     ///
     /// Readers go on to read. A new writer, one that ends and a removal get
-    /// an error from then on, and nothing is made in the directory. A
-    /// [`read`](Self::read) still gives an object whose file is there, which
-    /// may be one of the next store, and an error for one whose file is gone.
+    /// an error from then on, and nothing is made or removed in the directory,
+    /// but for the files of writers that did not end. A [`read`](Self::read)
+    /// still gives an object whose file is there, which may be one of the next
+    /// store, and an error for one whose file is gone.
     pub async fn close(&self) {
         let files = self.files.clone();
         let closed = blocking(move || {
@@ -306,6 +321,10 @@ impl Writer {
     /// is none to them. After one the store is as it was. Once this has been
     /// polled, it goes on when it is dropped. When the store is closed, it
     /// gives an error.
+    ///
+    /// When the object makes the store pass its size, this also makes room at
+    /// `now`, unless another writer does so already: then that one goes on
+    /// until there is room for this object too.
     pub async fn end(self, now: SystemTime) -> io::Result<()> {
         self.check()?;
         // Before the readers learn of the end: one who closes the store after
@@ -501,15 +520,28 @@ fn copy_range(
 struct Files {
     objects: PathBuf,
     tmp: PathBuf,
+    /// What the sizes of the objects together may not pass.
+    size: u64,
     index: Index,
     /// Held to give a file its name or to take the name away, and to tell
     /// the index, so that the index always learns of these in their order.
-    names: Mutex<()>,
+    /// This mutex, unlike that of `std`, serves those who wait in turn, so
+    /// that they wait for one object while many are removed to make room.
+    names: sync::Mutex<()>,
+    eviction: Mutex<Eviction>,
     /// Gives each change its clone, and is `None` once the store is closed.
     changes: Mutex<Option<mpsc::Sender<()>>>,
     /// The lock on the directory, and what tells that every change is over.
     /// `None` once it is given back.
     lock: Mutex<Option<(File, mpsc::Receiver<()>)>>,
+}
+
+/// Whether room is made, which one does at a time.
+#[derive(Default)]
+struct Eviction {
+    is_running: bool,
+    /// The time of the last who asked for it and was not seen to yet.
+    asked: Option<SystemTime>,
 }
 
 /// A change under the directory. The store is not closed before it is dropped.
@@ -521,8 +553,9 @@ impl Files {
         self.objects.join(&name[..2]).join(name)
     }
 
-    fn lock_names(&self) -> MutexGuard<'_, ()> {
-        self.names.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock_names(&self) -> sync::MutexGuard<'_, ()> {
+        let names = self.names.try_lock();
+        names.unwrap_or_else(|_| self.names.blocking_lock())
     }
 
     /// Gives an error when the store is closed.
@@ -633,12 +666,70 @@ impl Files {
     fn remove(&self, id: u128) -> io::Result<()> {
         let _change = self.begin_change()?;
         let _names = self.lock_names();
+        self.take_name(id)
+    }
+
+    /// Removes an object for one who holds the lock of the names, within a
+    /// change.
+    fn take_name(&self, id: u128) -> io::Result<()> {
         match fs::remove_file(self.path(id)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => {
                 self.index.remove(id);
                 Ok(())
             }
+        }
+    }
+
+    /// Makes room when the objects pass the size. When another does so
+    /// already, that one goes on until there is room for these too. Whoever
+    /// calls this holds a change, once there are any.
+    fn evict(&self, now: SystemTime) {
+        let mut eviction = self.lock_eviction();
+        eviction.asked = Some(now);
+        if eviction.is_running {
+            return;
+        }
+        eviction.is_running = true;
+        while let Some(now) = eviction.asked.take() {
+            drop(eviction);
+            self.make_room(now);
+            eviction = self.lock_eviction();
+        }
+        eviction.is_running = false;
+    }
+
+    fn lock_eviction(&self) -> MutexGuard<'_, Eviction> {
+        self.eviction.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn make_room(&self, now: SystemTime) {
+        if self.index.size() <= self.size {
+            return;
+        }
+        // A change to the index that waited for the queue would have every
+        // lookup wait behind it.
+        let names = self.lock_names();
+        let mut queue = self.index.queue(now);
+        drop(names);
+        let nine_tenths = self.size - self.size.div_ceil(10);
+        let (mut objects, mut bytes) = (0_u64, 0);
+        while self.index.size() > nine_tenths {
+            let _names = self.lock_names();
+            let Some((id, object)) = queue.next(&self.index) else {
+                break;
+            };
+            match self.take_name(id) {
+                Ok(()) => {
+                    objects += 1;
+                    bytes += object.size;
+                }
+                Err(error) => tracing::warn!("{}", about("remove", &self.path(id), error)),
+            }
+        }
+        if objects > 0 {
+            let left = self.index.size();
+            tracing::info!(objects, bytes, left, "made room in the store");
         }
     }
 }
@@ -687,7 +778,7 @@ impl UnfinishedFile {
         Ok(unfinished)
     }
 
-    /// Gives the file its name in the store.
+    /// Gives the file its name in the store, and makes room.
     fn finish(mut self, now: SystemTime, _change: Change) -> io::Result<()> {
         let Source {
             file,
@@ -702,7 +793,7 @@ impl UnfinishedFile {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let _names = self.files.lock_names();
+        let names = self.files.lock_names();
         fs::rename(&self.tmp_path, path)?;
         self.is_named = true;
         self.files.index.insert(
@@ -716,6 +807,8 @@ impl UnfinishedFile {
                 last_used: now,
             },
         );
+        drop(names);
+        self.files.evict(now);
         Ok(())
     }
 }
@@ -996,6 +1089,7 @@ mod tests {
         pin::pin,
         sync::{LazyLock, mpsc},
         thread,
+        time::Instant,
     };
 
     use hyper::header;
@@ -1041,7 +1135,7 @@ mod tests {
     }
 
     fn open(dir: &TempDir) -> Store {
-        Store::open(dir.path(), *NOW).unwrap()
+        Store::open(dir.path(), u64::MAX, *NOW).unwrap()
     }
 
     fn path(store: &Store, key: &Key) -> PathBuf {
@@ -1346,10 +1440,6 @@ mod tests {
     // Time is not paused: it would stand still while a thread waits for the
     // lock, and a reader that hangs would not be bounded.
     #[tokio::test]
-    #[expect(
-        clippy::await_holding_lock,
-        reason = "only another thread waits for it"
-    )]
     async fn readers_get_the_end_before_the_file_has_its_name() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
@@ -1843,12 +1933,12 @@ mod tests {
     fn a_start_makes_the_directory_and_fails_when_it_cannot() {
         let dir = TempDir::new().unwrap();
         let cache = dir.path().join("a/cache");
-        Store::open(&cache, *NOW).unwrap();
+        Store::open(&cache, u64::MAX, *NOW).unwrap();
         assert!(cache.join("objects").is_dir() && cache.join("tmp").is_dir());
 
         fs::remove_dir(cache.join("tmp")).unwrap();
         fs::write(cache.join("tmp"), "").unwrap();
-        let Err(error) = Store::open(&cache, *NOW) else {
+        let Err(error) = Store::open(&cache, u64::MAX, *NOW) else {
             panic!("the store opens without its directory");
         };
         let start = format!("cannot make {}: ", cache.join("tmp").display());
@@ -1862,7 +1952,7 @@ mod tests {
         fs::create_dir(&empty).unwrap();
         for cache in [dir.path().join("a/b"), empty] {
             for _ in 0..2 {
-                let store = Store::open(&cache, *NOW).unwrap();
+                let store = Store::open(&cache, u64::MAX, *NOW).unwrap();
                 assert_eq!(store.files.index.size(), 0);
                 let expected = BTreeMap::from([
                     (cache.join("forebay_marker"), Some(MARK_TEXT.into())),
@@ -1899,7 +1989,7 @@ mod tests {
                 symlink(&target, dir.path().join(name)).unwrap();
             }
             let before = tree(dir.path());
-            let Err(error) = Store::open(dir.path(), *NOW) else {
+            let Err(error) = Store::open(dir.path(), u64::MAX, *NOW) else {
                 panic!("the store opens with {dirs:?}, {file:?} and a link {link:?}");
             };
             let expected = format!(
@@ -1929,7 +2019,7 @@ mod tests {
     #[track_caller]
     fn assert_taken(dir: &Path) {
         let before = tree(dir);
-        let Err(error) = Store::open(dir, *NOW) else {
+        let Err(error) = Store::open(dir, u64::MAX, *NOW) else {
             panic!("a second store opens");
         };
         let expected = format!("cannot use {}: another forebay runs on it", dir.display());
@@ -2167,5 +2257,288 @@ mod tests {
             store.files.index.size(),
             (object.len() + file(&key("/kept"), &keep(soon)).len()) as u64
         );
+    }
+    /// The objects of the tests of eviction, whose files are all of one size.
+    const SMALL: [&str; 11] = [
+        "/0", "/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8", "/9", "/a",
+    ];
+
+    /// The size of the file of one of `SMALL`.
+    fn small_size() -> u64 {
+        file(&key(SMALL[0]), &head()).len() as u64
+    }
+
+    fn after(seconds: usize) -> SystemTime {
+        *NOW + Duration::from_secs(seconds as u64)
+    }
+
+    /// Stores one of `SMALL`, whose body ends at `now`.
+    async fn put_small(store: &Store, name: &str, head: Head, now: SystemTime) {
+        let mut writer = store.write(&key(name), head).await.unwrap();
+        writer.write("body".into()).await.unwrap();
+        writer.end(now).await.unwrap();
+    }
+
+    /// Which of `SMALL` the store has. Checks that the files are those of the
+    /// index, and nothing else.
+    #[track_caller]
+    fn left(store: &Store) -> Vec<&'static str> {
+        let is_there = |name: &&str| store.state(&key(name)).is_some();
+        let left: Vec<_> = SMALL.into_iter().filter(is_there).collect();
+        for name in SMALL {
+            let path = path(store, &key(name));
+            assert_eq!(path.is_file(), left.contains(&name), "the file of {name}");
+        }
+        assert_eq!(files_in(&store.files.objects).len(), left.len());
+        assert_eq!(files_in(&store.files.tmp), BTreeSet::new());
+        assert_eq!(store.files.index.size(), left.len() as u64 * small_size());
+        left
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn objects_that_pass_the_size_make_room_down_to_nine_tenths_of_it() {
+        for (size, most, first_left) in [
+            (10 * small_size(), 10, 2),
+            (10 * small_size() - 1, 9, 2),
+            (2 * small_size(), 2, 2),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let store = Store::open(dir.path(), size, *NOW).unwrap();
+            for (i, name) in SMALL[..most].iter().enumerate() {
+                put_small(&store, name, head(), after(i)).await;
+            }
+            assert_eq!(left(&store), SMALL[..most], "at or below {size}");
+            put_small(&store, SMALL[most], head(), after(most)).await;
+            assert_eq!(left(&store), SMALL[first_left..=most], "above {size}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_past_its_keep_time_goes_before_one_used_longer_ago() {
+        for (now, expected) in [
+            (99, &SMALL[2..]),
+            (100, &["/0", "/1", "/2", "/3", "/4", "/5", "/7", "/9", "/a"]),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let store = Store::open(dir.path(), 10 * small_size(), *NOW).unwrap();
+            for (i, name) in SMALL[..10].iter().enumerate() {
+                let head = match *name {
+                    "/6" | "/8" => keep(after(100)),
+                    _ => head(),
+                };
+                put_small(&store, name, head, after(i)).await;
+            }
+            put_small(&store, "/a", head(), after(now)).await;
+            assert_eq!(left(&store), expected, "after {now} seconds");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_that_was_read_later_stays_longer() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), 10 * small_size(), *NOW).unwrap();
+        for (i, name) in SMALL[..10].iter().enumerate() {
+            put_small(&store, name, head(), after(i)).await;
+        }
+        for (name, now) in [("/1", 20), ("/0", 21)] {
+            store.read(&key(name), after(now)).await.unwrap().unwrap();
+        }
+        put_small(&store, "/a", head(), after(22)).await;
+        let expected = ["/0", "/1", "/4", "/5", "/6", "/7", "/8", "/9", "/a"];
+        assert_eq!(left(&store), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_with_a_smaller_size_removes_those_born_first() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        for (i, name) in SMALL.iter().enumerate() {
+            let times = times(*NOW - Duration::from_secs(i as u64));
+            put_small(&store, name, Head { times, ..head() }, after(i)).await;
+        }
+        drop(store);
+        for (size, expected) in [(11, 11), (10, 9), (9, 9), (5, 4)] {
+            let store = Store::open(dir.path(), size * small_size(), after(20)).unwrap();
+            assert_eq!(left(&store), SMALL[..expected], "with room for {size}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_above_nine_tenths_of_the_size_goes_after_everything_else() {
+        let size = 10 * small_size();
+        for length in [size * 9 / 10, size, 100_000] {
+            let dir = TempDir::new().unwrap();
+            let store = Store::open(dir.path(), size, *NOW).unwrap();
+            for name in &SMALL[..3] {
+                put_small(&store, name, head(), *NOW).await;
+            }
+            let large = vec![7; length as usize];
+            let mut writer = store.write(&key("/large"), head()).await.unwrap();
+            let reader = writer.source().reader();
+            writer.write(large.clone().into()).await.unwrap();
+            let source = writer.source();
+            writer.end(after(1)).await.unwrap();
+            assert!(left(&store).is_empty(), "after one of {length} bytes");
+            assert_eq!(store.state(&key("/large")), None);
+            assert!(body(reader).await == large);
+            assert!(body(source.reader()).await == large);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_reads_to_the_end_what_made_room() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), 200_000, *NOW).unwrap();
+        let old = vec![1; 150_000];
+        put(&store, &key("/old"), head(), &[&old]).await;
+        let mut reader = store.read(&key("/old"), *NOW).await.unwrap().unwrap();
+        let begin = part(&mut reader).await.unwrap();
+        let mut writer = store.write(&key("/new"), head()).await.unwrap();
+        writer.write(vec![2; 100_000].into()).await.unwrap();
+        writer.end(after(1)).await.unwrap();
+        assert!(!path(&store, &key("/old")).exists());
+        assert!(store.state(&key("/new")).is_some());
+        assert!([&begin[..], &body(reader).await].concat() == old);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_removed_leaves_its_turn_to_the_next() {
+        for (stuck, expected) in [
+            (&SMALL[..0], &SMALL[2..]),
+            (
+                &SMALL[..2],
+                &["/0", "/1", "/4", "/5", "/6", "/7", "/8", "/9", "/a"],
+            ),
+            (&SMALL[..10], &SMALL[..10]),
+            (&SMALL[..], &SMALL[..]),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let store = Store::open(dir.path(), 10 * small_size(), *NOW).unwrap();
+            for (i, name) in SMALL.iter().enumerate() {
+                let path = path(&store, &key(name));
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                if stuck.contains(name) {
+                    fs::create_dir(&path).unwrap();
+                } else {
+                    fs::write(&path, file(&key(name), &head())).unwrap();
+                }
+                let object = Object {
+                    size: small_size(),
+                    state: state(head().times),
+                    last_used: after(i),
+                };
+                store
+                    .files
+                    .index
+                    .insert(id(key(name).as_str().as_bytes()), object);
+            }
+            let files = store.files.clone();
+            let (done, is_done) = mpsc::channel();
+            thread::spawn(move || {
+                files.evict(after(11));
+                let _ = done.send(());
+            });
+            let ended = is_done.recv_timeout(Duration::from_secs(10));
+            ended.expect("the removal comes to an end");
+            let is_there = |name: &&str| store.state(&key(name)).is_some();
+            let left: Vec<_> = SMALL.into_iter().filter(is_there).collect();
+            assert_eq!(left, expected, "with {stuck:?} that cannot be removed");
+            for name in SMALL {
+                let is_there = path(&store, &key(name)).exists();
+                assert_eq!(is_there, left.contains(&name), "the file of {name}");
+            }
+        }
+    }
+
+    /// Returns when another thread has brought `is_so` about. The test fails
+    /// when that takes 10 seconds.
+    #[track_caller]
+    fn spin_until(is_so: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !is_so() {
+            assert!(start.elapsed() < Duration::from_secs(10), "it never is");
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_store_closes_after_a_removal_that_runs_and_removes_nothing_later() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), 10 * small_size(), *NOW).unwrap();
+        let files = store.files.clone();
+        runtime_with_one_thread().block_on(async {
+            for (i, name) in SMALL[..10].iter().enumerate() {
+                put_small(&store, name, head(), after(i)).await;
+            }
+            let late = store.write(&key("/late"), head()).await.unwrap();
+            let eviction = files.lock_eviction();
+            let ending = store.clone();
+            let ending = thread::spawn(move || {
+                runtime_with_one_thread().block_on(put_small(&ending, "/a", head(), after(10)));
+            });
+            spin_until(|| files.index.size() > files.size);
+            let closing = thread::spawn(move || {
+                runtime_with_one_thread().block_on(store.close());
+                store
+            });
+            spin_until(|| files.begin_change().is_err());
+            assert_taken(dir.path());
+            assert!(!closing.is_finished());
+            assert_eq!(files_in(&files.objects).len(), 11);
+            drop(eviction);
+            let store = closing.join().unwrap();
+            let after_close = tree(&files.objects);
+            assert_eq!(after_close.values().flatten().count(), 9);
+            ending.join().unwrap();
+            assert!(late.end(after(11)).await.is_err());
+            assert!(store.remove(&key("/a")).await.is_err());
+            assert!(tree(&files.objects) == after_close);
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_leaves_it_to_the_one_who_makes_room_already() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), 10 * small_size(), *NOW).unwrap();
+        store.files.lock_eviction().is_running = true;
+        for (i, name) in SMALL.iter().enumerate() {
+            put_small(&store, name, head(), after(i)).await;
+        }
+        assert_eq!(left(&store), SMALL);
+        let mut eviction = store.files.lock_eviction();
+        assert_eq!(eviction.asked, Some(after(10)));
+        eviction.is_running = false;
+        drop(eviction);
+        store.files.evict(after(11));
+        assert_eq!(left(&store), SMALL[2..]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn objects_stored_at_once_are_within_the_size_when_all_are_stored() {
+        const WRITERS: usize = 32;
+        let dir = TempDir::new().unwrap();
+        let size = 10 * small_size();
+        let store = Store::open(dir.path(), size, *NOW).unwrap();
+        for round in 0..100 {
+            let mut ends = JoinSet::new();
+            let barrier = Arc::new(Barrier::new(WRITERS));
+            for i in 0..WRITERS {
+                let mut writer = store.write(&key(&format!("/{i}")), head()).await.unwrap();
+                writer.write("body".into()).await.unwrap();
+                let barrier = barrier.clone();
+                ends.spawn(async move {
+                    barrier.wait().await;
+                    writer.end(after(round)).await
+                });
+            }
+            for ended in ends.join_all().await {
+                ended.unwrap();
+            }
+            let in_index = store.files.index.size();
+            assert!(in_index <= size, "{in_index} bytes in round {round}");
+            let files = tree(&store.files.objects);
+            let on_disk: usize = files.values().flatten().map(Vec::len).sum();
+            assert_eq!(on_disk as u64, in_index, "in round {round}");
+        }
     }
 }

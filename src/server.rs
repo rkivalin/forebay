@@ -31,7 +31,8 @@ pub struct Server {
 /// `clock`. An error says what could not be done.
 pub async fn start(config: Config, clock: Clock) -> io::Result<Server> {
     let now = clock();
-    let store = spawn_blocking(move || Store::open(&config.cache.dir, now))
+    let cache = config.cache;
+    let store = spawn_blocking(move || Store::open(&cache.dir, cache.size, now))
         .await
         .unwrap_or_else(|error| Err(io::Error::other(error)))?;
     let listener = TcpListener::bind(config.listen).await.map_err(|error| {
