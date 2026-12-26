@@ -5,7 +5,7 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype and **not ready for use**. It has the three milestones of
+It is a prototype and **not ready for use**. It has the four milestones of
 [doc/design.md](doc/design.md):
 
 - It stores the response to a GET where the headers of the origin allow it
@@ -28,6 +28,8 @@ It is a prototype and **not ready for use**. It has the three milestones of
   are at nine tenths of it: first those past their keep time (§6 of the
   design), then the ones that were used longest ago. A file that is still
   being written does not count, so the disk needs some room above `size`.
+- An upstream may have more than one address, and another answers when the
+  first is down.
 - A `PURGE` with a token removes an object ([below](#purge)).
 - A `Cache-Status` header (RFC 9211) in each response of an origin and a
   field in the log say what the cache did.
@@ -54,7 +56,7 @@ size = "5GB"
 
 [[route]]
 host = "www.example.com"
-upstream = "192.0.2.10:8080"
+upstream = ["192.0.2.10:8080", "192.0.2.20:8080"]
 
 [[route]]
 host = "files.example.com"
@@ -82,6 +84,14 @@ start on the same directory.
 
 The first route that matches takes a request, and a request that no route
 takes gets a 404. §4 of the design has the rest.
+
+An upstream is one address or a list of them, for servers that give the same
+answers. A request goes to the first address of the list that is up. A GET or
+a HEAD without a body goes on to the next one when the connection does not
+open within 5 seconds, or when the answer is a 502, 503 or 504. An address is
+down once a connection to it did not open, and gets no requests until forebay,
+which tries every 2 seconds, can connect to it again. §7 of the design has the
+rest.
 
 With that in `forebay.toml`, and an origin of yours as the upstream:
 
