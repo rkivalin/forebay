@@ -1612,12 +1612,16 @@ mod tests {
 
     #[test]
     fn a_directory_with_something_and_no_mark_is_refused_and_stays_as_it_was() {
-        for (dirs, file) in [
-            (vec!["lost+found"], None),
-            (vec![], Some("file")),
-            (vec!["objects/00"], Some("objects/00/file")),
-            (vec!["objects", "tmp"], Some("tmp/file")),
-            (vec!["forebay"], Some("forebay/file")),
+        let elsewhere = TempDir::new().unwrap();
+        let target = elsewhere.path().join("file");
+        fs::write(&target, "of somebody else").unwrap();
+        for (dirs, file, link) in [
+            (vec!["lost+found"], None, None),
+            (vec![], Some("file"), None),
+            (vec!["objects/00"], Some("objects/00/file"), None),
+            (vec!["objects", "tmp"], Some("tmp/file"), None),
+            (vec!["forebay"], Some("forebay/file"), None),
+            (vec![], None, Some("forebay")),
         ] {
             let dir = TempDir::new().unwrap();
             for name in &dirs {
@@ -1626,9 +1630,12 @@ mod tests {
             if let Some(name) = file {
                 fs::write(dir.path().join(name), "of somebody else").unwrap();
             }
+            if let Some(name) = link {
+                symlink(&target, dir.path().join(name)).unwrap();
+            }
             let before = tree(dir.path());
             let Err(error) = Store::open(dir.path(), *NOW) else {
-                panic!("the store opens with {dirs:?} and {file:?}");
+                panic!("the store opens with {dirs:?}, {file:?} and a link {link:?}");
             };
             let expected = format!(
                 "cannot use {}: it is not empty and has no file forebay, which marks a cache. \
