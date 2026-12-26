@@ -109,21 +109,31 @@ impl Origin {
 /// Starts an origin that sends `answer`, byte for byte, to the first request
 /// of each connection and closes it.
 pub async fn start_raw(answer: &'static str) -> SocketAddr {
+    start_raw_told(answer).await.0
+}
+
+/// Starts an origin like that of `start_raw`, and gives the other end of the
+/// connection of each request that it gets.
+pub async fn start_raw_told(
+    answer: &'static str,
+) -> (SocketAddr, mpsc::UnboundedReceiver<SocketAddr>) {
+    let (sender, peers) = mpsc::unbounded_channel();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
-            let (stream, _) = listener.accept().await.unwrap();
+            let (stream, peer) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
             let mut line = String::new();
             while line != "\r\n" {
                 line.clear();
                 stream.read_line(&mut line).await.unwrap();
             }
+            let _ = sender.send(peer);
             stream.write_all(answer.as_bytes()).await.unwrap();
         }
     });
-    address
+    (address, peers)
 }
 
 impl Exchange {

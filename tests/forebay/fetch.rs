@@ -1,4 +1,4 @@
-use std::{fs, net::SocketAddr, path::Path, time::Duration};
+use std::{collections::HashSet, fs, net::SocketAddr, path::Path, time::Duration};
 
 use http_body_util::BodyExt;
 use hyper::{
@@ -18,7 +18,7 @@ use crate::{
     Body, Forebay, cache_status,
     client::{self, Client, part, status_and_text},
     exchange, files, fresh, get, head, headers, in_time, log, no_upstream, object_files,
-    origin::{Origin, start_raw},
+    origin::{Origin, start_raw, start_raw_told},
     passed, route_to, start_for, whole,
 };
 
@@ -545,6 +545,51 @@ async fn a_fetch_uses_no_connection_that_the_origin_has_closed() {
     origin.break_connections();
     forebay.has_seen_all().await;
     store(&forebay, &mut origin, fresh("new")).await;
+}
+
+/// Checks that a fetch is a 502 after so many requests, each on a connection
+/// of its own, when `answer` is all that comes on each before it closes.
+async fn check_requests(answer: &'static str, requests: usize) {
+    let (upstream, mut peers) = start_raw_told(answer).await;
+    let forebay = start_for(upstream).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let response = client.send(get("/")).await;
+    assert_eq!(
+        status_and_text(response).await,
+        (
+            StatusCode::BAD_GATEWAY,
+            "the upstream gave no response\n".to_owned()
+        )
+    );
+    let start: String = answer.chars().take(50).collect();
+    assert_eq!(peers.len(), requests, "requests that got {start:?}");
+    let mut different = HashSet::new();
+    while let Ok(peer) = peers.try_recv() {
+        assert!(different.insert(peer), "{peer} sent two requests");
+    }
+}
+
+#[tokio::test]
+async fn a_head_that_cannot_be_read_is_not_asked_for_again() {
+    let many = format!("HTTP/1.1 200 OK\r\n{}\r\n", "x-a: 1\r\n".repeat(101));
+    for answer in [
+        "garbage\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ncontent-length: x\r\n\r\n",
+        many.leak(),
+    ] {
+        check_requests(answer, 1).await;
+    }
+}
+
+#[tokio::test]
+async fn a_head_that_breaks_off_is_asked_for_once_more() {
+    for answer in [
+        "",
+        "HTTP/1.1 200 OK\r\ncontent-le",
+        "HTTP/1.1 103 Early Hints\r\nlink: </a>\r\n\r\n",
+    ] {
+        check_requests(answer, 2).await;
+    }
 }
 
 #[tokio::test]

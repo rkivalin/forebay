@@ -73,9 +73,14 @@ impl Destination {
 pub enum NoResponse {
     /// The connection did not open.
     NotOpened,
-    /// The connection broke.
+    /// The connection broke before the whole head of a response had arrived.
+    /// Those who wait for a fetch get it too when that ends without telling
+    /// what it got.
     Broken,
-    /// The connection did not open in time, or the head did not arrive.
+    /// What came in place of the head cannot be read, or is too large.
+    UnreadableHead,
+    /// The connection did not open in time, or the head did not arrive in
+    /// time.
     Late,
     /// The upstream switched to another protocol.
     SwitchedProtocol,
@@ -338,6 +343,9 @@ impl Fetcher {
                 Ok(Ok(response)) => break response,
                 Ok(Err(error)) if is_connect_timeout(&error) => return Err(NoResponse::Late),
                 Ok(Err(error)) if error.is_connect() => return Err(NoResponse::NotOpened),
+                Ok(Err(error)) if is_unreadable_head(&error) => {
+                    return Err(NoResponse::UnreadableHead);
+                }
                 Ok(Err(_)) => return Err(NoResponse::Broken),
                 Err(_) if *last_move.borrow() + HEAD_TIMEOUT > deadline => {}
                 Err(_) => return Err(NoResponse::Late),
@@ -566,6 +574,13 @@ fn is_connect_timeout(error: &legacy::Error) -> bool {
         && iter::successors(error.source(), |&error| error.source())
             .filter_map(|error| error.downcast_ref::<io::Error>())
             .any(|error| error.kind() == io::ErrorKind::TimedOut)
+}
+
+fn is_unreadable_head(error: &legacy::Error) -> bool {
+    error
+        .source()
+        .and_then(|error| error.downcast_ref::<hyper::Error>())
+        .is_some_and(hyper::Error::is_parse)
 }
 
 /// Whether `Transfer-Encoding` is there and says anything but a single
