@@ -1,6 +1,6 @@
 //! An upstream of more than one address.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -8,16 +8,18 @@ use hyper::{
     header::{CACHE_CONTROL, CONTENT_LENGTH, ETAG, IF_NONE_MATCH},
 };
 use tokio::{
+    io::AsyncReadExt,
+    net::{TcpListener, TcpSocket},
     task::JoinHandle,
-    time::{Instant, pause, resume},
+    time::{Instant, pause, resume, sleep},
 };
 
 use crate::{
     Body, BodySender, Forebay, cache_status,
     client::{Client, status_and_text},
-    fresh, get, no_upstream, object_files,
+    fresh, get, in_time, no_upstream, object_files,
     origin::{Exchange, Origin},
-    passed, silent_upstream, start, store,
+    passed, silent_upstream, start, start_for, store,
     timeouts::{assert_elapsed, bounded},
     whole,
 };
@@ -364,4 +366,262 @@ async fn a_pass_that_is_not_repeatable_goes_to_one_address() {
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         second.got_nothing();
     }
+}
+
+/// Has an address whose connections were refused open them.
+fn open(socket: TcpSocket) -> Origin {
+    Origin::start_on(socket.listen(16).unwrap())
+}
+
+/// Has forebay put back each address that is down and whose connections open.
+async fn wait_for_a_try() {
+    pause();
+    sleep(Duration::from_secs(3)).await;
+    resume();
+}
+
+/// Checks that `origin` gets a request of each kind, and no other does.
+async fn check_goes_to(forebay: &Forebay, origin: &mut Origin, others: &mut [&mut Origin]) {
+    for request in repeatable().into_iter().chain(single()) {
+        let method = request.method().clone();
+        let response = send(forebay, request);
+        // It has no lifetime, so it is not stored.
+        origin.request().await.answer(Response::new(whole("here")));
+        check(response.await.unwrap(), &method, 200, "here").await;
+        forebay.no_fetch_runs().await;
+        for other in &mut *others {
+            other.got_nothing();
+        }
+    }
+}
+
+/// Checks that a request of each kind gets the 502 of a connection that did
+/// not open, and takes no time.
+async fn check_is_answered_at_once(forebay: &Forebay) {
+    pause();
+    let start = Instant::now();
+    for request in repeatable().into_iter().chain(single()) {
+        let method = request.method().clone();
+        let response = send(forebay, request).await.unwrap();
+        assert_eq!(cache_status(&response), "");
+        check(response, &method, 502, "the upstream gave no response\n").await;
+    }
+    assert!(start.elapsed() < Duration::from_secs(1));
+    resume();
+}
+
+#[tokio::test]
+async fn an_address_is_down_until_a_connection_opens() {
+    for request in repeatable() {
+        let (socket, refused) = no_upstream();
+        let mut second = Origin::start().await;
+        let forebay = start_for_all(&[refused, second.address()]).await;
+        let response = send(&forebay, request);
+        second
+            .request()
+            .await
+            .answer(Response::new(whole("second")));
+        response.await.unwrap();
+
+        let mut first = open(socket);
+        check_goes_to(&forebay, &mut second, &mut [&mut first]).await;
+        wait_for_a_try().await;
+        check_goes_to(&forebay, &mut first, &mut [&mut second]).await;
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_goes_to_one_address_finds_it_down_for_the_next() {
+    for request in single() {
+        let (socket, refused) = no_upstream();
+        let mut second = Origin::start().await;
+        let forebay = start_for_all(&[refused, second.address()]).await;
+        let response = send(&forebay, request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let mut first = open(socket);
+        check_goes_to(&forebay, &mut second, &mut [&mut first]).await;
+    }
+}
+
+#[tokio::test]
+async fn a_connection_that_is_not_open_in_5_seconds_takes_an_address_down() {
+    let (_silent, silent) = silent_upstream().await;
+    let mut second = Origin::start().await;
+    let forebay = start_for_all(&[silent, second.address()]).await;
+    pause();
+    for seconds in [5, 0] {
+        let start = Instant::now();
+        let response = send(&forebay, passed("/"));
+        let exchange = bounded(second.request()).await;
+        let elapsed = start.elapsed().as_secs();
+        assert_eq!(elapsed, seconds);
+        exchange.answer(fresh("second"));
+        response.await.unwrap();
+    }
+}
+
+/// Returns when `listener` has got a connection, and checks that the other end
+/// closes it with nothing sent.
+async fn accept_closed(listener: &TcpListener) {
+    let (mut stream, _) = bounded(listener.accept()).await.unwrap();
+    let read = stream.read(&mut [0]).await.unwrap();
+    assert_eq!(read, 0, "forebay sent something");
+}
+
+#[tokio::test]
+async fn forebay_tries_every_2_seconds() {
+    let (socket, refused) = no_upstream();
+    let forebay = start_for_all(&[refused]).await;
+    pause();
+    let start = Instant::now();
+    send(&forebay, passed("/")).await.unwrap();
+    // The tries after 2 and 4 seconds are refused.
+    sleep(Duration::from_secs(5)).await;
+    let listener = socket.listen(16).unwrap();
+    accept_closed(&listener).await;
+    assert_eq!(start.elapsed().as_secs(), 6);
+    // It is up, and nothing more is tried.
+    tokio::select! {
+        _ = listener.accept() => panic!("forebay opened another connection"),
+        () = sleep(Duration::from_secs(60)) => {}
+    }
+}
+
+#[tokio::test]
+async fn a_try_has_5_seconds_too() {
+    let ((listener, _first), silent) = silent_upstream().await;
+    let forebay = start_for_all(&[silent]).await;
+    pause();
+    let start = Instant::now();
+    let response = bounded(send(&forebay, passed("/"))).await.unwrap();
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    // The first try is in progress and stays without an answer.
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(start.elapsed().as_secs(), 8);
+    listener.accept().await.unwrap();
+    accept_closed(&listener).await;
+    assert_eq!(start.elapsed().as_secs(), 5 + 2 + 5 + 2);
+}
+
+#[tokio::test]
+async fn a_request_is_answered_at_once_when_every_address_is_down() {
+    for count in [1, 2] {
+        let refused: Vec<_> = (0..count).map(|_| no_upstream()).collect();
+        let addresses: Vec<_> = refused.iter().map(|(_, address)| *address).collect();
+        let forebay = start_for_all(&addresses).await;
+        let response = send(&forebay, get("/")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let mut origins: Vec<_> = refused
+            .into_iter()
+            .map(|(socket, _)| open(socket))
+            .collect();
+        check_is_answered_at_once(&forebay).await;
+        for origin in &mut origins {
+            origin.got_nothing();
+        }
+        wait_for_a_try().await;
+        check_goes_to(&forebay, &mut origins[0], &mut []).await;
+    }
+}
+
+#[tokio::test]
+async fn a_stale_object_is_served_while_every_address_is_down() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    store_stale(&forebay, &mut origin).await;
+    let (first, second) = (no_upstream(), no_upstream());
+    let forebay = forebay.restart(&route_to_all(&[first.1, second.1])).await;
+    // The first finds them down, and the second once a fetch may run again.
+    for ttl in [0, -9] {
+        let response = send(&forebay, get("/")).await.unwrap();
+        let stale = match ttl {
+            0 => "forebay; fwd=stale; ttl=0; detail=stale-if-error",
+            _ => "forebay; hit; ttl=-9; detail=stale-if-error",
+        };
+        assert_eq!(cache_status(&response), stale);
+        check(response, &Method::GET, 200, "old").await;
+        forebay.clock.advance(9);
+    }
+    // Past its if-error time.
+    let response = send(&forebay, get("/")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn an_address_that_opens_connections_is_not_down() {
+    for what in ["503", "drops", "late"] {
+        let mut first = Origin::start().await;
+        let mut second = Origin::start().await;
+        let forebay = start_for_all(&[first.address(), second.address()]).await;
+        let response = send(&forebay, get("/"));
+        let exchange = first.request().await;
+        match what {
+            "503" => {
+                exchange.answer(failure(503, "first"));
+                second
+                    .request()
+                    .await
+                    .answer(Response::new(whole("second")));
+                response.await.unwrap();
+            }
+            "drops" => {
+                drop(exchange);
+                drop(first.request().await);
+                response.await.unwrap();
+            }
+            _ => {
+                pause();
+                bounded(response).await.unwrap();
+                resume();
+            }
+        }
+        check_goes_to(&forebay, &mut first, &mut [&mut second]).await;
+    }
+}
+
+#[tokio::test]
+async fn an_address_is_the_same_one_in_every_route() {
+    let (socket, shared) = no_upstream();
+    let mut second = Origin::start().await;
+    let mut third = Origin::start().await;
+    let forebay = start(&format!(
+        r#"
+        [[route]]
+        path = "/pub/"
+        upstream = ["{}", "{shared}"]
+        [[route]]
+        upstream = ["{shared}", "{}"]
+        "#,
+        second.address(),
+        third.address(),
+    ))
+    .await;
+    // While a request waits for the first address of one route, another finds
+    // the shared one down.
+    let waiting = send(&forebay, passed("/pub/"));
+    let exchange = second.request().await;
+    let response = send(&forebay, passed("/"));
+    third.request().await.answer(fresh("third"));
+    check(response.await.unwrap(), &Method::GET, 200, "third").await;
+    let mut first = open(socket);
+    exchange.answer(failure(503, "second"));
+    check(waiting.await.unwrap(), &Method::GET, 503, "second").await;
+    first.got_nothing();
+
+    wait_for_a_try().await;
+    let waiting = send(&forebay, passed("/pub/"));
+    second.request().await.answer(failure(503, "second"));
+    first.request().await.answer(fresh("first"));
+    check(waiting.await.unwrap(), &Method::GET, 200, "first").await;
+}
+
+#[tokio::test]
+async fn a_shutdown_does_not_wait_for_an_address_that_is_down() {
+    let (_socket, refused) = no_upstream();
+    let forebay = start_for_all(&[refused]).await;
+    send(&forebay, passed("/")).await.unwrap();
+    pause();
+    let start = Instant::now();
+    in_time(forebay.shutdown()).await;
+    assert!(start.elapsed() < Duration::from_secs(1));
 }

@@ -45,6 +45,8 @@ from them, it says so, and the design holds.
 - `src/index.rs` keeps in memory what is stored: the size of each object,
   its times, when it was last used and when a fetch for it last failed, and
   the order in which they are evicted.
+- `src/upstream.rs` has the addresses of the upstreams. It keeps which of them
+  are down, and tries to connect to those until it can.
 - `src/fetch.rs` sends the requests to the upstreams, and has the fetch: one
   at a time for a key, which revalidates the object that is there, stores
   what comes or refreshes the object, and tells all who wait. It has the

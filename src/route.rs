@@ -2,12 +2,13 @@
 
 use crate::config::Route;
 
-/// The first of `routes` that takes a request for `host` and `path`.
+/// The position of the first of `routes` that takes a request for `host` and
+/// `path`.
 ///
 /// `host` is what the request says, with its port if it has one.
-pub fn find<'a>(routes: &'a [Route], host: &str, path: &str) -> Option<&'a Route> {
+pub fn find(routes: &[Route], host: &str, path: &str) -> Option<usize> {
     let host = without_port(host);
-    routes.iter().find(|route| {
+    routes.iter().position(|route| {
         let host_matches = route
             .host
             .as_deref()
@@ -44,7 +45,7 @@ mod tests {
     #[track_caller]
     fn check(routes: &[Route], cases: &[(&str, &str, Option<&str>)]) {
         for &(host, path, expected) in cases {
-            let found = find(routes, host, path).map(|route| route.upstream[0].as_str());
+            let found = find(routes, host, path).map(|at| routes[at].upstream[0].as_str());
             assert_eq!(found, expected, "{host:?} {path:?}");
         }
     }

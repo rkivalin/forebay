@@ -29,6 +29,7 @@ use crate::{
     route,
     store::{Reader, Store},
     token::Token,
+    upstream::Upstream,
 };
 
 /// A response that forebay makes itself: its status and its text.
@@ -99,6 +100,8 @@ pub struct Body {
 /// Answers requests.
 pub struct Handler {
     routes: Vec<Route>,
+    /// That of each route, in the order of the routes.
+    upstreams: Vec<Upstream>,
     /// Without it nothing can be purged.
     purge_token: Option<Token>,
     store: Store,
@@ -109,6 +112,7 @@ pub struct Handler {
 impl Handler {
     pub fn new(routes: Vec<Route>, purge_token: Option<Token>, store: Store, clock: Clock) -> Self {
         Self {
+            upstreams: Upstream::for_each(routes.iter().map(|route| &route.upstream[..])),
             routes,
             purge_token,
             fetcher: Fetcher::new(store.clone(), clock.clone()),
@@ -147,11 +151,11 @@ impl Handler {
         log: &mut LogLine,
     ) -> Result<Response<Content>, OwnResponse> {
         let host = host(&request)?.to_owned();
-        let route = route::find(&self.routes, &host, request.uri().path()).ok_or(NO_ROUTE)?;
+        let at = route::find(&self.routes, &host, request.uri().path()).ok_or(NO_ROUTE)?;
         if request.method().as_str() == "PURGE" {
             return self.purge(&host, &request, log).await;
         }
-        let to = Destination::new(&host, route.upstream.clone());
+        let to = Destination::new(&host, self.upstreams[at].clone());
         let decision =
             policy::decide_request(request.method(), &host, request.uri(), request.headers());
         let (response, member) = match decision {

@@ -35,10 +35,10 @@ pub async fn bounded<F: IntoFuture>(future: F) -> F::Output {
 #[tokio::test]
 async fn a_connection_that_does_not_open_is_a_504_after_5_seconds() {
     let (_silent, address) = silent_upstream().await;
-    let forebay = start_for(address).await;
-    let mut client = Client::connect(forebay.address()).await;
     pause();
     for request in [passed("/"), get("/")] {
+        let forebay = start_for(address).await;
+        let mut client = Client::connect(forebay.address()).await;
         let start = Instant::now();
         let response = bounded(client.send(request)).await;
         assert_eq!(

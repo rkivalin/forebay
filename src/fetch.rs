@@ -36,10 +36,8 @@ use crate::{
         Times,
     },
     store::{CopyError, Head, Reader, Source, Store, Writer},
+    upstream::{Address, CONNECT_TIMEOUT, Upstream},
 };
-
-/// How long a connection to an upstream has to open.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long an upstream has to send the head of its response, from when the
 /// body of the request last moved.
@@ -62,14 +60,13 @@ const CONDITIONS: [HeaderName; 6] = [
 #[derive(Clone)]
 pub struct Destination {
     host: HeaderValue,
-    upstream: Vec<Authority>,
+    upstream: Upstream,
 }
 
 impl Destination {
     /// `host` is what the upstream gets as `Host`. It has to be visible
-    /// ASCII. `upstream` has the addresses in the order in which they are
-    /// asked.
-    pub fn new(host: &str, upstream: Vec<Authority>) -> Self {
+    /// ASCII.
+    pub fn new(host: &str, upstream: Upstream) -> Self {
         let host = HeaderValue::from_str(host).expect("a host is visible ASCII");
         Self { host, upstream }
     }
@@ -546,10 +543,11 @@ impl Fetcher {
         }
     }
 
-    /// Sends a request that may reach the upstream twice to the first address,
-    /// and to the next one as long as a connection does not open or a response
+    /// Sends a request that may reach the upstream twice to the first address
+    /// that is up, and to the next one that is as long as a connection does not open or a response
     /// says that the server is unavailable. Gives the last response that came,
-    /// or why the last address gave none when no address gave one.
+    /// or why the last address gave none when no address gave one. When none is
+    /// up, that is the reason of a connection that did not open.
     /// `revalidated` is the object that the conditions of a fetch are about, if
     /// it has any.
     async fn send_repeatable(
@@ -559,7 +557,7 @@ impl Fetcher {
         revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
         let mut given = Err(NoResponse::NotOpened);
-        for address in &to.upstream {
+        for address in to.upstream.up() {
             let answer = self
                 .send_to_one(&request, &to.host, address, revalidated)
                 .await;
@@ -584,7 +582,7 @@ impl Fetcher {
         &self,
         request: &Request<()>,
         host: &HeaderValue,
-        address: &Authority,
+        address: &Arc<Address>,
         revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
         let client = self.client_for(request.method());
@@ -606,7 +604,8 @@ impl Fetcher {
     /// one, and without the headers of the connection. A GET or a HEAD without
     /// a body is sent once more, on a new connection, when the first one breaks
     /// before the head of a response has arrived, and goes on to the next
-    /// address as a fetch does. Any other request goes to one address.
+    /// address as a fetch does. Any other request goes to the first
+    /// address that is up and to no other.
     pub async fn send(
         &self,
         request: Request<Incoming>,
@@ -615,22 +614,24 @@ impl Fetcher {
         if policy::is_repeatable(request.method(), request.headers()) {
             return self.send_repeatable(request.map(|_| ()), to, None).await;
         }
-        let address = to.upstream.first().ok_or(NoResponse::NotOpened)?;
+        let address = to.upstream.up().next().ok_or(NoResponse::NotOpened)?;
         let client = self.client_for(request.method());
         self.send_with(client, request.map(Some), &to.host, address, None)
             .await
     }
 
+    /// Sends a request to this address with this client. The address is down
+    /// when the connection does not open.
     async fn send_with(
         &self,
         client: &Client<HttpConnector, RequestBody>,
         mut request: Request<Option<Incoming>>,
         host: &HeaderValue,
-        address: &Authority,
+        address: &Arc<Address>,
         revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
         request.headers_mut().insert(header::HOST, host.clone());
-        *request.uri_mut() = upstream_uri(address, request.uri());
+        *request.uri_mut() = upstream_uri(address.authority(), request.uri());
         *request.version_mut() = Version::HTTP_11;
         let is_chunked = request.headers().contains_key(header::TRANSFER_ENCODING);
         remove_connection_headers(request.headers_mut());
@@ -650,10 +651,14 @@ impl Fetcher {
             let deadline = *last_move.borrow() + HEAD_TIMEOUT;
             match timeout_at(deadline, &mut response).await {
                 Ok(Ok(response)) => break response,
-                Ok(Err(error)) if is_connect_timeout(&error) => {
-                    return Err(NoResponse::NotOpenedInTime);
+                Ok(Err(error)) if error.is_connect() => {
+                    address.did_not_open();
+                    return Err(if is_timeout(&error) {
+                        NoResponse::NotOpenedInTime
+                    } else {
+                        NoResponse::NotOpened
+                    });
                 }
-                Ok(Err(error)) if error.is_connect() => return Err(NoResponse::NotOpened),
                 Ok(Err(error)) if is_unreadable_head(&error) => {
                     return Err(NoResponse::UnreadableHead);
                 }
@@ -1017,11 +1022,10 @@ fn upstream_uri(address: &Authority, uri: &Uri) -> Uri {
         .expect("a scheme, an authority and a path make a URI")
 }
 
-fn is_connect_timeout(error: &legacy::Error) -> bool {
-    error.is_connect()
-        && iter::successors(error.source(), |&error| error.source())
-            .filter_map(|error| error.downcast_ref::<io::Error>())
-            .any(|error| error.kind() == io::ErrorKind::TimedOut)
+fn is_timeout(error: &legacy::Error) -> bool {
+    iter::successors(error.source(), |&error| error.source())
+        .filter_map(|error| error.downcast_ref::<io::Error>())
+        .any(|error| error.kind() == io::ErrorKind::TimedOut)
 }
 
 fn is_unreadable_head(error: &legacy::Error) -> bool {
@@ -1240,7 +1244,8 @@ mod tests {
         let store = Store::open(dir.path(), u64::MAX, now).unwrap();
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
         let key = Key::new("www.example.com", "/");
-        let upstream = vec![Authority::from_static("127.0.0.1:1")];
+        let address = Authority::from_static("127.0.0.1:1");
+        let upstream = Upstream::for_each([&[address][..]]).remove(0);
         let to = Destination::new("www.example.com", upstream);
         let join = |object| fetcher.join(&key, object, &Request::new(()), &to);
 
