@@ -303,7 +303,7 @@ async fn a_304_costs_the_object_nothing_when_the_store_fails() {
 }
 
 #[tokio::test]
-async fn a_body_that_cannot_be_copied_to_its_end_breaks_the_connections() {
+async fn an_object_whose_body_cannot_be_read_breaks_the_connections_and_is_removed() {
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
     let lines = &[("cache-control", "max-age=60"), ("etag", "\"a\"")];
@@ -326,7 +326,9 @@ async fn a_body_that_cannot_be_copied_to_its_end_breaks_the_connections() {
     forebay.no_fetch_runs().await;
     assert!(files(&forebay.dir.path().join("tmp")).is_empty());
 
-    // The object is damaged, and is fetched like one that is absent.
+    assert!(object_files(forebay.dir.path()).is_empty());
+
+    // The next request fetches it like one that is absent.
     let mut client = Client::connect(forebay.address()).await;
     let (response, ()) = tokio::join!(client.send(get("/")), async {
         let exchange = origin.request().await;
@@ -334,5 +336,7 @@ async fn a_body_that_cannot_be_copied_to_its_end_breaks_the_connections() {
         let lines = &[("cache-control", "max-age=60")];
         exchange.answer(response(StatusCode::OK, lines, "new"));
     });
+    let expected = "forebay; fwd=uri-miss; fwd-status=200; stored";
+    assert_eq!(cache_status(&response), expected);
     assert_eq!(status_and_text(response).await.1, "new");
 }

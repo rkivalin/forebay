@@ -29,7 +29,7 @@ use tokio::{
 use crate::{
     Clock,
     policy::{self, CONNECTION_HEADERS, FetchDecision, Key, ObjectState, Times},
-    store::{Head, Reader, Source, Store, Writer},
+    store::{CopyError, Head, Reader, Source, Store, Writer},
 };
 
 /// How long a connection to an upstream has to open.
@@ -267,12 +267,7 @@ impl Fetcher {
                 None => waiters.give(NotStored { response, detail }),
             };
         }
-        if let Err(error) = self.store.remove(key).await {
-            tracing::warn!(
-                "cannot remove the object of {}: {error}",
-                key.without_query()
-            );
-        }
+        self.remove(key).await;
         drop(place);
         if decision == FetchDecision::NotRefreshed {
             return waiters.tell(Outcome::Nothing);
@@ -303,14 +298,23 @@ impl Fetcher {
     async fn read(&self, key: &Key) -> Option<Reader> {
         let read = self.store.read(key, (self.clock)()).await;
         read.unwrap_or_else(|error| {
-            tracing::warn!("cannot read the object of {}: {error}", key.without_query());
+            log_not_read(key, &error);
             None
         })
     }
 
+    async fn remove(&self, key: &Key) {
+        if let Err(error) = self.store.remove(key).await {
+            tracing::warn!(
+                "cannot remove the object of {}: {error}",
+                key.without_query()
+            );
+        }
+    }
+
     /// Stores an object again with new times and with the headers of a 304
-    /// laid over its own. When that does not succeed, the store stays as it
-    /// was.
+    /// laid over its own. When its body cannot be read, it is removed. When it
+    /// cannot be stored for another reason, the store stays as it was.
     async fn refresh(
         &self,
         place: Place,
@@ -338,7 +342,13 @@ impl Fetcher {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(error) => {
-                    log_not_stored(&place.key, &error);
+                    match error {
+                        CopyError::NotRead(error) => {
+                            log_not_read(&place.key, &error);
+                            self.remove(&place.key).await;
+                        }
+                        CopyError::NotWritten(error) => log_not_stored(&place.key, &error),
+                    }
                     // A request that comes now is not to join.
                     drop(place);
                     return;
@@ -686,6 +696,10 @@ fn fetch_request<B>(request: &Request<B>) -> Request<()> {
         HeaderValue::from_static("identity"),
     );
     fetch
+}
+
+fn log_not_read(key: &Key, error: &io::Error) {
+    tracing::warn!("cannot read the object of {}: {error}", key.without_query());
 }
 
 fn log_not_stored(key: &Key, error: &io::Error) {

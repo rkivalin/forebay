@@ -272,15 +272,19 @@ impl Writer {
     ///
     /// After an error, or when it is dropped in the middle, the object cannot
     /// be completed, as after a part that was not [written](Self::write).
-    pub async fn copy(&mut self, from: &mut Reader) -> io::Result<bool> {
-        self.check()?;
+    pub async fn copy(&mut self, from: &mut Reader) -> Result<bool, CopyError> {
+        self.check().map_err(CopyError::NotWritten)?;
         self.is_broken = true;
-        let length = from.next_length(MAX_COPY_LENGTH).await?;
+        let length = from
+            .next_length(MAX_COPY_LENGTH)
+            .await
+            .map_err(CopyError::NotRead)?;
         if length > 0 {
             let (source, target) = (from.source.file.clone(), self.file.source.file.clone());
             let start = from.source.body_start + from.position;
             let position = self.file.source.body_start + self.file.progress.borrow().written;
-            blocking(move || copy(&source, start, &target, position, length)).await?;
+            let copied = blocking(move || Ok(copy(&source, start, &target, position, length)));
+            copied.await.map_err(CopyError::NotWritten)??;
             from.position += length;
         }
         self.show(length);
@@ -320,6 +324,15 @@ impl Writer {
         }
         Ok(())
     }
+}
+
+/// Why a part of a body was not copied.
+#[derive(Debug)]
+pub enum CopyError {
+    /// The body that was copied cannot be read.
+    NotRead(io::Error),
+    /// It can be read, and the copy could not be written.
+    NotWritten(io::Error),
 }
 
 /// Gives readers of one object while it is written, and after it. A clone
@@ -447,8 +460,25 @@ impl Reader {
     }
 }
 
-/// Copies `length` bytes from one position to another.
+/// Copies `length` bytes from one position to another, and finds out which
+/// side it is when that fails.
 fn copy(
+    source: &OpenFile,
+    start: u64,
+    target: &OpenFile,
+    position: u64,
+    length: u64,
+) -> Result<(), CopyError> {
+    copy_range(source, start, target, position, length).map_err(|error| {
+        let mut part = vec![0; length as usize];
+        match source.read_exact_at(&mut part, start) {
+            Ok(()) => CopyError::NotWritten(error),
+            Err(error) => CopyError::NotRead(error),
+        }
+    })
+}
+
+fn copy_range(
     source: &OpenFile,
     start: u64,
     target: &OpenFile,
@@ -1467,7 +1497,9 @@ mod tests {
         file.set_len(file.metadata().unwrap().len() - 1).unwrap();
         let mut writer = store.write(&key("/a"), head()).await.unwrap();
         let mut reader = writer.source().reader();
-        let error = writer.copy(&mut old).await.unwrap_err();
+        let Err(CopyError::NotRead(error)) = writer.copy(&mut old).await else {
+            panic!("the old body cannot be read");
+        };
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         assert!(writer.copy(&mut old).await.is_err());
         assert!(writer.write("more".into()).await.is_err());
@@ -1475,6 +1507,25 @@ mod tests {
         assert!(bounded(reader.part()).await.is_err());
         assert_eq!(store.state(&key("/a")), None);
         assert_eq!(files_in(&store.files.tmp), BTreeSet::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_that_cannot_be_written_is_no_fault_of_the_old_body() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"old"]).await;
+        let mut old = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let full = File::options().write(true).open("/dev/full").unwrap();
+        writer.file.source.file = OpenFile::new(full);
+        let Err(CopyError::NotWritten(error)) = writer.copy(&mut old).await else {
+            panic!("the copy cannot be written");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        let again = writer.copy(&mut old).await;
+        assert!(matches!(again, Err(CopyError::NotWritten(_))), "{again:?}");
+        drop(writer);
+        assert_eq!(stored(&store, &key("/")).await.unwrap(), b"old");
     }
 
     #[test]
