@@ -1,0 +1,1416 @@
+//! The object files.
+
+use std::{
+    array,
+    fs::{self, File, FileType},
+    hash::{BuildHasher, RandomState},
+    io, mem,
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use hyper::{
+    HeaderMap, StatusCode,
+    body::Bytes,
+    header::{HeaderName, HeaderValue},
+};
+use sha2::{Digest, Sha256};
+use tokio::{runtime::Handle, sync::watch, task::spawn_blocking};
+
+use crate::{
+    index::{Index, Object},
+    policy::{Key, Times},
+};
+
+// The header, with its numbers in little-endian order:
+//
+//   8 bytes  MAGIC
+//   4 bytes  VERSION
+//   4 bytes  the length of the meta
+//   8 bytes  the length of the body, or UNKNOWN_LENGTH
+//
+// The meta, where a string is its length in 4 bytes and its bytes, and a time
+// is the nanoseconds from 1970 in 16 bytes, below zero before it:
+//
+//   string    the key
+//   5 times   born, fresh, while-revalidate, if-error, keep
+//   2 bytes   the status
+//   strings   the name and the value of each header, up to the end
+const MAGIC: [u8; 8] = *b"forebay\0";
+const VERSION: u32 = 1;
+const HEADER_LENGTH: usize = 24;
+const BODY_LENGTH_AT: u64 = 16;
+
+/// The length of a body that has not ended.
+const UNKNOWN_LENGTH: u64 = u64::MAX;
+
+/// The largest meta. One that says it is larger is not read.
+const MAX_META_LENGTH: usize = 1 << 20;
+
+/// The most that a reader gives at once.
+const MAX_PART_LENGTH: u64 = 64 << 10;
+
+/// What an object is but for its body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Head {
+    pub times: Times,
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+}
+
+/// The objects in a directory. A clone is the same store.
+///
+/// Its methods that are `async`, and those of what they give, do their work
+/// on files in threads where they may block. They need a tokio runtime.
+#[derive(Clone)]
+pub struct Store {
+    files: Arc<Files>,
+}
+
+impl Store {
+    /// Opens the store in `dir`, and makes the directory if there is none.
+    ///
+    /// It reads the head of every object, and removes what an earlier
+    /// forebay did not finish, every file that is not an object of this
+    /// version of the format, and the objects that are past their keep time
+    /// at `now`. A file that cannot be removed is logged and left alone. It
+    /// blocks until all of this is done.
+    pub fn open(dir: &Path, now: SystemTime) -> io::Result<Self> {
+        let files = Files {
+            objects: dir.join("objects"),
+            tmp: dir.join("tmp"),
+            index: Index::default(),
+            names: Mutex::default(),
+        };
+        for dir in [&files.objects, &files.tmp] {
+            fs::create_dir_all(dir).map_err(|error| about("make", dir, error))?;
+        }
+        files.empty_tmp()?;
+        files.fill_index(now)?;
+        Ok(Self {
+            files: Arc::new(files),
+        })
+    }
+
+    /// The times of the object with this key, or `None` when there is none.
+    /// It reads no file.
+    pub fn times(&self, key: &Key) -> Option<Times> {
+        let object = self.files.index.get(id(key.as_str().as_bytes()))?;
+        Some(object.times)
+    }
+
+    /// Gives a reader of the object with this key, or `None` when there is
+    /// none, and marks the object as used at `now`. It gives an object that
+    /// is stale or past its keep time like any other.
+    ///
+    /// An object that has times may be absent here: its file is gone, or it
+    /// is damaged or the one of another key.
+    pub async fn read(&self, key: &Key, now: SystemTime) -> io::Result<Option<Reader>> {
+        let id = id(key.as_str().as_bytes());
+        if self.files.index.get(id).is_none() {
+            return Ok(None);
+        }
+        let files = self.files.clone();
+        let object = blocking(move || files.open(id)).await?;
+        let Some(object) = object.filter(|object| object.key == key.as_str().as_bytes()) else {
+            return Ok(None);
+        };
+        self.files.index.mark_used(id, now);
+        Ok(Some(object.reader()))
+    }
+
+    /// Starts to write an object, which takes the place of the one with this
+    /// key when the writer ends.
+    ///
+    /// The error is of the kind `InvalidInput` when the key and the headers
+    /// are too large to be stored.
+    pub async fn write(&self, key: &Key, head: Head) -> io::Result<Writer> {
+        let meta = encode_meta(key, &head);
+        if meta.len() > MAX_META_LENGTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the key and the headers are too large to be stored",
+            ));
+        }
+        let id = id(key.as_str().as_bytes());
+        let files = self.files.clone();
+        let file = blocking(move || UnfinishedFile::create(files, id, head, &meta)).await?;
+        Ok(Writer {
+            file,
+            is_broken: false,
+        })
+    }
+
+    /// Removes the object with this key, if there is one. After an error the
+    /// object is still there.
+    pub async fn remove(&self, key: &Key) -> io::Result<()> {
+        let id = id(key.as_str().as_bytes());
+        let files = self.files.clone();
+        blocking(move || files.remove(id)).await
+    }
+}
+
+/// Writes the body of an object.
+///
+/// Dropped before [`end`](Self::end), it removes its file, its readers get
+/// an error after what was written, and the store stays as it was.
+pub struct Writer {
+    file: UnfinishedFile,
+    /// Whether a part was not written, or may not have been.
+    is_broken: bool,
+}
+
+impl Writer {
+    /// What gives readers of this object while it is written.
+    pub fn source(&self) -> Source {
+        self.file.source.clone()
+    }
+
+    /// Writes the next part of the body, and shows it to the readers.
+    ///
+    /// After an error, or when it is dropped before it is done, the object
+    /// cannot be completed: the writer takes nothing more and does not end.
+    pub async fn write(&mut self, part: Bytes) -> io::Result<()> {
+        self.check()?;
+        let file = self.file.source.file.clone();
+        let written = self.file.progress.borrow().written;
+        let position = self.file.source.body_start + written;
+        let length = part.len() as u64;
+        self.is_broken = true;
+        blocking(move || file.write_all_at(&part, position)).await?;
+        self.is_broken = false;
+        self.file.progress.send_modify(|progress| {
+            progress.written += length;
+        });
+        Ok(())
+    }
+
+    /// Ends the body, and puts the object into the store.
+    ///
+    /// The readers learn first that the body is complete, so an error here
+    /// is none to them. After one the store is as it was. Once this has been
+    /// polled, it goes on when it is dropped.
+    pub async fn end(self) -> io::Result<()> {
+        self.check()?;
+        self.file.progress.send_modify(|progress| {
+            progress.is_complete = true;
+        });
+        blocking(move || self.file.finish()).await
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.is_broken {
+            return Err(io::Error::other("a part of the body was not written"));
+        }
+        Ok(())
+    }
+}
+
+/// Gives readers of one object while it is written, and after it. A clone
+/// gives readers of the same object. It keeps the file open.
+#[derive(Clone)]
+pub struct Source {
+    file: Arc<File>,
+    head: Arc<Head>,
+    body_start: u64,
+    progress: watch::Receiver<Progress>,
+}
+
+impl Source {
+    /// A reader that starts at the beginning of the body.
+    pub fn reader(&self) -> Reader {
+        Reader {
+            source: self.clone(),
+            position: 0,
+        }
+    }
+}
+
+/// How far the body of an object is written. When the sender is gone and the
+/// body is not complete, it never will be.
+#[derive(Clone, Copy)]
+struct Progress {
+    written: u64,
+    is_complete: bool,
+}
+
+/// Reads one object, also after it is replaced or removed.
+pub struct Reader {
+    source: Source,
+    position: u64,
+}
+
+impl Reader {
+    pub fn head(&self) -> &Head {
+        &self.source.head
+    }
+
+    /// The length of the whole body, or `None` while it is written.
+    pub fn body_length(&self) -> Option<u64> {
+        let progress = *self.source.progress.borrow();
+        progress.is_complete.then_some(progress.written)
+    }
+
+    /// The next part of the body, or `None` at its end. It waits for a part
+    /// that is not written yet, and gives an error when none will come.
+    ///
+    /// No part is lost when this is dropped before it is done.
+    pub async fn part(&mut self) -> io::Result<Option<Bytes>> {
+        let position = self.position;
+        let progress = self
+            .source
+            .progress
+            .wait_for(|progress| progress.written > position || progress.is_complete)
+            .await
+            .map(|progress| *progress);
+        let Ok(progress) = progress else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the body was not written to its end",
+            ));
+        };
+        let length = (progress.written - position).min(MAX_PART_LENGTH);
+        if length == 0 {
+            return Ok(None);
+        }
+        let file = self.source.file.clone();
+        let start = self.source.body_start + position;
+        let part = blocking(move || {
+            let mut part = vec![0; length as usize];
+            file.read_exact_at(&mut part, start)?;
+            Ok(Bytes::from(part))
+        })
+        .await?;
+        self.position += length;
+        Ok(Some(part))
+    }
+}
+
+/// The files of a store, and the index of those that have their names.
+struct Files {
+    objects: PathBuf,
+    tmp: PathBuf,
+    index: Index,
+    /// Held to give a file its name or to take the name away, and to tell
+    /// the index, so that the index always learns of these in their order.
+    names: Mutex<()>,
+}
+
+impl Files {
+    fn path(&self, id: u128) -> PathBuf {
+        let name = format!("{id:032x}");
+        self.objects.join(&name[..2]).join(name)
+    }
+
+    fn lock_names(&self) -> MutexGuard<'_, ()> {
+        self.names.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn empty_tmp(&self) -> io::Result<()> {
+        for (path, file_type) in list(&self.tmp)? {
+            let removed = if file_type.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            log_if_left(&path, removed);
+        }
+        Ok(())
+    }
+
+    fn fill_index(&self, now: SystemTime) -> io::Result<()> {
+        let mut dirs = vec![self.objects.clone()];
+        while let Some(dir) = dirs.pop() {
+            for (path, file_type) in list(&dir)? {
+                if file_type.is_dir() {
+                    dirs.push(path);
+                } else if !file_type.is_file() || !self.add(&path, now) {
+                    log_if_left(&path, fs::remove_file(&path));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the file at `path` to the index, and says whether it is an
+    /// object that may stay.
+    fn add(&self, path: &Path, now: SystemTime) -> bool {
+        let Ok(Some(object)) = ObjectFile::open(path) else {
+            return false;
+        };
+        let id = id(&object.key);
+        let times = object.head.times;
+        if path != self.path(id) || times.keep <= now {
+            return false;
+        }
+        self.index.insert(
+            id,
+            Object {
+                size: object.body_start + object.body_length,
+                times,
+                last_used: times.born,
+            },
+        );
+        true
+    }
+
+    /// Opens the file of an object. When it is gone, the index forgets it.
+    fn open(&self, id: u128) -> io::Result<Option<ObjectFile>> {
+        let path = self.path(id);
+        let is_gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+        match ObjectFile::open(&path) {
+            Err(error) if is_gone(&error) => {}
+            opened => return opened,
+        }
+        // Another object may have got the name since.
+        let _names = self.lock_names();
+        match ObjectFile::open(&path) {
+            Err(error) if is_gone(&error) => {
+                self.index.remove(id);
+                Ok(None)
+            }
+            opened => opened,
+        }
+    }
+
+    fn remove(&self, id: u128) -> io::Result<()> {
+        let _names = self.lock_names();
+        match fs::remove_file(self.path(id)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => {
+                self.index.remove(id);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A file under `tmp/`. It is removed when this is dropped, and the readers
+/// learn after it that no more will come.
+struct UnfinishedFile {
+    files: Arc<Files>,
+    id: u128,
+    tmp_path: PathBuf,
+    /// Whether it has its name in the store, and is no longer under `tmp/`.
+    is_named: bool,
+    source: Source,
+    progress: watch::Sender<Progress>,
+}
+
+impl UnfinishedFile {
+    fn create(files: Arc<Files>, id: u128, head: Head, meta: &[u8]) -> io::Result<Self> {
+        let name = RandomState::new().hash_one(id);
+        let tmp_path = files.tmp.join(format!("{name:016x}"));
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let (progress, receiver) = watch::channel(Progress {
+            written: 0,
+            is_complete: false,
+        });
+        let unfinished = Self {
+            files,
+            id,
+            tmp_path,
+            is_named: false,
+            source: Source {
+                file: Arc::new(file),
+                head: Arc::new(head),
+                body_start: (HEADER_LENGTH + meta.len()) as u64,
+                progress: receiver,
+            },
+            progress,
+        };
+        let start = [&encode_header(meta.len(), UNKNOWN_LENGTH)[..], meta].concat();
+        unfinished.source.file.write_all_at(&start, 0)?;
+        Ok(unfinished)
+    }
+
+    /// Gives the file its name in the store.
+    fn finish(mut self) -> io::Result<()> {
+        let Source {
+            file,
+            head,
+            body_start,
+            ..
+        } = &self.source;
+        let body_length = self.progress.borrow().written;
+        file.write_all_at(&body_length.to_le_bytes(), BODY_LENGTH_AT)?;
+        file.sync_data()?;
+        let path = self.files.path(self.id);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let _names = self.files.lock_names();
+        fs::rename(&self.tmp_path, path)?;
+        self.is_named = true;
+        self.files.index.insert(
+            self.id,
+            Object {
+                size: body_start + body_length,
+                times: head.times,
+                last_used: head.times.born,
+            },
+        );
+        Ok(())
+    }
+}
+
+impl Drop for UnfinishedFile {
+    fn drop(&mut self) {
+        if self.is_named {
+            return;
+        }
+        let path = mem::take(&mut self.tmp_path);
+        let progress = self.progress.clone();
+        let remove = move || {
+            log_if_left(&path, fs::remove_file(&path));
+            drop(progress);
+        };
+        match Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(remove)),
+            Err(_) => remove(),
+        }
+    }
+}
+
+/// A file that has ended, open to be read.
+struct ObjectFile {
+    file: File,
+    key: Vec<u8>,
+    head: Head,
+    body_start: u64,
+    body_length: u64,
+}
+
+impl ObjectFile {
+    /// Opens the file at `path` and reads its head. It gives `None` when the
+    /// file is damaged or of another version.
+    fn open(path: &Path) -> io::Result<Option<Self>> {
+        let file = File::open(path)?;
+        let file_length = file.metadata()?.len();
+        if file_length < HEADER_LENGTH as u64 {
+            return Ok(None);
+        }
+        let mut header = [0; HEADER_LENGTH];
+        file.read_exact_at(&mut header, 0)?;
+        let Some((meta_length, body_length)) = decode_header(&header) else {
+            return Ok(None);
+        };
+        let body_start = (HEADER_LENGTH + meta_length) as u64;
+        if body_start.checked_add(body_length) != Some(file_length) {
+            return Ok(None);
+        }
+        let mut meta = vec![0; meta_length];
+        file.read_exact_at(&mut meta, HEADER_LENGTH as u64)?;
+        Ok(decode_meta(&meta).map(|(key, head)| Self {
+            file,
+            key: key.to_owned(),
+            head,
+            body_start,
+            body_length,
+        }))
+    }
+
+    fn reader(self) -> Reader {
+        let (_, progress) = watch::channel(Progress {
+            written: self.body_length,
+            is_complete: true,
+        });
+        Source {
+            file: Arc::new(self.file),
+            head: Arc::new(self.head),
+            body_start: self.body_start,
+            progress,
+        }
+        .reader()
+    }
+}
+
+/// The first 128 bits of the SHA-256 of a key.
+fn id(key: &[u8]) -> u128 {
+    let hash = Sha256::digest(key);
+    u128::from_be_bytes(array::from_fn(|i| hash[i]))
+}
+
+fn encode_header(meta_length: usize, body_length: u64) -> Vec<u8> {
+    let mut header = MAGIC.to_vec();
+    header.extend(VERSION.to_le_bytes());
+    header.extend((meta_length as u32).to_le_bytes());
+    header.extend(body_length.to_le_bytes());
+    header
+}
+
+/// The lengths of the meta and of the body, or `None` when the file is of
+/// another kind or version or its meta is too large.
+fn decode_header(header: &[u8]) -> Option<(usize, u64)> {
+    let mut fields = Fields(header);
+    if fields.array()? != MAGIC || u32::from_le_bytes(fields.array()?) != VERSION {
+        return None;
+    }
+    let meta_length = u32::from_le_bytes(fields.array()?) as usize;
+    let body_length = u64::from_le_bytes(fields.array()?);
+    (meta_length <= MAX_META_LENGTH).then_some((meta_length, body_length))
+}
+
+fn encode_meta(key: &Key, head: &Head) -> Vec<u8> {
+    let mut meta = Vec::new();
+    let times = &head.times;
+    encode_string(&mut meta, key.as_str().as_bytes());
+    for time in [
+        times.born,
+        times.fresh,
+        times.while_revalidate,
+        times.if_error,
+        times.keep,
+    ] {
+        meta.extend(nanoseconds(time).to_le_bytes());
+    }
+    meta.extend(head.status.as_u16().to_le_bytes());
+    for (name, value) in &head.headers {
+        encode_string(&mut meta, name.as_ref());
+        encode_string(&mut meta, value.as_bytes());
+    }
+    meta
+}
+
+/// Adds a string, whose length does not fit only when the meta is too large
+/// to be stored.
+fn encode_string(meta: &mut Vec<u8>, string: &[u8]) {
+    meta.extend((string.len() as u32).to_le_bytes());
+    meta.extend(string);
+}
+
+/// The key and the head, or `None` when the meta is damaged.
+fn decode_meta(meta: &[u8]) -> Option<(&[u8], Head)> {
+    let mut fields = Fields(meta);
+    let key = fields.string()?;
+    let times = Times {
+        born: fields.time()?,
+        fresh: fields.time()?,
+        while_revalidate: fields.time()?,
+        if_error: fields.time()?,
+        keep: fields.time()?,
+    };
+    let status = StatusCode::from_u16(u16::from_le_bytes(fields.array()?)).ok()?;
+    let mut headers = HeaderMap::new();
+    while !fields.0.is_empty() {
+        let name = HeaderName::from_bytes(fields.string()?).ok()?;
+        let value = HeaderValue::from_bytes(fields.string()?).ok()?;
+        headers.try_append(name, value).ok()?;
+    }
+    let head = Head {
+        times,
+        status,
+        headers,
+    };
+    Some((key, head))
+}
+
+/// What is left to decode.
+struct Fields<'a>(&'a [u8]);
+
+impl<'a> Fields<'a> {
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (array, rest) = self.0.split_first_chunk()?;
+        self.0 = rest;
+        Some(*array)
+    }
+
+    fn string(&mut self) -> Option<&'a [u8]> {
+        let length = u32::from_le_bytes(self.array()?);
+        let (string, rest) = self.0.split_at_checked(length as usize)?;
+        self.0 = rest;
+        Some(string)
+    }
+
+    fn time(&mut self) -> Option<SystemTime> {
+        time(i128::from_le_bytes(self.array()?))
+    }
+}
+
+/// The time from 1970, below zero before it.
+fn nanoseconds(time: SystemTime) -> i128 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.as_nanos() as i128,
+        Err(error) => -(error.duration().as_nanos() as i128),
+    }
+}
+
+/// The time that `nanoseconds` was made from, or `None` when there is none.
+fn time(nanoseconds: i128) -> Option<SystemTime> {
+    let distance = nanoseconds.unsigned_abs();
+    let seconds = u64::try_from(distance / 1_000_000_000).ok()?;
+    let distance = Duration::new(seconds, (distance % 1_000_000_000) as u32);
+    if nanoseconds < 0 {
+        UNIX_EPOCH.checked_sub(distance)
+    } else {
+        UNIX_EPOCH.checked_add(distance)
+    }
+}
+
+fn list(dir: &Path) -> io::Result<Vec<(PathBuf, FileType)>> {
+    fs::read_dir(dir)
+        .and_then(|entries| {
+            entries
+                .map(|entry| entry.and_then(|entry| Ok((entry.path(), entry.file_type()?))))
+                .collect()
+        })
+        .map_err(|error| about("list", dir, error))
+}
+
+/// The error with what could not be done and where.
+fn about(action: &str, path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("cannot {action} {}: {error}", path.display()),
+    )
+}
+
+fn log_if_left(path: &Path, removed: io::Result<()>) {
+    if let Err(error) = removed {
+        tracing::warn!("{}", about("remove", path, error));
+    }
+}
+
+/// Does `work` in a thread where it may block.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    spawn_blocking(work)
+        .await
+        .unwrap_or_else(|error| Err(io::Error::other(error)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeSet,
+        future::ready,
+        os::unix::fs::symlink,
+        pin::pin,
+        sync::{LazyLock, mpsc},
+    };
+
+    use hyper::header;
+    use tempfile::TempDir;
+    use tokio::{runtime, sync::Barrier, task::JoinSet, time::timeout};
+
+    use super::*;
+
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    static NOW: LazyLock<SystemTime> =
+        LazyLock::new(|| UNIX_EPOCH + Duration::new(1_800_000_000, 123_456_789));
+
+    fn times(born: SystemTime) -> Times {
+        Times {
+            born,
+            fresh: born + DAY,
+            while_revalidate: born + 2 * DAY,
+            if_error: born + 3 * DAY,
+            keep: born + 4 * DAY,
+        }
+    }
+
+    /// The head of an object that was born an hour ago.
+    fn head() -> Head {
+        Head {
+            times: times(*NOW - Duration::from_secs(3600)),
+            status: StatusCode::OK,
+            headers: HeaderMap::from_iter([(header::ETAG, HeaderValue::from_static("\"a\""))]),
+        }
+    }
+
+    fn key(path: &str) -> Key {
+        Key::new("www.example.com", path)
+    }
+
+    fn open(dir: &TempDir) -> Store {
+        Store::open(dir.path(), *NOW).unwrap()
+    }
+
+    fn path(store: &Store, key: &Key) -> PathBuf {
+        store.files.path(id(key.as_str().as_bytes()))
+    }
+
+    /// The paths of the files under `dir`, relative to it.
+    fn files_in(dir: &Path) -> BTreeSet<String> {
+        let mut files = BTreeSet::new();
+        let mut dirs = vec![dir.to_owned()];
+        while let Some(next) = dirs.pop() {
+            for (path, file_type) in list(&next).unwrap() {
+                if file_type.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let path = path.strip_prefix(dir).unwrap();
+                    files.insert(path.to_str().unwrap().to_owned());
+                }
+            }
+        }
+        files
+    }
+
+    /// What `future` gives. The test fails when that takes a minute, which
+    /// paused time makes no wait at all.
+    async fn bounded<F: IntoFuture>(future: F) -> F::Output {
+        timeout(Duration::from_secs(60), future)
+            .await
+            .expect("nothing hangs")
+    }
+
+    async fn put(store: &Store, key: &Key, head: Head, parts: &[&[u8]]) {
+        let mut writer = store.write(key, head).await.unwrap();
+        for part in parts {
+            writer.write(Bytes::copy_from_slice(part)).await.unwrap();
+        }
+        writer.end().await.unwrap();
+    }
+
+    /// The next part, or `None` at the end of the body.
+    async fn part(reader: &mut Reader) -> Option<Bytes> {
+        bounded(reader.part()).await.unwrap()
+    }
+
+    /// What is left to read, and how that ends.
+    async fn rest(reader: &mut Reader) -> (Vec<u8>, io::Result<()>) {
+        let mut rest = Vec::new();
+        loop {
+            match bounded(reader.part()).await {
+                Ok(Some(part)) => {
+                    assert!(!part.is_empty(), "a part has something");
+                    assert!(part.len() as u64 <= MAX_PART_LENGTH, "a part is bounded");
+                    rest.extend(part);
+                }
+                Ok(None) => return (rest, Ok(())),
+                Err(error) => return (rest, Err(error)),
+            }
+        }
+    }
+
+    /// What is left to read of a body that is complete.
+    async fn body(mut reader: Reader) -> Vec<u8> {
+        let (body, end) = rest(&mut reader).await;
+        end.unwrap();
+        body
+    }
+
+    /// The body of the object with this key, or `None` when there is none.
+    async fn stored(store: &Store, key: &Key) -> Option<Vec<u8>> {
+        match store.read(key, *NOW).await.unwrap() {
+            Some(reader) => Some(body(reader).await),
+            None => None,
+        }
+    }
+
+    /// Checks that `reader` has nothing to give for now.
+    async fn assert_waits(reader: &mut Reader) {
+        tokio::select! {
+            biased;
+            part = reader.part() => panic!("the reader got {part:?}"),
+            () = ready(()) => {}
+        }
+    }
+
+    /// Waits until the file of a writer that is gone is removed.
+    async fn assert_given_up(source: &Source) {
+        let mut progress = source.progress.clone();
+        let never = bounded(progress.wait_for(|_| false)).await;
+        assert!(never.is_err());
+    }
+
+    #[test]
+    fn every_task_can_share_the_store() {
+        fn check<T: Send + Sync + Clone + 'static>() {}
+        check::<Store>();
+        check::<Source>();
+    }
+
+    #[test]
+    fn a_file_is_named_after_the_hash_of_its_key() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        assert_eq!(
+            path(&store, &key("/a?b")),
+            dir.path()
+                .join("objects/55/5522cc587b9004cb5b6fc6531f07c881")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_is_read_as_it_was_written() {
+        let far = Duration::from_secs(1 << 31);
+        let before_1970 = UNIX_EPOCH - Duration::new(1, 1);
+        let mut repeated = HeaderMap::new();
+        for (name, value) in [
+            ("x-b", &b"1"[..]),
+            ("link", b"</a>"),
+            ("x-a", b""),
+            ("link", b"</b>"),
+            ("x-latin", b"caf\xe9 \xff"),
+            ("link", b"</a>"),
+        ] {
+            repeated.append(name, HeaderValue::from_bytes(value).unwrap());
+        }
+        let long = vec![7; 200_001];
+        let cases: [(&str, Head, Vec<&[u8]>); 5] = [
+            (
+                "headers",
+                Head {
+                    headers: repeated,
+                    ..head()
+                },
+                vec![b"body"],
+            ),
+            (
+                "no headers and no body",
+                Head {
+                    status: StatusCode::NOT_FOUND,
+                    headers: HeaderMap::new(),
+                    ..head()
+                },
+                vec![],
+            ),
+            ("several parts", head(), vec![b"a", b"", b"bc", b"def"]),
+            ("a long part", head(), vec![&long, b"end"]),
+            (
+                "times",
+                Head {
+                    times: Times {
+                        born: *NOW - far,
+                        fresh: before_1970,
+                        while_revalidate: UNIX_EPOCH,
+                        if_error: *NOW + far + far,
+                        keep: *NOW + far + far + 7 * DAY + Duration::from_nanos(1),
+                    },
+                    ..head()
+                },
+                vec![b"body"],
+            ),
+        ];
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        for (name, head, parts) in &cases {
+            put(&store, &key(name), head.clone(), parts).await;
+        }
+        for (when, store) in [("at once", store), ("after a start", open(&dir))] {
+            for (name, head, parts) in &cases {
+                assert_eq!(store.times(&key(name)), Some(head.times), "{name} {when}");
+                let reader = store.read(&key(name), *NOW).await.unwrap();
+                let reader = reader.unwrap_or_else(|| panic!("{name} is there {when}"));
+                assert_eq!(reader.head(), head, "{name} {when}");
+                let lines = |head: &Head| -> Vec<_> {
+                    let lines = head.headers.iter();
+                    lines.map(|(n, v)| (n.clone(), v.clone())).collect()
+                };
+                assert_eq!(lines(reader.head()), lines(head), "{name} {when}");
+                let written = parts.concat();
+                assert_eq!(reader.body_length(), Some(written.len() as u64));
+                assert!(body(reader).await == written, "{name} {when}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_marks_the_use_and_a_new_object_counts_as_used_when_born() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let id = id(key("/").as_str().as_bytes());
+        put(&store, &key("/"), head(), &[b"body"]).await;
+        let object = store.files.index.get(id).unwrap();
+        assert_eq!(object.last_used, head().times.born);
+        let length = fs::metadata(path(&store, &key("/"))).unwrap().len();
+        assert_eq!(object.size, length);
+
+        store.read(&key("/"), *NOW + DAY).await.unwrap().unwrap();
+        let used = Object {
+            last_used: *NOW + DAY,
+            ..object
+        };
+        assert_eq!(store.files.index.get(id), Some(used));
+        assert_eq!(open(&dir).files.index.get(id), Some(object));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_follows_the_writer() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let mut reader = writer.source().reader();
+        assert_eq!(*reader.head(), head());
+        for text in ["one", "two"] {
+            assert_waits(&mut reader).await;
+            assert_eq!(reader.body_length(), None);
+            let (part, written) = tokio::join!(part(&mut reader), writer.write(text.into()));
+            written.unwrap();
+            assert_eq!(part.unwrap(), text);
+        }
+        assert_waits(&mut reader).await;
+        assert_eq!(store.times(&key("/")), None);
+        let (end, ended) = tokio::join!(part(&mut reader), writer.end());
+        ended.unwrap();
+        assert_eq!(end, None);
+        assert_eq!(part(&mut reader).await, None, "the end stays the end");
+        assert_eq!(reader.body_length(), Some(6));
+        assert_eq!(stored(&store, &key("/")).await.unwrap(), b"onetwo");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn readers_in_other_tasks_start_at_the_beginning_at_any_time() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let source = writer.source();
+        let mut readers = JoinSet::new();
+        for text in ["one", "two", "three"] {
+            for _ in 0..3 {
+                let source = source.clone();
+                readers.spawn(async move { body(source.reader()).await });
+            }
+            writer.write(text.into()).await.unwrap();
+        }
+        writer.end().await.unwrap();
+        readers.spawn(async move { body(source.reader()).await });
+        let bodies = readers.join_all().await;
+        assert_eq!(bodies.len(), 10);
+        for body in bodies {
+            assert_eq!(String::from_utf8(body).unwrap(), "onetwothree");
+        }
+    }
+
+    // Time is not paused: it would stand still while a thread waits for the
+    // lock, and a reader that hangs would not be bounded.
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "only another thread waits for it"
+    )]
+    async fn readers_get_the_end_before_the_file_has_its_name() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"old"]).await;
+        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        writer.write("new".into()).await.unwrap();
+        let source = writer.source();
+        let early = source.reader();
+
+        let names = store.files.lock_names();
+        let end = tokio::spawn(writer.end());
+        assert_eq!(body(early).await, b"new");
+        let late = source.reader();
+        assert_eq!(late.body_length(), Some(3));
+        assert_eq!(body(late).await, b"new");
+        assert_eq!(bounded(stored(&store, &key("/"))).await.unwrap(), b"old");
+        drop(names);
+        bounded(end).await.unwrap().unwrap();
+        assert_eq!(stored(&store, &key("/")).await.unwrap(), b"new");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_end_goes_on_when_nothing_waits_for_it() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let writer = store.write(&key("/"), head()).await.unwrap();
+        let source = writer.source();
+        {
+            let mut end = pin!(writer.end());
+            tokio::select! {
+                biased;
+                _ = &mut end => {}
+                () = ready(()) => {}
+            }
+        }
+        assert_given_up(&source).await;
+        assert_eq!(stored(&store, &key("/")).await.unwrap(), b"");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_that_is_dropped_leaves_the_store_as_it_was() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"old"]).await;
+        let before = files_in(dir.path());
+
+        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        writer.write("new".into()).await.unwrap();
+        let source = writer.source();
+        let mut reader = source.reader();
+        let mut waiting = source.reader();
+        assert_eq!(part(&mut waiting).await.unwrap(), "new");
+        assert_waits(&mut waiting).await;
+        assert_eq!(files_in(dir.path()).len(), before.len() + 1);
+        drop(writer);
+        assert!(bounded(waiting.part()).await.is_err());
+        assert_eq!(files_in(dir.path()), before);
+        for reader in [&mut reader, &mut source.reader()] {
+            let (body, end) = rest(reader).await;
+            assert_eq!(body, b"new");
+            assert_eq!(end.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(reader.body_length(), None);
+        }
+        assert_eq!(stored(&store, &key("/")).await.unwrap(), b"old");
+    }
+
+    #[test]
+    fn a_writer_that_outlives_the_runtime_removes_its_file() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let runtime = runtime::Runtime::new().unwrap();
+        let writer = runtime.block_on(store.write(&key("/"), head())).unwrap();
+        drop(runtime);
+        assert_eq!(files_in(dir.path()).len(), 1);
+        drop(writer);
+        assert_eq!(files_in(dir.path()), BTreeSet::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_that_could_not_write_a_part_does_not_end() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"old"]).await;
+        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        writer.write("new".into()).await.unwrap();
+        let source = writer.source();
+        let full = File::options().write(true).open("/dev/full").unwrap();
+        writer.file.source.file = Arc::new(full);
+        let error = writer.write("more".into()).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        writer.file.source.file = source.file.clone();
+        assert!(writer.write("more".into()).await.is_err());
+        assert!(writer.end().await.is_err());
+        let (body, end) = rest(&mut source.reader()).await;
+        assert_eq!(body, b"new");
+        assert!(end.is_err());
+        assert_eq!(stored(&store, &key("/")).await.unwrap(), b"old");
+        assert_eq!(files_in(&store.files.tmp), BTreeSet::new());
+    }
+
+    /// A runtime that does one piece of work on files at a time.
+    fn runtime_with_one_thread() -> runtime::Runtime {
+        runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+    }
+
+    /// Drops `future` when its work on files has been handed to the only
+    /// thread and has not begun.
+    async fn cut_short(future: impl Future) {
+        let (release, released) = mpsc::channel::<()>();
+        let busy = spawn_blocking(move || released.recv());
+        tokio::select! {
+            biased;
+            _ = future => panic!("the only thread is busy"),
+            () = ready(()) => {}
+        }
+        drop(release);
+        assert!(busy.await.unwrap().is_err());
+    }
+
+    #[test]
+    fn a_part_that_was_not_waited_for_breaks_the_writer() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        runtime_with_one_thread().block_on(async {
+            let mut writer = store.write(&key("/"), head()).await.unwrap();
+            cut_short(writer.write("cut".into())).await;
+            assert!(writer.write("more".into()).await.is_err());
+            assert!(writer.end().await.is_err());
+        });
+    }
+
+    #[test]
+    fn a_writer_that_was_not_waited_for_leaves_no_file() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        runtime_with_one_thread().block_on(async {
+            cut_short(store.write(&key("/"), head())).await;
+            // The thread has made the file after the first, and removed it
+            // after the second.
+            for _ in 0..2 {
+                spawn_blocking(|| ()).await.unwrap();
+            }
+        });
+        assert_eq!(files_in(dir.path()), BTreeSet::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_that_does_not_get_its_name_is_removed() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        fs::create_dir_all(path(&store, &key("/"))).unwrap();
+        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        writer.write("new".into()).await.unwrap();
+        let source = writer.source();
+        assert!(writer.end().await.is_err());
+        assert_eq!(body(source.reader()).await, b"new");
+        assert_eq!(store.times(&key("/")), None);
+        assert_given_up(&source).await;
+        assert_eq!(files_in(dir.path()), BTreeSet::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_reads_to_the_end_what_is_replaced_or_removed() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let old = vec![1; 200_000];
+        put(&store, &key("/"), head(), &[&old]).await;
+        let first = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+        let mut second = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+        let begin = part(&mut second).await.unwrap();
+
+        let new_head = Head {
+            times: times(*NOW),
+            status: StatusCode::GONE,
+            headers: HeaderMap::new(),
+        };
+        put(&store, &key("/"), new_head.clone(), &[b"new"]).await;
+        assert_eq!(store.times(&key("/")), Some(new_head.times));
+        let new = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+        assert_eq!(*new.head(), new_head);
+        store.remove(&key("/")).await.unwrap();
+        assert_eq!(store.times(&key("/")), None);
+        assert!(store.read(&key("/"), *NOW).await.unwrap().is_none());
+        assert_eq!(files_in(dir.path()), BTreeSet::new());
+
+        assert_eq!(body(new).await, b"new");
+        assert_eq!(*first.head(), head());
+        assert!(body(first).await == old);
+        assert!([&begin[..], &body(second).await].concat() == old);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_that_is_absent_is_removed_without_an_error() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        store.remove(&key("/")).await.unwrap();
+        put(&store, &key("/"), head(), &[]).await;
+        fs::remove_file(path(&store, &key("/"))).unwrap();
+        store.remove(&key("/")).await.unwrap();
+        assert_eq!(store.times(&key("/")), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_whose_file_is_gone_is_absent_and_forgotten() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"body"]).await;
+        fs::remove_file(path(&store, &key("/"))).unwrap();
+        assert_eq!(store.times(&key("/")), Some(head().times));
+        assert_eq!(stored(&store, &key("/")).await, None);
+        assert_eq!(store.times(&key("/")), None);
+        assert_eq!(store.files.index.size(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_file_of_another_key_is_absent() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/a"), head(), &[b"a"]).await;
+        put(&store, &key("/b"), head(), &[b"b"]).await;
+        fs::copy(path(&store, &key("/a")), path(&store, &key("/b"))).unwrap();
+        assert_eq!(stored(&store, &key("/b")).await, None);
+        assert_eq!(stored(&store, &key("/a")).await.unwrap(), b"a");
+        put(&store, &key("/b"), head(), &[b"b"]).await;
+        assert_eq!(stored(&store, &key("/b")).await.unwrap(), b"b");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_index_describes_the_file_whatever_the_order_of_changes() {
+        const CHANGES: usize = 24;
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let id = id(key("/").as_str().as_bytes());
+        for round in 0..200 {
+            let mut changes = JoinSet::new();
+            let barrier = Arc::new(Barrier::new(CHANGES));
+            for change in 0..CHANGES {
+                let (store, barrier) = (store.clone(), barrier.clone());
+                if change % 4 > 0 {
+                    changes.spawn(async move {
+                        barrier.wait().await;
+                        store.remove(&key("/")).await
+                    });
+                    continue;
+                }
+                let mut writer = store.write(&key("/"), head()).await.unwrap();
+                writer.write(vec![0; change].into()).await.unwrap();
+                changes.spawn(async move {
+                    barrier.wait().await;
+                    writer.end().await
+                });
+            }
+            for changed in changes.join_all().await {
+                changed.unwrap();
+            }
+            let in_index = store.files.index.get(id).map(|object| object.size);
+            let on_disk = fs::metadata(path(&store, &key("/"))).ok();
+            let on_disk = on_disk.map(|metadata| metadata.len());
+            assert_eq!(in_index, on_disk, "in round {round}");
+            assert_eq!(store.files.index.size(), on_disk.unwrap_or(0));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_meta_above_1_mib_is_refused() {
+        let with_value = |length| Head {
+            headers: HeaderMap::from_iter([(
+                header::ETAG,
+                HeaderValue::from_bytes(&vec![b'a'; length]).unwrap(),
+            )]),
+            ..head()
+        };
+        let most = (1 << 20) - encode_meta(&key("/"), &with_value(0)).len();
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), with_value(most), &[b"body"]).await;
+        let Err(error) = store.write(&key("/"), with_value(most + 1)).await else {
+            panic!("a meta of a byte more is written");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(files_in(dir.path()).len(), 1);
+        assert_eq!(stored(&open(&dir), &key("/")).await.unwrap(), b"body");
+    }
+
+    #[test]
+    fn a_start_makes_the_directory_and_fails_when_it_cannot() {
+        let dir = TempDir::new().unwrap();
+        let cache = dir.path().join("a/cache");
+        Store::open(&cache, *NOW).unwrap();
+        assert!(cache.join("objects").is_dir() && cache.join("tmp").is_dir());
+
+        fs::remove_dir(cache.join("tmp")).unwrap();
+        fs::write(cache.join("tmp"), "").unwrap();
+        let Err(error) = Store::open(&cache, *NOW) else {
+            panic!("the store opens without its directory");
+        };
+        let start = format!("cannot make {}: ", cache.join("tmp").display());
+        assert!(error.to_string().starts_with(&start), "{error}");
+    }
+
+    #[test]
+    fn a_start_empties_tmp() {
+        let dir = TempDir::new().unwrap();
+        open(&dir);
+        let tmp = dir.path().join("tmp");
+        fs::write(tmp.join("file"), "left").unwrap();
+        fs::create_dir(tmp.join("dir")).unwrap();
+        fs::write(tmp.join("dir/file"), "left").unwrap();
+        open(&dir);
+        assert!(list(&tmp).unwrap().is_empty());
+    }
+
+    /// The file of an object with the body `body`.
+    fn file(key: &Key, head: &Head) -> Vec<u8> {
+        let meta = encode_meta(key, head);
+        [&encode_header(meta.len(), 4), &meta[..], b"body"].concat()
+    }
+
+    fn keep(keep: SystemTime) -> Head {
+        let times = Times {
+            keep,
+            ..head().times
+        };
+        Head { times, ..head() }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_removes_only_the_files_that_are_no_object() {
+        fn edit<const N: usize>(at: usize, bytes: [u8; N]) -> impl Fn(&mut Vec<u8>) {
+            move |file| file[at..at + N].copy_from_slice(&bytes)
+        }
+        type Damage<'a> = &'a dyn Fn(&mut Vec<u8>);
+        let key_at = HEADER_LENGTH + 4;
+        let status_at = key_at + "www.example.com/00".len() + 5 * 16;
+        let damages: [(&str, Damage); 17] = [
+            ("empty", &|file| file.clear()),
+            ("cut short in its header", &|file| file.truncate(23)),
+            ("cut short after its header", &|file| file.truncate(24)),
+            ("cut short in its meta", &|file| file.truncate(60)),
+            ("cut short in its body", &|file| {
+                file.pop();
+            }),
+            ("longer than it says", &|file| file.push(0)),
+            ("another magic number", &edit(0, *b"F")),
+            ("an older version", &edit(8, 0_u32.to_le_bytes())),
+            ("a newer version", &edit(8, 2_u32.to_le_bytes())),
+            ("a huge meta", &edit(12, u32::MAX.to_le_bytes())),
+            ("a body that has not ended", &edit(16, [0xff; 8])),
+            (
+                "a body that overflows",
+                &edit(16, (u64::MAX - 9).to_le_bytes()),
+            ),
+            ("a key that is too long", &edit(24, u32::MAX.to_le_bytes())),
+            ("another key", &edit(key_at, *b"x")),
+            ("no status", &edit(status_at, [0, 0])),
+            ("a header without a name", &edit(status_at + 2, [0; 4])),
+            (
+                "a header that is cut short",
+                &edit(status_at + 2 + 4 + 4, [4]),
+            ),
+        ];
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let put_file = |key: &Key, bytes: Vec<u8>| {
+            let path = path(&store, key);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+
+        put_file(&key("/whole"), file(&key("/whole"), &head()));
+        let soon = *NOW + Duration::from_nanos(1);
+        put_file(&key("/kept"), file(&key("/kept"), &keep(soon)));
+        let elsewhere = dir.path().join("elsewhere");
+        fs::write(&elsewhere, file(&key("/link"), &head())).unwrap();
+        let whole = files_in(dir.path());
+        assert_eq!(whole.len(), 3);
+        let mut damaged = Vec::new();
+        for (number, (name, damage)) in damages.iter().enumerate() {
+            let key = key(&format!("/{number:02}"));
+            let mut bytes = file(&key, &head());
+            damage(&mut bytes);
+            put_file(&key, bytes);
+            damaged.push((*name, key));
+        }
+        let large = Head {
+            headers: HeaderMap::from_iter([(
+                header::ETAG,
+                HeaderValue::from_bytes(&[b'a'; 1 << 20]).unwrap(),
+            )]),
+            ..head()
+        };
+        for (name, head) in [
+            ("past its keep time", keep(*NOW)),
+            ("a meta above 1 MiB", large),
+        ] {
+            put_file(&key(name), file(&key(name), &head));
+            damaged.push((name, key(name)));
+        }
+        let object = file(&key("/whole"), &head());
+        fs::write(store.files.objects.join("stray"), &object).unwrap();
+        let deeper = path(&store, &key("/whole")).with_file_name("deeper");
+        fs::create_dir(&deeper).unwrap();
+        fs::write(deeper.join("stray"), &object).unwrap();
+        let link = path(&store, &key("/link"));
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&elsewhere, &link).unwrap();
+
+        let store = open(&dir);
+        for (name, key) in &damaged {
+            assert!(!path(&store, key).exists(), "{name} is removed");
+            assert_eq!(store.times(key), None, "{name} is not in the index");
+        }
+        assert_eq!(files_in(dir.path()), whole);
+        assert_eq!(stored(&store, &key("/whole")).await.unwrap(), b"body");
+        assert_eq!(store.times(&key("/whole")), Some(head().times));
+        assert_eq!(store.times(&key("/kept")), Some(keep(soon).times));
+        assert_eq!(
+            store.files.index.size(),
+            (object.len() + file(&key("/kept"), &keep(soon)).len()) as u64
+        );
+    }
+}
