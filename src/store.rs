@@ -5,6 +5,7 @@ use std::{
     fs::{self, File, FileType},
     hash::{BuildHasher, RandomState},
     io, mem,
+    ops::Deref,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -63,7 +64,8 @@ pub struct Head {
 /// The objects in a directory. A clone is the same store.
 ///
 /// Its methods that are `async`, and those of what they give, do their work
-/// on files in threads where they may block. They need a tokio runtime.
+/// on files in threads where they may block, and so does the last to be
+/// dropped of those who have a file open. They need a tokio runtime.
 #[derive(Clone)]
 pub struct Store {
     files: Arc<Files>,
@@ -113,12 +115,18 @@ impl Store {
             return Ok(None);
         }
         let files = self.files.clone();
-        let object = blocking(move || files.open(id)).await?;
-        let Some(object) = object.filter(|object| object.key == key.as_str().as_bytes()) else {
-            return Ok(None);
-        };
-        self.files.index.mark_used(id, now);
-        Ok(Some(object.reader()))
+        let key = key.clone();
+        let reader = blocking(move || {
+            let object = files.open(id)?;
+            Ok(object
+                .filter(|object| object.key == key.as_str().as_bytes())
+                .map(ObjectFile::reader))
+        })
+        .await?;
+        if reader.is_some() {
+            self.files.index.mark_used(id, now);
+        }
+        Ok(reader)
     }
 
     /// Starts to write an object, which takes the place of the one with this
@@ -216,7 +224,7 @@ impl Writer {
 /// gives readers of the same object. It keeps the file open.
 #[derive(Clone)]
 pub struct Source {
-    file: Arc<File>,
+    file: Arc<OpenFile>,
     head: Arc<Head>,
     body_start: u64,
     progress: watch::Receiver<Progress>,
@@ -229,6 +237,31 @@ impl Source {
             source: self.clone(),
             position: 0,
         }
+    }
+}
+
+/// A file that is closed in a thread where that may block: when the file is
+/// removed, its blocks are freed there.
+struct OpenFile(Option<File>);
+
+impl OpenFile {
+    fn new(file: File) -> Arc<Self> {
+        Arc::new(Self(Some(file)))
+    }
+}
+
+impl Deref for OpenFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        self.0.as_ref().expect("only a drop takes the file")
+    }
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        let file = self.0.take();
+        in_background(move || drop(file));
     }
 }
 
@@ -422,7 +455,7 @@ impl UnfinishedFile {
             tmp_path,
             is_named: false,
             source: Source {
-                file: Arc::new(file),
+                file: OpenFile::new(file),
                 head: Arc::new(head),
                 body_start: (HEADER_LENGTH + meta.len()) as u64,
                 progress: receiver,
@@ -471,14 +504,10 @@ impl Drop for UnfinishedFile {
         }
         let path = mem::take(&mut self.tmp_path);
         let progress = self.progress.clone();
-        let remove = move || {
+        in_background(move || {
             log_if_left(&path, fs::remove_file(&path));
             drop(progress);
-        };
-        match Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(remove)),
-            Err(_) => remove(),
-        }
+        });
     }
 }
 
@@ -526,7 +555,7 @@ impl ObjectFile {
             is_complete: true,
         });
         Source {
-            file: Arc::new(self.file),
+            file: OpenFile::new(self.file),
             head: Arc::new(self.head),
             body_start: self.body_start,
             progress,
@@ -678,6 +707,15 @@ fn about(action: &str, path: &Path, error: io::Error) -> io::Error {
 fn log_if_left(path: &Path, removed: io::Result<()>) {
     if let Err(error) = removed {
         tracing::warn!("{}", about("remove", path, error));
+    }
+}
+
+/// Has `work` done in a thread where it may block, and does not wait for it.
+/// Outside a runtime it is done at once.
+fn in_background(work: impl FnOnce() + Send + 'static) {
+    match Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn_blocking(work)),
+        Err(_) => work(),
     }
 }
 
@@ -1080,7 +1118,7 @@ mod tests {
         writer.write("new".into()).await.unwrap();
         let source = writer.source();
         let full = File::options().write(true).open("/dev/full").unwrap();
-        writer.file.source.file = Arc::new(full);
+        writer.file.source.file = OpenFile::new(full);
         let error = writer.write("more".into()).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         writer.file.source.file = source.file.clone();
@@ -1149,6 +1187,44 @@ mod tests {
             }
         });
         assert_eq!(files_in(dir.path()), BTreeSet::new());
+    }
+
+    /// How many files under `dir` this process has open.
+    fn open_files(dir: &Path) -> usize {
+        list(Path::new("/proc/self/fd"))
+            .unwrap()
+            .iter()
+            .filter(|(fd, _)| fs::read_link(fd).is_ok_and(|file| file.starts_with(dir)))
+            .count()
+    }
+
+    #[test]
+    fn a_file_is_closed_in_a_thread_that_may_block() {
+        /// Drops the last that has a file under `dir` open.
+        async fn check(dir: &TempDir, name: &str, last: impl Sized) {
+            spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(open_files(dir.path()), 1, "{name}");
+            let (release, released) = mpsc::channel::<()>();
+            let busy = spawn_blocking(move || released.recv());
+            drop(last);
+            assert_eq!(open_files(dir.path()), 1, "{name}, with no thread free");
+            drop(release);
+            assert!(busy.await.unwrap().is_err());
+            spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(open_files(dir.path()), 0, "{name}, with a thread free");
+        }
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        runtime_with_one_thread().block_on(async {
+            let writer = store.write(&key("/"), head()).await.unwrap();
+            check(&dir, "a writer", writer).await;
+            let writer = store.write(&key("/"), head()).await.unwrap();
+            let source = writer.source();
+            writer.end().await.unwrap();
+            check(&dir, "a source", source).await;
+            let reader = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+            check(&dir, "a reader", reader).await;
+        });
     }
 
     #[tokio::test(start_paused = true)]
