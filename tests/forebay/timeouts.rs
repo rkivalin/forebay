@@ -2,22 +2,19 @@ use std::{ops::Range, time::Duration};
 
 use http_body_util::BodyExt;
 use hyper::{Request, Response, StatusCode, header};
-use tokio::{
-    net::{TcpSocket, TcpStream},
-    time::{Instant, advance, pause, timeout},
-};
+use tokio::time::{Instant, advance, pause, timeout};
 
 use crate::{
     client::{Client, part, status_and_text},
     get, in_parts,
     origin::Origin,
-    passed, start_for, whole,
+    passed, silent_upstream, start_for, whole,
 };
 
 /// Checks that `seconds` have passed since `from`, give or take what the
 /// test itself takes.
 #[track_caller]
-fn assert_elapsed(from: Instant, seconds: u64) {
+pub fn assert_elapsed(from: Instant, seconds: u64) {
     let expected: Range<Duration> =
         Duration::from_secs(seconds - 1)..Duration::from_secs(seconds + 2);
     let elapsed = from.elapsed();
@@ -29,7 +26,7 @@ fn assert_elapsed(from: Instant, seconds: u64) {
 
 /// What `future` gives. The test fails when that takes longer than any
 /// timeout of forebay, which paused time makes no wait at all.
-async fn bounded<F: IntoFuture>(future: F) -> F::Output {
+pub async fn bounded<F: IntoFuture>(future: F) -> F::Output {
     timeout(Duration::from_secs(600), future)
         .await
         .expect("forebay gives up in time")
@@ -37,14 +34,7 @@ async fn bounded<F: IntoFuture>(future: F) -> F::Output {
 
 #[tokio::test]
 async fn a_connection_that_does_not_open_is_a_504_after_5_seconds() {
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    // The first connection fills the queue, and the kernel leaves the next
-    // without an answer.
-    let listener = socket.listen(0).unwrap();
-    let address = listener.local_addr().unwrap();
-    let _first = TcpStream::connect(address).await.unwrap();
-
+    let (_silent, address) = silent_upstream().await;
     let forebay = start_for(address).await;
     let mut client = Client::connect(forebay.address()).await;
     pause();

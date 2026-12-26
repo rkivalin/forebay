@@ -38,6 +38,14 @@ const FAILED_STATUSES: [StatusCode; 4] = [
     StatusCode::GATEWAY_TIMEOUT,
 ];
 
+/// The statuses of the responses that say that this server cannot answer now,
+/// and nothing about the other addresses of its upstream.
+const UNAVAILABLE_STATUSES: [StatusCode; 3] = [
+    StatusCode::BAD_GATEWAY,
+    StatusCode::SERVICE_UNAVAILABLE,
+    StatusCode::GATEWAY_TIMEOUT,
+];
+
 /// The directives that forbid a stale response.
 const NEVER_STALE: [&str; 4] = [
     "must-revalidate",
@@ -283,6 +291,12 @@ pub fn decide_request(
 /// connection are removed.
 pub fn is_repeatable(method: &Method, headers: &HeaderMap) -> bool {
     is_get_or_head(method) && !has_body(headers)
+}
+
+/// Whether a request that may reach the upstream twice goes on to the next
+/// address when one answers it with this status.
+pub fn is_unavailable(status: StatusCode) -> bool {
+    UNAVAILABLE_STATUSES.contains(&status)
 }
 
 fn is_get_or_head(method: &Method) -> bool {
@@ -982,6 +996,14 @@ mod tests {
             let is_repeatable = is_repeatable(&method.parse().unwrap(), &headers(lines));
             assert_eq!(is_repeatable, expected, "{method} {lines:?}");
         }
+    }
+
+    #[test]
+    fn three_statuses_send_a_request_on() {
+        let sent_on: Vec<u16> = (100..600)
+            .filter(|&status| is_unavailable(StatusCode::from_u16(status).unwrap()))
+            .collect();
+        assert_eq!(sent_on, [502, 503, 504]);
     }
 
     #[test]

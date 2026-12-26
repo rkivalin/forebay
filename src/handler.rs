@@ -151,7 +151,7 @@ impl Handler {
         if request.method().as_str() == "PURGE" {
             return self.purge(&host, &request, log).await;
         }
-        let to = Destination::new(&host, route.upstream[0].clone());
+        let to = Destination::new(&host, route.upstream.clone());
         let decision =
             policy::decide_request(request.method(), &host, request.uri(), request.headers());
         let (response, member) = match decision {
@@ -665,7 +665,7 @@ fn object_response(request: &HeaderMap, reader: Reader, now: SystemTime) -> Resp
 fn no_response(why: NoResponse) -> OwnResponse {
     match why {
         NoResponse::NotOpened | NoResponse::Broken | NoResponse::UnreadableHead => NO_RESPONSE,
-        NoResponse::Late => LATE_RESPONSE,
+        NoResponse::NotOpenedInTime | NoResponse::Late => LATE_RESPONSE,
         NoResponse::SwitchedProtocol => SWITCHED_PROTOCOL,
         NoResponse::UnknownCoding => UNKNOWN_UPSTREAM_CODING,
     }

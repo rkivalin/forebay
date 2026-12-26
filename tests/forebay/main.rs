@@ -1,6 +1,7 @@
 //! forebay as a whole, in the process of the test, between a scripted origin
 //! and a client.
 
+mod addresses;
 mod cache_status;
 mod client;
 mod conditions;
@@ -45,7 +46,7 @@ use hyper::{
 };
 use tempfile::TempDir;
 use tokio::{
-    net::TcpSocket,
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::oneshot,
     task::{JoinHandle, block_in_place, yield_now},
 };
@@ -171,6 +172,17 @@ fn no_upstream() -> (TcpSocket, SocketAddr) {
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let address = socket.local_addr().unwrap();
     (socket, address)
+}
+
+/// An upstream that leaves every connection without an answer as long as the
+/// sockets are there.
+async fn silent_upstream() -> ((TcpListener, TcpStream), SocketAddr) {
+    let (socket, address) = no_upstream();
+    // The first connection fills the queue, and the kernel leaves the next
+    // without an answer.
+    let listener = socket.listen(0).unwrap();
+    let first = TcpStream::connect(address).await.unwrap();
+    ((listener, first), address)
 }
 
 /// The files of the objects in the cache directory `dir`.

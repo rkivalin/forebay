@@ -62,13 +62,14 @@ const CONDITIONS: [HeaderName; 6] = [
 #[derive(Clone)]
 pub struct Destination {
     host: HeaderValue,
-    upstream: Authority,
+    upstream: Vec<Authority>,
 }
 
 impl Destination {
     /// `host` is what the upstream gets as `Host`. It has to be visible
-    /// ASCII.
-    pub fn new(host: &str, upstream: Authority) -> Self {
+    /// ASCII. `upstream` has the addresses in the order in which they are
+    /// asked.
+    pub fn new(host: &str, upstream: Vec<Authority>) -> Self {
         let host = HeaderValue::from_str(host).expect("a host is visible ASCII");
         Self { host, upstream }
     }
@@ -79,14 +80,15 @@ impl Destination {
 pub enum NoResponse {
     /// The connection did not open.
     NotOpened,
+    /// The connection did not open in time.
+    NotOpenedInTime,
     /// The connection broke before the whole head of a response had arrived.
     /// Those who wait for a fetch get it too when that ends without telling
     /// what it got.
     Broken,
     /// What came in place of the head cannot be read, or is too large.
     UnreadableHead,
-    /// The connection did not open in time, or the head did not arrive in
-    /// time.
+    /// The head did not arrive in time.
     Late,
     /// The upstream switched to another protocol.
     SwitchedProtocol,
@@ -544,22 +546,56 @@ impl Fetcher {
         }
     }
 
-    /// Sends a request that may reach the upstream twice, and once more on a
-    /// new connection when the first one breaks before the head of a response
-    /// has arrived. `revalidated` is the object that the conditions of a fetch
-    /// are about, if it has any.
+    /// Sends a request that may reach the upstream twice to the first address,
+    /// and to the next one as long as a connection does not open or a response
+    /// says that the server is unavailable. Gives the last response that came,
+    /// or why the last address gave none when no address gave one.
+    /// `revalidated` is the object that the conditions of a fetch are about, if
+    /// it has any.
     async fn send_repeatable(
         &self,
         request: Request<()>,
         to: &Destination,
         revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
+        let mut given = Err(NoResponse::NotOpened);
+        for address in &to.upstream {
+            let answer = self
+                .send_to_one(&request, &to.host, address, revalidated)
+                .await;
+            let goes_on = match &answer {
+                Ok(answer) => policy::is_unavailable(answer.response.status()),
+                Err(why) => matches!(why, NoResponse::NotOpened | NoResponse::NotOpenedInTime),
+            };
+            if answer.is_ok() || given.is_err() {
+                given = answer;
+            }
+            if !goes_on {
+                break;
+            }
+        }
+        given
+    }
+
+    /// Sends a request that may reach the upstream twice to this address, and
+    /// once more on a new connection when the first one breaks before the head
+    /// of a response has arrived.
+    async fn send_to_one(
+        &self,
+        request: &Request<()>,
+        host: &HeaderValue,
+        address: &Authority,
+        revalidated: Option<Revalidated<'_>>,
+    ) -> Result<Answer, NoResponse> {
         let client = self.client_for(request.method());
         let first = request.clone().map(|()| None);
-        match self.send_with(client, first, to, revalidated).await {
+        match self
+            .send_with(client, first, host, address, revalidated)
+            .await
+        {
             Err(NoResponse::Broken) => {
-                let second = request.map(|()| None);
-                self.send_with(&self.unpooled, second, to, revalidated)
+                let second = request.clone().map(|()| None);
+                self.send_with(&self.unpooled, second, host, address, revalidated)
                     .await
             }
             result => result,
@@ -569,7 +605,8 @@ impl Fetcher {
     /// Sends a request of a client to its upstream, with its body if it has
     /// one, and without the headers of the connection. A GET or a HEAD without
     /// a body is sent once more, on a new connection, when the first one breaks
-    /// before the head of a response has arrived.
+    /// before the head of a response has arrived, and goes on to the next
+    /// address as a fetch does. Any other request goes to one address.
     pub async fn send(
         &self,
         request: Request<Incoming>,
@@ -578,19 +615,22 @@ impl Fetcher {
         if policy::is_repeatable(request.method(), request.headers()) {
             return self.send_repeatable(request.map(|_| ()), to, None).await;
         }
+        let address = to.upstream.first().ok_or(NoResponse::NotOpened)?;
         let client = self.client_for(request.method());
-        self.send_with(client, request.map(Some), to, None).await
+        self.send_with(client, request.map(Some), &to.host, address, None)
+            .await
     }
 
     async fn send_with(
         &self,
         client: &Client<HttpConnector, RequestBody>,
         mut request: Request<Option<Incoming>>,
-        to: &Destination,
+        host: &HeaderValue,
+        address: &Authority,
         revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
-        request.headers_mut().insert(header::HOST, to.host.clone());
-        *request.uri_mut() = upstream_uri(&to.upstream, request.uri());
+        request.headers_mut().insert(header::HOST, host.clone());
+        *request.uri_mut() = upstream_uri(address, request.uri());
         *request.version_mut() = Version::HTTP_11;
         let is_chunked = request.headers().contains_key(header::TRANSFER_ENCODING);
         remove_connection_headers(request.headers_mut());
@@ -610,7 +650,9 @@ impl Fetcher {
             let deadline = *last_move.borrow() + HEAD_TIMEOUT;
             match timeout_at(deadline, &mut response).await {
                 Ok(Ok(response)) => break response,
-                Ok(Err(error)) if is_connect_timeout(&error) => return Err(NoResponse::Late),
+                Ok(Err(error)) if is_connect_timeout(&error) => {
+                    return Err(NoResponse::NotOpenedInTime);
+                }
                 Ok(Err(error)) if error.is_connect() => return Err(NoResponse::NotOpened),
                 Ok(Err(error)) if is_unreadable_head(&error) => {
                     return Err(NoResponse::UnreadableHead);
@@ -962,14 +1004,14 @@ fn log_not_stored(key: &Key, error: &io::Error) {
     );
 }
 
-fn upstream_uri(upstream: &Authority, uri: &Uri) -> Uri {
+fn upstream_uri(address: &Authority, uri: &Uri) -> Uri {
     let path_and_query = uri
         .path_and_query()
         .cloned()
         .unwrap_or_else(|| PathAndQuery::from_static("/"));
     Uri::builder()
         .scheme(Scheme::HTTP)
-        .authority(upstream.clone())
+        .authority(address.clone())
         .path_and_query(path_and_query)
         .build()
         .expect("a scheme, an authority and a path make a URI")
@@ -1198,7 +1240,8 @@ mod tests {
         let store = Store::open(dir.path(), u64::MAX, now).unwrap();
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
         let key = Key::new("www.example.com", "/");
-        let to = Destination::new("www.example.com", Authority::from_static("127.0.0.1:1"));
+        let upstream = vec![Authority::from_static("127.0.0.1:1")];
+        let to = Destination::new("www.example.com", upstream);
         let join = |object| fetcher.join(&key, object, &Request::new(()), &to);
 
         let times = over_at(now);
