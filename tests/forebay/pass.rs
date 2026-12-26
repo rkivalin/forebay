@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 
+use http_body_util::BodyExt;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, Version, header};
 use tokio::net::TcpSocket;
 
@@ -439,4 +440,55 @@ async fn a_purge_is_a_405_and_does_not_reach_the_upstream() {
             "forebay purges nothing yet\n".to_owned()
         )
     );
+}
+
+#[tokio::test]
+async fn an_http_1_0_client_is_served_by_an_http_1_1_upstream() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let mut request = get("/");
+    *request.version_mut() = Version::HTTP_10;
+    let (response, mut body) = tokio::join!(client.send(request), async {
+        let exchange = origin.request().await;
+        assert_eq!(exchange.request.version, Version::HTTP_11);
+        exchange.answer_in_parts(Response::new(()))
+    });
+    assert_eq!(response.version(), Version::HTTP_10);
+    assert!(!response.headers().contains_key(header::TRANSFER_ENCODING));
+    body.send_data("some text".into()).await.unwrap();
+    drop(body);
+    assert_eq!(status_and_text(response).await.1, "some text");
+}
+
+#[tokio::test]
+async fn an_http_1_1_client_is_served_by_an_http_1_0_upstream() {
+    let answer = "HTTP/1.0 200 OK\r\n\r\nsome text";
+    let forebay = start_for(start_raw(answer).await).await;
+    let mut client = Client::connect(forebay.address()).await;
+    for _ in 0..2 {
+        let response = client.send(get("/")).await;
+        assert_eq!(response.version(), Version::HTTP_11);
+        assert_eq!(response.headers()[header::TRANSFER_ENCODING], "chunked");
+        assert_eq!(status_and_text(response).await.1, "some text");
+    }
+}
+
+#[tokio::test]
+async fn a_body_that_the_upstream_breaks_off_is_not_complete_for_the_client() {
+    for answer in [
+        "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nfirst",
+        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nfirst\r\n",
+    ] {
+        let forebay = start_for(start_raw(answer).await).await;
+        let mut client = Client::connect(forebay.address()).await;
+        let response = client.send(get("/")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.collect().await;
+        assert!(
+            body.is_err(),
+            "the client takes the body of {answer:?} for whole"
+        );
+        client.closed().await;
+    }
 }
