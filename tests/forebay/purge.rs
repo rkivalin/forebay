@@ -633,8 +633,8 @@ async fn a_purge_removes_what_is_stored_just_then_and_nothing_starts_before_it_i
     let held_request = forebay.clock.hold(0);
     let mut client = Client::connect(forebay.address()).await;
     let waiting = tokio::spawn(async move { client.send(get("/")).await });
-    drop(held_request.await);
-    forebay.has_seen_all().await;
+    held_request.await.go_on();
+    assert_eq!(forebay.server.running_fetches(), 0, "a fetch has started");
     origin.got_nothing();
     for task in purges.iter().chain([&waiting]) {
         assert!(!task.is_finished(), "it waits for the one that stores");

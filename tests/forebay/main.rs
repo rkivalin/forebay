@@ -29,7 +29,7 @@ use std::{
         mpsc::{self, RecvTimeoutError},
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use forebay::{
@@ -207,13 +207,38 @@ struct TestClock {
 struct Hold {
     /// How many others get the time before.
     others: usize,
-    reached: oneshot::Sender<()>,
+    /// Gets the directory of the thread that is held, under `/proc`.
+    reached: oneshot::Sender<PathBuf>,
     released: mpsc::Receiver<()>,
 }
 
 /// One who has asked a clock for the time and does not get it before this is
 /// dropped.
-struct Held(#[expect(dead_code, reason = "its drop is what counts")] mpsc::Sender<()>);
+struct Held {
+    #[expect(dead_code, reason = "its drop is what counts")]
+    release: mpsc::Sender<()>,
+    thread: PathBuf,
+}
+
+impl Held {
+    /// Gives it the time, and returns when it has done all that it does before
+    /// it waits for something else: its thread sleeps, each of many times that
+    /// it is looked at.
+    fn go_on(self) {
+        let status = self.thread.join("status");
+        drop(self);
+        let sleeps = || {
+            let status = fs::read_to_string(&status);
+            // A thread that is gone has done everything.
+            status.map_or(true, |status| status.contains("State:\tS"))
+        };
+        let start = Instant::now();
+        while !(0..100).all(|_| sleeps()) {
+            assert!(start.elapsed() < Duration::from_secs(10), "it goes on");
+            thread::yield_now();
+        }
+    }
+}
 
 impl TestClock {
     fn new() -> Self {
@@ -238,7 +263,8 @@ impl TestClock {
             }
         };
         if let Some(hold) = hold {
-            let _ = hold.reached.send(());
+            let thread = fs::read_link("/proc/thread-self").unwrap();
+            let _ = hold.reached.send(Path::new("/proc").join(thread));
             // Nothing is sent: it returns when the test drops the other end.
             let _ = block_in_place(|| hold.released.recv());
         }
@@ -261,8 +287,8 @@ impl TestClock {
             released,
         });
         async {
-            in_time(is_reached).await.unwrap();
-            Held(release)
+            let thread = in_time(is_reached).await.unwrap();
+            Held { release, thread }
         }
     }
 }
