@@ -241,6 +241,35 @@ async fn a_304_that_nobody_asked_for_is_a_response_like_any_other() {
 }
 
 #[tokio::test]
+async fn a_304_to_a_fetch_without_conditions_removes_the_stale_object() {
+    let max_age = ("cache-control", "max-age=60");
+    let etag = ("etag", "\"a\"");
+    for (status, lines) in [
+        (StatusCode::NOT_FOUND, &[max_age, etag][..]),
+        (StatusCode::OK, &[max_age]),
+    ] {
+        let mut origin = Origin::start().await;
+        let forebay = start_for(origin.address()).await;
+        store(&forebay, &mut origin, response(status, lines, "old")).await;
+        forebay.clock.advance(60);
+        let mut client = Client::connect(forebay.address()).await;
+        let (response, ()) = tokio::join!(client.send(get("/")), async {
+            let exchange = origin.request().await;
+            assert!(!exchange.request.headers.contains_key(IF_NONE_MATCH));
+            exchange.answer(not_modified(&[max_age, etag]));
+        });
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED, "{status}");
+        assert_eq!(
+            cache_status(&response),
+            "forebay; fwd=stale; fwd-status=304; detail=status"
+        );
+        forebay.no_fetch_runs().await;
+        assert!(object_files(forebay.dir.path()).is_empty(), "{status}");
+        origin.got_nothing();
+    }
+}
+
+#[tokio::test]
 async fn a_revalidation_that_the_origin_drops_is_sent_once_more_as_it_was() {
     let mut origin = Origin::start().await;
     let forebay = start_with_stale(&mut origin).await;
