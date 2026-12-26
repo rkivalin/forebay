@@ -123,8 +123,9 @@ Conventional commits: `type(scope): summary`, e.g.
 - `type` is one of `feat`, `fix`, `docs`, `refactor`, `perf`, `test`,
   `build`, `ci`, `chore`.
 - `scope` is the module touched: `config`, `server`, `route`, `policy`,
-  `store`, `index`, `fetch`, `handler`, `token`. Reuse the scopes already in
-  `git log`, and leave the scope out when a change spans several.
+  `store`, `index`, `upstream`, `fetch`, `handler`, `token`. Reuse the
+  scopes already in `git log`, and leave the scope out when a change spans
+  several.
 - The summary is imperative, starts in lower case, has no final period and
   keeps the whole line within 72 characters. It says what the commit does,
   not how.

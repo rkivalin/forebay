@@ -61,6 +61,7 @@ token     the token of a purge: its file, and whether a request has it
 policy    the rules of RFC 9111 as functions: no I/O, the time is an argument
 store     the object files
 index     what is stored, in memory: times, sizes, eviction
+upstream  the addresses of the upstreams, and which of them are down
 fetch     requests to the upstream, one per key at a time
 handler   one request, from the route to the response
 ```
@@ -309,15 +310,22 @@ on in the same way. Any other pass goes to the first address that is up
 and to no other.
 
 An address is **down** from the moment a connection to it does not open,
-for whatever request, and no request is sent to it while it is. forebay
-then tries by itself to open a connection to it, 2 seconds after the last
-one failed, and the first one that opens puts the address back. An address
-is the same one in every route that names it, so a server that is gone
-costs one request the wait and not one of each route. When every address
-of an upstream is down, a request is answered at once, as one whose
-connection did not open: a fetch has failed, and a pass gets a 502. An
-address that opens connections and answers with errors is not down, and
-each request that may go on finds that out for itself.
+for whatever request, and no request is sent to it while it is. What
+counts is what the address did: it refused the connection, it could not
+be reached, or it left the connection unanswered for the 5 seconds. A
+connection that forebay could not make for a reason of its own, such as
+no file descriptor left or a name that it could not look up, says nothing
+about the address: the request goes on as after any connection that did
+not open, and the address stays up.
+
+forebay tries by itself to open a connection to an address that is down,
+2 seconds after the last one failed, and the first one that opens puts
+the address back. An address is the same one in every route that names
+it: when a request of one route finds it down, it is down for all. When
+every address of an upstream is down, a request is answered at once, as
+one whose connection did not open: a fetch has failed, and a pass gets a
+502. An address that opens connections and answers with errors is not
+down, and each request that may go on finds that out for itself.
 
 The upstream's timeouts are the only limit on how long a request waits
 for a fetch, and the 5 seconds to open count anew for each address that
