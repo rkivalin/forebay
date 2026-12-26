@@ -431,6 +431,57 @@ pub fn refreshed_headers(object: &HeaderMap, headers: &HeaderMap) -> HeaderMap {
     refreshed
 }
 
+/// Says whether a client that asks with conditions has the object already,
+/// and gets a 304. Only a 200 answers them. `status` and `object` are the
+/// status and the headers of the object.
+pub fn is_not_modified(request: &HeaderMap, status: StatusCode, object: &HeaderMap) -> bool {
+    if status != StatusCode::OK {
+        return false;
+    }
+    if request.contains_key(header::IF_NONE_MATCH) {
+        let etag = object
+            .get(header::ETAG)
+            .map(|etag| without_weakness(etag.as_bytes()));
+        let tags: Vec<_> = entity_tags(request, header::IF_NONE_MATCH).collect();
+        return tags == [b"*"] || tags.iter().any(|tag| Some(without_weakness(tag)) == etag);
+    }
+    if request.get_all(header::IF_MODIFIED_SINCE).iter().count() != 1 {
+        return false;
+    }
+    let modified = if object.contains_key(header::LAST_MODIFIED) {
+        header::LAST_MODIFIED
+    } else {
+        header::DATE
+    };
+    let since = http_date(request, header::IF_MODIFIED_SINCE);
+    let modified = http_date(object, modified);
+    since
+        .zip(modified)
+        .is_some_and(|(since, modified)| modified <= since)
+}
+
+/// The entity tags of a header that is a list of them, from all its lines. A
+/// comma in quotes ends none.
+fn entity_tags(headers: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &[u8]> {
+    headers
+        .get_all(name)
+        .iter()
+        .flat_map(|line| {
+            let mut is_quoted = false;
+            line.as_bytes().split(move |&b| {
+                is_quoted ^= b == b'"';
+                b == b',' && !is_quoted
+            })
+        })
+        .map(<[u8]>::trim_ascii)
+        .filter(|tag| !tag.is_empty())
+}
+
+/// What the weak comparison of RFC 9110 §8.8.3.2 compares of an entity tag.
+fn without_weakness(tag: &[u8]) -> &[u8] {
+    tag.strip_prefix(b"W/").unwrap_or(tag)
+}
+
 /// Whether an entity tag is weak.
 fn is_weak(tag: &[u8]) -> bool {
     tag.starts_with(b"W/")
@@ -1260,6 +1311,124 @@ mod tests {
         for &(object, lines) in cases {
             let refreshed = decide_refresh(at(0), at(0), &headers(object), &headers(lines));
             assert_eq!(refreshed, None, "{object:?} {lines:?}");
+        }
+    }
+
+    /// Checks whether a client that has `request` gets a 304 for a 200 with
+    /// `object`.
+    #[track_caller]
+    fn check_not_modified(cases: &[(&[&'static str], &[&'static str], bool)]) {
+        for &(object, request, expected) in cases {
+            let (object, request) = (headers(object), headers(request));
+            let found = is_not_modified(&request, StatusCode::OK, &object);
+            assert_eq!(found, expected, "{object:?} {request:?}");
+        }
+    }
+
+    #[test]
+    fn an_if_none_match_has_the_etag_of_the_object_by_the_weak_comparison() {
+        let strong: &[&str] = &["etag: \"a\""];
+        let weak: &[&str] = &["etag: W/\"a\""];
+        let with_comma: &[&str] = &["etag: \"a, b\""];
+        check_not_modified(&[
+            (strong, &[], false),
+            (strong, &["if-none-match: \"a\""], true),
+            (strong, &["if-none-match: W/\"a\""], true),
+            (weak, &["if-none-match: \"a\""], true),
+            (weak, &["if-none-match: W/\"a\""], true),
+            (strong, &["if-none-match: \"b\""], false),
+            (strong, &["if-none-match: \"A\""], false),
+            (strong, &["if-none-match: a"], false),
+            (strong, &["if-none-match: w/\"a\""], false),
+            (strong, &["if-none-match: \"b\", \"a\""], true),
+            (strong, &["if-none-match: ,\"b\",W/\"a\",\"c\""], true),
+            (
+                strong,
+                &["if-none-match: \"b\"", "if-none-match: \"a\""],
+                true,
+            ),
+            (strong, &["if-none-match: \"b, \"a\""], false),
+            (strong, &["if-none-match:"], false),
+            (with_comma, &["if-none-match: \"c\", \"a, b\""], true),
+            (with_comma, &["if-none-match: \"a\", \"b\""], false),
+            (&["etag: a"], &["if-none-match: b, a"], true),
+            (&["etag:"], &["if-none-match:"], false),
+            (&[], &["if-none-match: \"a\""], false),
+            (&[], &["if-none-match: *"], true),
+            (strong, &["if-none-match: *"], true),
+            (strong, &["if-none-match: \"*\""], false),
+            (strong, &["if-none-match: \"b\", *"], false),
+        ]);
+    }
+
+    #[test]
+    fn an_if_modified_since_is_not_before_the_last_change_of_the_object() {
+        let modified = "last-modified: Tue, 14 Nov 2023 22:13:20 GMT";
+        let earlier = "date: Tue, 14 Nov 2023 22:13:19 GMT";
+        let later = "date: Tue, 14 Nov 2023 22:13:21 GMT";
+        let since = "if-modified-since: Tue, 14 Nov 2023 22:13:20 GMT";
+        check_not_modified(&[
+            (&[modified], &[since], true),
+            (&[modified, later], &[since], true),
+            (
+                &[modified],
+                &["if-modified-since: Tue, 14 Nov 2023 22:13:21 GMT"],
+                true,
+            ),
+            (
+                &[modified, earlier],
+                &["if-modified-since: Tue, 14 Nov 2023 22:13:19 GMT"],
+                false,
+            ),
+            (
+                &[modified],
+                &["if-modified-since: tuesday, 14-nov-23 22:13:20 gmt"],
+                true,
+            ),
+            (&[earlier], &[since], true),
+            (&[later], &[since], false),
+            (&["last-modified: x", earlier], &[since], false),
+            (&[], &[since], false),
+            (&[modified], &["if-modified-since: today"], false),
+            (&[modified], &["if-modified-since:"], false),
+            (&[modified], &[since, since], false),
+            // The other condition is there, and holds or not.
+            (
+                &[modified, "etag: \"a\""],
+                &[since, "if-none-match: \"b\""],
+                false,
+            ),
+            (&[modified], &[since, "if-none-match:"], false),
+            (
+                &[modified, "etag: \"a\""],
+                &["if-modified-since: x", "if-none-match: \"a\""],
+                true,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn no_other_condition_and_no_other_status_makes_a_304() {
+        let object: &[&str] = &[
+            "etag: \"a\"",
+            "last-modified: Tue, 14 Nov 2023 22:13:20 GMT",
+        ];
+        check_not_modified(&[
+            (object, &["if-match: \"b\""], false),
+            (
+                object,
+                &["if-unmodified-since: Tue, 14 Nov 2023 22:13:19 GMT"],
+                false,
+            ),
+            (object, &["if-range: \"a\"", "range: bytes=0-4"], false),
+        ]);
+        for status in [301, 308, 404, 410] {
+            let status = StatusCode::from_u16(status).unwrap();
+            for condition in ["if-none-match: \"a\"", "if-none-match: *"] {
+                let request = headers(&[condition]);
+                let found = is_not_modified(&request, status, &headers(object));
+                assert!(!found, "{status} {condition}");
+            }
         }
     }
 
