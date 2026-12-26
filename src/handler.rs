@@ -50,6 +50,17 @@ const CONNECTION_HEADERS: [HeaderName; 9] = [
     header::PROXY_AUTHORIZATION,
 ];
 
+/// A response that forebay makes itself: its status and its text.
+type OwnResponse = (StatusCode, &'static str);
+
+const NO_ROUTE: OwnResponse = (StatusCode::NOT_FOUND, "no route takes this request\n");
+const NO_TUNNEL: OwnResponse = (StatusCode::NOT_IMPLEMENTED, "forebay opens no tunnel\n");
+const NO_RESPONSE: OwnResponse = (StatusCode::BAD_GATEWAY, "the upstream gave no response\n");
+const LATE_RESPONSE: OwnResponse = (
+    StatusCode::GATEWAY_TIMEOUT,
+    "the upstream did not respond in time\n",
+);
+
 /// The body of a response, from the upstream or forebay's own. The request
 /// is logged when it is dropped.
 pub struct Body {
@@ -85,7 +96,7 @@ impl Handler {
             bytes: 0,
         };
         let response = match route::find(&self.routes, host.as_deref(), &log.path) {
-            _ if request.method() == Method::CONNECT => own_response(StatusCode::NOT_IMPLEMENTED),
+            _ if request.method() == Method::CONNECT => own_response(NO_TUNNEL),
             Some(route) => match self.pass(request, host, &route.upstream).await {
                 Ok(response) => response.map(|incoming| {
                     Either::Left(PassedBody {
@@ -93,22 +104,22 @@ impl Handler {
                         timeout: None,
                     })
                 }),
-                Err(status) => own_response(status),
+                Err(own) => own_response(own),
             },
-            None => own_response(StatusCode::NOT_FOUND),
+            None => own_response(NO_ROUTE),
         };
         log.status = Some(response.status().as_u16());
         response.map(|content| Body { content, log })
     }
 
     /// Sends the request to the upstream and gives its response, or the
-    /// status that says why there is none.
+    /// one that says why there is none.
     async fn pass(
         &self,
         mut request: Request<Incoming>,
         host: Option<String>,
         upstream: &Authority,
-    ) -> Result<Response<Incoming>, StatusCode> {
+    ) -> Result<Response<Incoming>, OwnResponse> {
         if request.uri().authority().is_some()
             && let Some(host) = host.and_then(|host| HeaderValue::try_from(host).ok())
         {
@@ -134,11 +145,11 @@ impl Handler {
             match timeout_at(deadline, &mut response).await {
                 Ok(Ok(response)) => break response,
                 Ok(Err(error)) if is_connect_timeout(&error) => {
-                    return Err(StatusCode::GATEWAY_TIMEOUT);
+                    return Err(LATE_RESPONSE);
                 }
-                Ok(Err(_)) => return Err(StatusCode::BAD_GATEWAY),
+                Ok(Err(_)) => return Err(NO_RESPONSE),
                 Err(_) if *last_move.borrow() + HEAD_TIMEOUT > deadline => {}
-                Err(_) => return Err(StatusCode::GATEWAY_TIMEOUT),
+                Err(_) => return Err(LATE_RESPONSE),
             }
         };
         *response.version_mut() = Version::HTTP_11;
@@ -308,13 +319,7 @@ fn remove_connection_headers(headers: &mut HeaderMap) {
     }
 }
 
-fn own_response(status: StatusCode) -> Response<Either<PassedBody, Full<Bytes>>> {
-    let text = match status {
-        StatusCode::NOT_FOUND => "no route takes this request\n",
-        StatusCode::NOT_IMPLEMENTED => "forebay opens no tunnel\n",
-        StatusCode::GATEWAY_TIMEOUT => "the upstream did not respond in time\n",
-        _ => "the upstream gave no response\n",
-    };
+fn own_response((status, text): OwnResponse) -> Response<Either<PassedBody, Full<Bytes>>> {
     let mut response = Response::new(Either::Right(Full::from(text)));
     *response.status_mut() = status;
     response.headers_mut().insert(
