@@ -21,7 +21,7 @@ use hyper::{
 use sha2::{Digest, Sha256};
 use tokio::{
     runtime::Handle,
-    sync::{self, watch},
+    sync::{self, oneshot, watch},
     task::spawn_blocking,
 };
 
@@ -146,9 +146,9 @@ impl Store {
 
     /// Closes the store for all of its clones: when this returns, another can
     /// open in the directory. It waits for the writers that have begun to
-    /// [`end`](Writer::end), whose objects are in the store then and have made
-    /// room, and for no other writer and no reader. So does the drop of the
-    /// last clone, which blocks for it.
+    /// [`end`](Writer::end), whose objects are in the store then, for the
+    /// removals that make room, and for no other writer and no reader. So does
+    /// the drop of the last clone, which blocks for it.
     ///
     /// Readers go on to read. A new writer, one that ends and a removal get
     /// an error from then on, and nothing is made or removed in the directory,
@@ -322,9 +322,9 @@ impl Writer {
     /// polled, it goes on when it is dropped. When the store is closed, it
     /// gives an error.
     ///
-    /// When the object makes the store pass its size, this also makes room at
-    /// `now`, unless another writer does so already: then that one goes on
-    /// until there is room for this object too.
+    /// When the object makes the store pass its size, room is made at `now`,
+    /// in the background: this returns before. Only a [`close`](Store::close)
+    /// waits for it.
     pub async fn end(self, now: SystemTime) -> io::Result<()> {
         self.check()?;
         // Before the readers learn of the end: one who closes the store after
@@ -334,7 +334,20 @@ impl Writer {
             progress.is_complete = true;
         });
         let change = change?;
-        blocking(move || self.file.finish(now, change)).await
+        let files = self.file.files.clone();
+        let (ended, is_ended) = oneshot::channel();
+        spawn_blocking(move || {
+            let result = self.file.finish(now);
+            let is_stored = result.is_ok();
+            let _ = ended.send(result);
+            if is_stored {
+                files.evict(now);
+            }
+            drop(change);
+        });
+        is_ended
+            .await
+            .unwrap_or_else(|error| Err(io::Error::other(error)))
     }
 
     fn check(&self) -> io::Result<()> {
@@ -778,8 +791,8 @@ impl UnfinishedFile {
         Ok(unfinished)
     }
 
-    /// Gives the file its name in the store, and makes room.
-    fn finish(mut self, now: SystemTime, _change: Change) -> io::Result<()> {
+    /// Gives the file its name in the store, within a change.
+    fn finish(mut self, now: SystemTime) -> io::Result<()> {
         let Source {
             file,
             head,
@@ -793,7 +806,7 @@ impl UnfinishedFile {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let names = self.files.lock_names();
+        let _names = self.files.lock_names();
         fs::rename(&self.tmp_path, path)?;
         self.is_named = true;
         self.files.index.insert(
@@ -807,8 +820,6 @@ impl UnfinishedFile {
                 last_used: now,
             },
         );
-        drop(names);
-        self.files.evict(now);
         Ok(())
     }
 }
@@ -2281,7 +2292,7 @@ mod tests {
     }
 
     /// Which of `SMALL` the store has. Checks that the files are those of the
-    /// index, and nothing else.
+    /// index, and nothing else. Once a store is closed, no removal runs.
     #[track_caller]
     fn left(store: &Store) -> Vec<&'static str> {
         let is_there = |name: &&str| store.state(&key(name)).is_some();
@@ -2310,28 +2321,33 @@ mod tests {
             }
             assert_eq!(left(&store), SMALL[..most], "at or below {size}");
             put_small(&store, SMALL[most], head(), after(most)).await;
+            store.close().await;
             assert_eq!(left(&store), SMALL[first_left..=most], "above {size}");
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn an_object_past_its_keep_time_goes_before_one_used_longer_ago() {
-        for (now, expected) in [
-            (99, &SMALL[2..]),
-            (100, &["/0", "/1", "/2", "/3", "/4", "/5", "/7", "/9", "/a"]),
-        ] {
-            let dir = TempDir::new().unwrap();
-            let store = Store::open(dir.path(), 10 * small_size(), *NOW).unwrap();
-            for (i, name) in SMALL[..10].iter().enumerate() {
-                let head = match *name {
-                    "/6" | "/8" => keep(after(100)),
-                    _ => head(),
-                };
-                put_small(&store, name, head, after(i)).await;
+    #[test]
+    fn an_object_past_its_keep_time_goes_before_one_used_longer_ago() {
+        // With one thread, the room for an object is made before the next one.
+        runtime_with_one_thread().block_on(async {
+            for (now, expected) in [
+                (99, &SMALL[2..]),
+                (100, &["/0", "/1", "/2", "/3", "/4", "/5", "/7", "/9", "/a"]),
+            ] {
+                let dir = TempDir::new().unwrap();
+                let store = Store::open(dir.path(), 10 * small_size(), *NOW).unwrap();
+                for (i, name) in SMALL[..10].iter().enumerate() {
+                    let head = match *name {
+                        "/6" | "/8" => keep(after(100)),
+                        _ => head(),
+                    };
+                    put_small(&store, name, head, after(i)).await;
+                }
+                put_small(&store, "/a", head(), after(now)).await;
+                store.close().await;
+                assert_eq!(left(&store), expected, "after {now} seconds");
             }
-            put_small(&store, "/a", head(), after(now)).await;
-            assert_eq!(left(&store), expected, "after {now} seconds");
-        }
+        });
     }
 
     #[tokio::test(start_paused = true)]
@@ -2345,6 +2361,7 @@ mod tests {
             store.read(&key(name), after(now)).await.unwrap().unwrap();
         }
         put_small(&store, "/a", head(), after(22)).await;
+        store.close().await;
         let expected = ["/0", "/1", "/4", "/5", "/6", "/7", "/8", "/9", "/a"];
         assert_eq!(left(&store), expected);
     }
@@ -2379,6 +2396,7 @@ mod tests {
             writer.write(large.clone().into()).await.unwrap();
             let source = writer.source();
             writer.end(after(1)).await.unwrap();
+            store.close().await;
             assert!(left(&store).is_empty(), "after one of {length} bytes");
             assert_eq!(store.state(&key("/large")), None);
             assert!(body(reader).await == large);
@@ -2397,6 +2415,7 @@ mod tests {
         let mut writer = store.write(&key("/new"), head()).await.unwrap();
         writer.write(vec![2; 100_000].into()).await.unwrap();
         writer.end(after(1)).await.unwrap();
+        store.close().await;
         assert!(!path(&store, &key("/old")).exists());
         assert!(store.state(&key("/new")).is_some());
         assert!([&begin[..], &body(reader).await].concat() == old);
@@ -2497,21 +2516,48 @@ mod tests {
         });
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_writer_leaves_it_to_the_one_who_makes_room_already() {
+    // Time is not paused: it would stand still while a thread waits for the
+    // lock, and an end that hangs would not be bounded.
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "only another thread waits for it"
+    )]
+    async fn an_end_does_not_wait_until_there_is_room() {
         let dir = TempDir::new().unwrap();
         let store = Store::open(dir.path(), 10 * small_size(), *NOW).unwrap();
-        store.files.lock_eviction().is_running = true;
-        for (i, name) in SMALL.iter().enumerate() {
+        for (i, name) in SMALL[..10].iter().enumerate() {
             put_small(&store, name, head(), after(i)).await;
         }
+        let eviction = store.files.lock_eviction();
+        let end = put_small(&store, "/a", head(), after(10));
+        let ended = timeout(Duration::from_secs(10), end).await;
+        ended.expect("an end does not wait for a removal");
         assert_eq!(left(&store), SMALL);
-        let mut eviction = store.files.lock_eviction();
-        assert_eq!(eviction.asked, Some(after(10)));
-        eviction.is_running = false;
         drop(eviction);
-        store.files.evict(after(11));
+        store.close().await;
         assert_eq!(left(&store), SMALL[2..]);
+    }
+
+    #[test]
+    fn a_writer_leaves_it_to_the_one_who_makes_room_already() {
+        // With one thread, the room for an object is made before the next one.
+        runtime_with_one_thread().block_on(async {
+            let dir = TempDir::new().unwrap();
+            let store = Store::open(dir.path(), 10 * small_size(), *NOW).unwrap();
+            store.files.lock_eviction().is_running = true;
+            for (i, name) in SMALL.iter().enumerate() {
+                put_small(&store, name, head(), after(i)).await;
+            }
+            store.close().await;
+            assert_eq!(left(&store), SMALL);
+            let mut eviction = store.files.lock_eviction();
+            assert_eq!(eviction.asked, Some(after(10)));
+            eviction.is_running = false;
+            drop(eviction);
+            store.files.evict(after(11));
+            assert_eq!(left(&store), SMALL[2..]);
+        });
     }
 
     #[tokio::test(start_paused = true)]
@@ -2519,8 +2565,8 @@ mod tests {
         const WRITERS: usize = 32;
         let dir = TempDir::new().unwrap();
         let size = 10 * small_size();
-        let store = Store::open(dir.path(), size, *NOW).unwrap();
         for round in 0..100 {
+            let store = Store::open(dir.path(), size, *NOW).unwrap();
             let mut ends = JoinSet::new();
             let barrier = Arc::new(Barrier::new(WRITERS));
             for i in 0..WRITERS {
@@ -2535,6 +2581,7 @@ mod tests {
             for ended in ends.join_all().await {
                 ended.unwrap();
             }
+            store.close().await;
             let in_index = store.files.index.size();
             assert!(in_index <= size, "{in_index} bytes in round {round}");
             let files = tree(&store.files.objects);

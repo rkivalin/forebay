@@ -13,6 +13,14 @@ use crate::{
 /// A body of 10 kB.
 static BODY: [u8; 10_000] = [b'a'; 10_000];
 
+/// Stops forebay, which waits for the removals that make room, and starts it
+/// again.
+async fn restart(forebay: Forebay, size: &str, origin: &Origin) -> Forebay {
+    let Forebay { server, clock, dir } = forebay;
+    server.shutdown().await;
+    start(dir, clock, size, origin).await
+}
+
 /// Starts forebay with room for `size`, and one route to `origin`.
 async fn start(dir: TempDir, clock: TestClock, size: &str, origin: &Origin) -> Forebay {
     let listen = "127.0.0.1:0".parse().unwrap();
@@ -72,6 +80,7 @@ async fn an_object_that_was_hit_stays_when_another_makes_room() {
     forebay.clock.advance(1);
     assert!(is_hit(&forebay, &mut origin, "/a").await);
     store(&forebay, &mut origin, "/d").await;
+    let forebay = restart(forebay, "1MB", &origin).await;
     assert_eq!(object_files(forebay.dir.path()).len(), 3);
     for (uri, expected) in [("/a", true), ("/b", false), ("/c", true), ("/d", true)] {
         assert_eq!(is_hit(&forebay, &mut origin, uri).await, expected, "{uri}");
@@ -102,6 +111,7 @@ async fn an_object_larger_than_the_size_reaches_its_clients_whole_and_is_gone() 
         assert!(client::body(response).await.unwrap() == LARGE[..]);
     }
     forebay.no_fetch_runs().await;
+    let forebay = restart(forebay, "1MB", &origin).await;
     let dir = forebay.dir.path();
     assert!(object_files(dir).is_empty());
     assert!(files(&dir.join("tmp")).is_empty());
