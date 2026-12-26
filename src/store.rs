@@ -568,7 +568,7 @@ struct Files {
 #[derive(Default)]
 struct Eviction {
     is_running: bool,
-    /// The time of the last who asked for it and was not seen to yet.
+    /// The latest time of those who asked for it and were not seen to yet.
     asked: Option<SystemTime>,
 }
 
@@ -722,7 +722,7 @@ impl Files {
     /// calls this holds a change, once there are any.
     fn evict(&self, now: SystemTime) {
         let mut eviction = self.lock_eviction();
-        eviction.asked = Some(now);
+        eviction.asked = eviction.asked.max(Some(now));
         if eviction.is_running {
             return;
         }
@@ -2760,6 +2760,30 @@ mod tests {
             drop(eviction);
             store.files.evict(after(11));
             assert_eq!(left(&store), SMALL[2..]);
+        });
+    }
+
+    #[test]
+    fn room_is_made_at_the_latest_time_of_those_who_asked() {
+        // With one thread, each asks for room before the next one.
+        runtime_with_one_thread().block_on(async {
+            let dir = TempDir::new().unwrap();
+            let store = Store::open(dir.path(), 10 * small_size(), *NOW).unwrap();
+            store.files.lock_eviction().is_running = true;
+            for (i, name) in SMALL.iter().enumerate() {
+                let (head, now) = match *name {
+                    "/6" | "/8" => (keep(after(100)), after(i)),
+                    "/a" => (head(), after(100)),
+                    _ => (head(), after(i)),
+                };
+                put_small(&store, name, head, now).await;
+            }
+            store.close().await;
+            assert_eq!(left(&store), SMALL);
+            store.files.lock_eviction().is_running = false;
+            store.files.evict(after(99));
+            let expected = ["/0", "/1", "/2", "/3", "/4", "/5", "/7", "/9", "/a"];
+            assert_eq!(left(&store), expected);
         });
     }
 
