@@ -2,6 +2,7 @@
 
 use std::{
     error::Error,
+    io, iter,
     pin::{Pin, pin},
     task::{Context, Poll, ready},
     time::Duration,
@@ -15,7 +16,7 @@ use hyper::{
     http::uri::{Authority, PathAndQuery, Scheme},
 };
 use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
+    client::legacy::{self, Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioTimer},
 };
 use tokio::{
@@ -132,6 +133,9 @@ impl Handler {
             let deadline = *last_move.borrow() + HEAD_TIMEOUT;
             match timeout_at(deadline, &mut response).await {
                 Ok(Ok(response)) => break response,
+                Ok(Err(error)) if is_connect_timeout(&error) => {
+                    return Err(StatusCode::GATEWAY_TIMEOUT);
+                }
                 Ok(Err(_)) => return Err(StatusCode::BAD_GATEWAY),
                 Err(_) if *last_move.borrow() + HEAD_TIMEOUT > deadline => {}
                 Err(_) => return Err(StatusCode::GATEWAY_TIMEOUT),
@@ -283,6 +287,13 @@ fn upstream_uri(upstream: &Authority, uri: &Uri) -> Uri {
         .path_and_query(path_and_query)
         .build()
         .expect("a scheme, an authority and a path make a URI")
+}
+
+fn is_connect_timeout(error: &legacy::Error) -> bool {
+    error.is_connect()
+        && iter::successors(error.source(), |&error| error.source())
+            .filter_map(|error| error.downcast_ref::<io::Error>())
+            .any(|error| error.kind() == io::ErrorKind::TimedOut)
 }
 
 fn remove_connection_headers(headers: &mut HeaderMap) {

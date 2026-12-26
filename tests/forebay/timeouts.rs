@@ -28,7 +28,7 @@ fn assert_elapsed(from: Instant, seconds: u64) {
 }
 
 #[tokio::test]
-async fn a_connection_that_does_not_open_is_a_502_after_5_seconds() {
+async fn a_connection_that_does_not_open_is_a_504_after_5_seconds() {
     let socket = TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     // The first connection fills the queue, and the kernel leaves the next
@@ -42,7 +42,7 @@ async fn a_connection_that_does_not_open_is_a_502_after_5_seconds() {
     pause();
     let start = Instant::now();
     let response = client.send(get("/")).await;
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
     assert_elapsed(start, 5);
 }
 
