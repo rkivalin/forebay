@@ -54,6 +54,10 @@ const MAX_SECONDS: u64 = 1 << 31;
 /// without a revalidation.
 const KEEP_FOR_REVALIDATION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+/// How long no fetch starts after one that failed, while the object may be
+/// served in place of an error.
+const PAUSE_AFTER_FAILURE: Duration = Duration::from_secs(10);
+
 /// What a request must share with an object to be answered by it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key(String);
@@ -101,10 +105,98 @@ impl Times {
         since(self.born, now).as_secs()
     }
 
+    /// How long it stays fresh from `now` in whole seconds, as the `ttl` of
+    /// `Cache-Status` has it. It is rounded down, and below zero for an
+    /// object that is stale.
+    pub fn ttl(&self, now: SystemTime) -> i64 {
+        match self.fresh.duration_since(now) {
+            Ok(left) => left.as_secs() as i64,
+            Err(error) => {
+                let past = error.duration();
+                -(past.as_secs() as i64) - i64::from(past.subsec_nanos() > 0)
+            }
+        }
+    }
+
     /// Whether it is served at `now` as it is.
     pub fn is_fresh(&self, now: SystemTime) -> bool {
         now < self.fresh
     }
+
+    /// Whether it is served in place of what a fetch gives that is known at
+    /// `now` to have failed.
+    pub fn is_served_on_failure(&self, now: SystemTime) -> bool {
+        now < self.if_error
+    }
+}
+
+/// What decides how an object is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectState {
+    pub times: Times,
+    /// When the last fetch for its key failed. `None` when none did since the
+    /// object was stored.
+    pub failed: Option<SystemTime>,
+}
+
+/// What an object is to a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectDecision {
+    /// It is fresh, and is served.
+    Fresh,
+    /// It is stale, and is served.
+    Stale {
+        reason: StaleReason,
+        /// Whether a fetch is to run in the background.
+        needs_fetch: bool,
+    },
+    /// It is stale, and a fetch says what is served.
+    NeedsFetch,
+}
+
+/// Why a stale object is served.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaleReason {
+    /// Its while-revalidate time has not passed.
+    WhileRevalidate,
+    /// A fetch failed, and its if-error time has not passed.
+    IfError,
+}
+
+impl StaleReason {
+    /// The reason as a token of `Cache-Status`.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::WhileRevalidate => "stale-while-revalidate",
+            Self::IfError => "stale-if-error",
+        }
+    }
+}
+
+/// Says what an object is at `now` to a request that is looked up.
+pub fn decide_object(object: &ObjectState, now: SystemTime) -> ObjectDecision {
+    let ObjectState { times, failed } = object;
+    if times.is_fresh(now) {
+        return ObjectDecision::Fresh;
+    }
+    let has_just_failed = failed.is_some_and(|failed| {
+        now.duration_since(failed)
+            .is_ok_and(|since| since < PAUSE_AFTER_FAILURE)
+    });
+    let is_paused = has_just_failed && times.is_served_on_failure(now);
+    if now < times.while_revalidate {
+        return ObjectDecision::Stale {
+            reason: StaleReason::WhileRevalidate,
+            needs_fetch: !is_paused,
+        };
+    }
+    if is_paused {
+        return ObjectDecision::Stale {
+            reason: StaleReason::IfError,
+            needs_fetch: false,
+        };
+    }
+    ObjectDecision::NeedsFetch
 }
 
 /// What happens to a request.
@@ -855,6 +947,84 @@ mod tests {
         ];
         for (now, is_fresh) in cases {
             assert_eq!(times.is_fresh(now), is_fresh, "{now:?}");
+        }
+    }
+
+    #[test]
+    fn a_ttl_is_in_whole_seconds_and_below_zero_past_the_fresh_time() {
+        let times = times([0, 60, 60, 60, 60]);
+        let moment = Duration::from_nanos(1);
+        let cases = [
+            (at(0), 60),
+            (at(0) + moment, 59),
+            (at(59) + moment, 0),
+            (at(60), 0),
+            (at(60) + moment, -1),
+            (at(61), -1),
+            (at(61) + moment, -2),
+            (at(60 + 31 * DAY), -31 * DAY),
+        ];
+        for (now, ttl) in cases {
+            assert_eq!(times.ttl(now), ttl, "{now:?}");
+        }
+    }
+
+    #[test]
+    fn the_times_and_the_last_failure_say_what_an_object_is() {
+        use ObjectDecision::{Fresh, NeedsFetch, Stale};
+        let stale = |reason, needs_fetch| Stale {
+            reason,
+            needs_fetch,
+        };
+        let revalidated = stale(StaleReason::WhileRevalidate, true);
+        let revalidated_later = stale(StaleReason::WhileRevalidate, false);
+        let in_place_of_an_error = stale(StaleReason::IfError, false);
+
+        let only_fresh = [0, 60, 60, 60, 1000];
+        let while_revalidate = [0, 60, 120, 60, 1000];
+        let if_error = [0, 60, 60, 120, 1000];
+        let both = [0, 60, 90, 120, 1000];
+        let cases = [
+            (only_fresh, None, 59, Fresh),
+            (only_fresh, None, 60, NeedsFetch),
+            (only_fresh, Some(60), 61, NeedsFetch),
+            (while_revalidate, None, 59, Fresh),
+            (while_revalidate, None, 60, revalidated),
+            (while_revalidate, None, 119, revalidated),
+            (while_revalidate, None, 120, NeedsFetch),
+            // It could not be served in place of an error.
+            (while_revalidate, Some(60), 61, revalidated),
+            (if_error, None, 60, NeedsFetch),
+            (if_error, Some(59), 59, Fresh),
+            (if_error, Some(60), 60, in_place_of_an_error),
+            (if_error, Some(60), 69, in_place_of_an_error),
+            (if_error, Some(60), 70, NeedsFetch),
+            (if_error, Some(115), 119, in_place_of_an_error),
+            (if_error, Some(115), 120, NeedsFetch),
+            // The clock was set back.
+            (if_error, Some(80), 79, NeedsFetch),
+            (both, None, 60, revalidated),
+            (both, Some(80), 89, revalidated_later),
+            (both, Some(85), 90, in_place_of_an_error),
+            (both, Some(70), 80, revalidated),
+            (both, Some(85), 95, NeedsFetch),
+            (both, None, 119, NeedsFetch),
+        ];
+        for (distances, failed, now, expected) in cases {
+            let object = ObjectState {
+                times: times(distances),
+                failed: failed.map(at),
+            };
+            let decision = decide_object(&object, at(now));
+            assert_eq!(decision, expected, "{distances:?} {failed:?} at {now}");
+        }
+    }
+
+    #[test]
+    fn an_object_is_served_on_a_failure_before_its_if_error_time() {
+        let times = times([0, 60, 180, 120, 1000]);
+        for (now, is_served) in [(59, true), (60, true), (119, true), (120, false)] {
+            assert_eq!(times.is_served_on_failure(at(now)), is_served, "at {now}");
         }
     }
 
