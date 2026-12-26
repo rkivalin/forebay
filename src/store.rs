@@ -247,8 +247,9 @@ impl Drop for Closer {
 
 /// Writes the body of an object.
 ///
-/// Dropped before [`end`](Self::end), it removes its file, its readers get
-/// an error after what was written, and the store stays as it was.
+/// Dropped before [`end`](Self::end) or
+/// [`end_without_storing`](Self::end_without_storing), it removes its file, its
+/// readers get an error after what was written, and the store stays as it was.
 pub struct Writer {
     file: UnfinishedFile,
     /// Whether a part was given and is not written, or may not be.
@@ -330,9 +331,7 @@ impl Writer {
         // Before the readers learn of the end: one who closes the store after
         // that is to find the object in it.
         let change = self.file.files.begin_change();
-        self.file.progress.send_modify(|progress| {
-            progress.is_complete = true;
-        });
+        self.show_end();
         let change = change?;
         let files = self.file.files.clone();
         let (ended, is_ended) = oneshot::channel();
@@ -348,6 +347,22 @@ impl Writer {
         is_ended
             .await
             .unwrap_or_else(|error| Err(io::Error::other(error)))
+    }
+
+    /// Ends the body for the readers alone: they get it whole, the file is
+    /// removed, and the store stays as it was. The error is that of a body
+    /// that is not whole.
+    pub fn end_without_storing(self) -> io::Result<()> {
+        self.check()?;
+        self.show_end();
+        Ok(())
+    }
+
+    /// Shows the readers that the body is complete.
+    fn show_end(&self) {
+        self.file.progress.send_modify(|progress| {
+            progress.is_complete = true;
+        });
     }
 
     fn check(&self) -> io::Result<()> {
@@ -1673,6 +1688,42 @@ mod tests {
         assert!(end.is_err());
         assert_eq!(stored(&store, &key("/")).await.unwrap(), b"old");
         assert_eq!(files_in(&store.files.tmp), BTreeSet::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_ends_without_being_stored_is_whole_for_its_readers() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        for before in [None, Some(&b"old"[..])] {
+            if let Some(old) = before {
+                put(&store, &key("/"), head(), &[old]).await;
+            }
+            let mut writer = store.write(&key("/"), head()).await.unwrap();
+            let source = writer.source();
+            let mut reader = source.reader();
+            writer.write("one".into()).await.unwrap();
+            assert_eq!(part(&mut reader).await.unwrap(), "one");
+            writer.write("two".into()).await.unwrap();
+            writer.end_without_storing().unwrap();
+            assert_eq!(body(reader).await, b"two");
+            assert_given_up(&source).await;
+            assert_eq!(body(source.reader()).await, b"onetwo");
+            assert_eq!(files_in(&store.files.tmp), BTreeSet::new());
+            assert_eq!(stored(&store, &key("/")).await.as_deref(), before);
+            let is_there = store.state(&key("/")).is_some();
+            assert_eq!(is_there, before.is_some());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_misses_a_part_does_not_end_without_being_stored() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let source = writer.source();
+        drop(writer.write("text".into()));
+        assert!(writer.end_without_storing().is_err());
+        assert!(rest(&mut source.reader()).await.1.is_err());
     }
 
     /// A runtime that does one piece of work on files at a time.
