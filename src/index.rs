@@ -153,10 +153,10 @@ pub struct Queue {
 }
 
 impl Queue {
-    /// Takes the object that is the next to go, with its id, where
-    /// `index` is the one that the queue was made from. It passes over those that `index` has no
-    /// more, and one that was used or replaced since then gets the turn that
-    /// it has now. One that is new is not in the queue.
+    /// Takes the object that is the next to go, with its id, where `index` is
+    /// the one that the queue was made from. It passes over those that `index`
+    /// has no more, and one that was used or replaced since then gets the turn
+    /// that it has now. One that is new is not in the queue.
     pub fn next(&mut self, index: &Index) -> Option<(u128, Object)> {
         while let Some(Reverse(rank)) = self.ranks.pop() {
             let Some(object) = index.get(rank.id) else {
@@ -340,6 +340,7 @@ mod tests {
         let nearest = UNIX_EPOCH - (limit - Duration::from_nanos(1));
         assert_eq!(index.get(1).unwrap().state.failed, Some(nearest));
     }
+
     /// The ids of what is left in `queue`, in its order.
     fn rest(mut queue: Queue, index: &Index) -> Vec<u128> {
         iter::from_fn(|| queue.next(index))

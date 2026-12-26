@@ -2258,6 +2258,7 @@ mod tests {
             (object.len() + file(&key("/kept"), &keep(soon)).len()) as u64
         );
     }
+
     /// The objects of the tests of eviction, whose files are all of one size.
     const SMALL: [&str; 11] = [
         "/0", "/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8", "/9", "/a",
