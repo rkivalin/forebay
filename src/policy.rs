@@ -165,7 +165,10 @@ pub enum NotStoredReason {
 /// Says whether the response to a fetch is stored, and with which times.
 ///
 /// `sent` is when the request of the fetch was sent, and `arrived` when the
-/// head of the response came.
+/// head of the response came. `headers` are those that came from the
+/// upstream, before the headers of the connection are removed: a response
+/// whose `Connection` names its `Cache-Control` would lose a `private` with
+/// it.
 pub fn decide_response(
     sent: SystemTime,
     arrived: SystemTime,
