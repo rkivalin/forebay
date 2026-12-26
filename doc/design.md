@@ -316,9 +316,10 @@ been written and the clients follow the file. Without it a power failure
 could leave a file of the right length and the wrong content.
 
 The index holds, for each object in memory, the hash of its key, its size,
-when it was born, its four times and when it was last used. A hit reads
-the head and the body from the file, and compares the key in the meta with
-its own: on a difference the object is treated as absent.
+when it was born, its four times, when it was last used and when a fetch
+for it last failed. A hit reads the head and the body from the file, and
+compares the key in the meta with its own: on a difference the object is
+treated as absent.
 
 At start forebay finds the file `forebay_marker` or writes it, and takes
 the lock on it (§4), before it changes anything else. A directory that
