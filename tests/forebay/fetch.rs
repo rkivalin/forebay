@@ -454,6 +454,25 @@ async fn a_fetch_that_the_origin_drops_is_sent_once_more_on_a_new_connection() {
 }
 
 #[tokio::test]
+async fn the_connection_of_a_second_request_is_not_used_again() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut peers = Vec::new();
+    for uri in ["/a", "/b"] {
+        let mut waiting = send_all(&forebay, [get(uri)]).await;
+        drop(origin.request().await);
+        let second = origin.request().await;
+        peers.push(second.peer);
+        second.answer(fresh("some text"));
+        let response = waiting.remove(0).await.unwrap();
+        assert_eq!(status_and_text(response).await.1, "some text");
+        forebay.no_fetch_runs().await;
+        forebay.has_seen_all().await;
+    }
+    assert_ne!(peers[0], peers[1], "two second requests share a connection");
+}
+
+#[tokio::test]
 async fn the_age_counts_from_the_request_that_got_the_response() {
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
