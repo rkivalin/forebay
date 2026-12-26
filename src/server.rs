@@ -68,8 +68,9 @@ impl Server {
     }
 
     /// Stops listening, and returns when the requests in progress have
-    /// finished and another forebay can start on the directory. It waits for
-    /// no fetch, and one that still runs stores nothing any more.
+    /// finished and another forebay can start on the directory. An object whose
+    /// body has ended is stored by then. It waits for no other fetch, and one
+    /// that still runs stores nothing any more.
     pub async fn shutdown(self) {
         let _ = self.stop.send(());
         let _ = self.task.await;

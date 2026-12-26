@@ -8,7 +8,7 @@ use std::{
     ops::Deref,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -98,11 +98,14 @@ impl Store {
     /// what it found. It blocks until all of this is done.
     pub fn open(dir: &Path, now: SystemTime) -> io::Result<Self> {
         let lock = lock(dir)?;
+        let (changes, changed) = mpsc::channel();
         let files = Files {
             objects: dir.join("objects"),
             tmp: dir.join("tmp"),
             index: Index::default(),
-            names: Mutex::new(Some(lock)),
+            names: Mutex::default(),
+            changes: Mutex::new(Some(changes)),
+            lock: Mutex::new(Some((lock, changed))),
         };
         for dir in [&files.objects, &files.tmp] {
             fs::create_dir_all(dir).map_err(|error| about("make", dir, error))?;
@@ -123,7 +126,10 @@ impl Store {
     }
 
     /// Closes the store for all of its clones: when this returns, another can
-    /// open in the directory. It waits for no writer and no reader.
+    /// open in the directory. It waits for the writers that have begun to
+    /// [`end`](Writer::end), whose objects are in the store then, and for no
+    /// other writer and no reader. So does the drop of the last clone, which
+    /// blocks for it.
     ///
     /// Readers go on to read. A writer that ends and a removal get an error
     /// from then on, and leave the objects in the directory as they are.
@@ -257,10 +263,14 @@ impl Writer {
     /// gives an error.
     pub async fn end(self, now: SystemTime) -> io::Result<()> {
         self.check()?;
+        // Before the readers learn of the end: one who closes the store after
+        // that is to find the object in it.
+        let change = self.file.files.begin_change();
         self.file.progress.send_modify(|progress| {
             progress.is_complete = true;
         });
-        blocking(move || self.file.finish(now)).await
+        let change = change?;
+        blocking(move || self.file.finish(now, change)).await
     }
 
     fn check(&self) -> io::Result<()> {
@@ -382,10 +392,17 @@ struct Files {
     tmp: PathBuf,
     index: Index,
     /// Held to give a file its name or to take the name away, and to tell
-    /// the index, so that the index always learns of these in their order. It
-    /// has the lock on the directory, and nothing once the store is closed.
-    names: Mutex<Option<File>>,
+    /// the index, so that the index always learns of these in their order.
+    names: Mutex<()>,
+    /// Gives each change its clone, and is `None` once the store is closed.
+    changes: Mutex<Option<mpsc::Sender<()>>>,
+    /// The lock on the directory, and what tells that every change is over.
+    /// `None` once it is given back.
+    lock: Mutex<Option<(File, mpsc::Receiver<()>)>>,
 }
+
+/// A change under the directory. The store is not closed before it is dropped.
+struct Change(#[expect(dead_code, reason = "its drop is what counts")] mpsc::Sender<()>);
 
 impl Files {
     fn path(&self, id: u128) -> PathBuf {
@@ -393,20 +410,32 @@ impl Files {
         self.objects.join(&name[..2]).join(name)
     }
 
-    /// Gives an error when the store is closed.
-    fn lock_names(&self) -> io::Result<MutexGuard<'_, Option<File>>> {
-        let names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
-        if names.is_none() {
-            return Err(io::Error::other("the store is closed"));
-        }
-        Ok(names)
+    fn lock_names(&self) -> MutexGuard<'_, ()> {
+        self.names.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Gives the lock on the directory back. No name in it changes after
-    /// that.
+    /// Gives an error when the store is closed.
+    fn begin_change(&self) -> io::Result<Change> {
+        let changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+        let change = changes.clone().map(Change);
+        change.ok_or_else(|| io::Error::other("the store is closed"))
+    }
+
+    /// Lets no other change begin, waits for those that have, and gives the
+    /// lock on the directory back.
     fn close(&self) {
-        let mut names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
-        *names = None;
+        let changes = self
+            .changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(changes);
+        let mut lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, changed)) = &*lock {
+            // Nothing is sent: it returns when the last change is dropped.
+            let _ = changed.recv();
+        }
+        *lock = None;
     }
 
     /// Gives how many files it removed, where a directory counts as one.
@@ -476,7 +505,8 @@ impl Files {
             opened => return opened,
         }
         // Another object may have got the name since.
-        let _names = self.lock_names()?;
+        let _change = self.begin_change()?;
+        let _names = self.lock_names();
         match ObjectFile::open(&path) {
             Err(error) if is_gone(&error) => {
                 self.index.remove(id);
@@ -487,7 +517,8 @@ impl Files {
     }
 
     fn remove(&self, id: u128) -> io::Result<()> {
-        let _names = self.lock_names()?;
+        let _change = self.begin_change()?;
+        let _names = self.lock_names();
         match fs::remove_file(self.path(id)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => {
@@ -542,7 +573,7 @@ impl UnfinishedFile {
     }
 
     /// Gives the file its name in the store.
-    fn finish(mut self, now: SystemTime) -> io::Result<()> {
+    fn finish(mut self, now: SystemTime, _change: Change) -> io::Result<()> {
         let Source {
             file,
             head,
@@ -556,7 +587,7 @@ impl UnfinishedFile {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let _names = self.files.lock_names()?;
+        let _names = self.files.lock_names();
         fs::rename(&self.tmp_path, path)?;
         self.is_named = true;
         self.files.index.insert(
@@ -842,6 +873,7 @@ mod tests {
         os::unix::fs::symlink,
         pin::pin,
         sync::{LazyLock, mpsc},
+        thread,
     };
 
     use hyper::header;
@@ -1168,7 +1200,7 @@ mod tests {
         let source = writer.source();
         let early = source.reader();
 
-        let names = store.files.lock_names().unwrap();
+        let names = store.files.lock_names();
         let end = tokio::spawn(writer.end(*NOW));
         assert_eq!(body(early).await, b"new");
         let late = source.reader();
@@ -1263,6 +1295,7 @@ mod tests {
     fn runtime_with_one_thread() -> runtime::Runtime {
         runtime::Builder::new_current_thread()
             .max_blocking_threads(1)
+            .enable_time()
             .build()
             .unwrap()
     }
@@ -1672,6 +1705,50 @@ mod tests {
         assert_eq!(stored(&store, &key("/")).await.unwrap(), b"new");
         assert_eq!(body(old).await, b"old");
         assert_eq!(body(late).await, b"late");
+    }
+
+    #[test]
+    fn a_store_closes_after_a_writer_that_has_begun_to_end() {
+        type Close = fn(Store);
+        let closes: [(&str, Close); 2] = [
+            ("closed", |store| {
+                runtime_with_one_thread().block_on(store.close());
+            }),
+            ("dropped", drop),
+        ];
+        for (how, close) in closes {
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            let files = store.files.clone();
+            runtime_with_one_thread().block_on(async {
+                let mut writer = store.write(&key("/"), head()).await.unwrap();
+                writer.write("body".into()).await.unwrap();
+                let reader = writer.source().reader();
+                // The only thread is busy, so the file does not get its name.
+                let (release, released) = mpsc::channel::<()>();
+                let busy = spawn_blocking(move || released.recv());
+                let mut end = pin!(writer.end(*NOW));
+                tokio::select! {
+                    biased;
+                    _ = &mut end => panic!("the only thread is busy"),
+                    () = ready(()) => {}
+                }
+                assert_eq!(reader.body_length(), Some(4), "the readers know");
+                let closing = thread::spawn(move || close(store));
+                while files.begin_change().is_ok() {
+                    thread::yield_now();
+                }
+                assert_taken(dir.path());
+                assert!(!closing.is_finished(), "{how}");
+                drop(release);
+                assert!(busy.await.unwrap().is_err());
+                bounded(end).await.unwrap();
+                closing.join().unwrap();
+            });
+            let store = open(&dir);
+            let stored = runtime_with_one_thread().block_on(stored(&store, &key("/")));
+            assert_eq!(stored.unwrap(), b"body", "{how}");
+        }
     }
 
     #[test]

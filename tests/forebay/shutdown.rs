@@ -1,12 +1,13 @@
 use hyper::Response;
+use tempfile::TempDir;
 use tokio::{net::TcpStream, task::yield_now};
 
 use crate::{
-    cache_status,
+    TestClock, cache_status,
     client::{Client, part, status_and_text},
     exchange, fresh, get, in_time, log,
     origin::Origin,
-    passed, route_to, start_for, whole,
+    passed, route_to, start_for, start_in, whole,
 };
 
 #[tokio::test]
@@ -74,4 +75,36 @@ async fn a_start_succeeds_while_a_fetch_of_the_last_forebay_runs_and_is_not_chan
     let response = client.send(get("/")).await;
     assert_eq!(cache_status(&response), "forebay; hit; ttl=60");
     assert_eq!(status_and_text(response).await.1, "new");
+}
+
+#[tokio::test]
+async fn a_shutdown_stores_the_object_whose_body_has_just_ended() {
+    let mut origin = Origin::start().await;
+    let route = route_to(origin.address());
+    // On a disk, where the object takes a while to get its name.
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mut forebay = start_in(dir, TestClock::new(), &route).await;
+    for uri in ["/a", "/b", "/c", "/d", "/e"] {
+        let mut client = Client::connect(forebay.address()).await;
+        let head = Response::builder().header("cache-control", "max-age=60");
+        let (response, mut body) = tokio::join!(client.send(get(uri)), async {
+            let head = head.body(()).unwrap();
+            origin.request().await.answer_in_parts(head)
+        });
+        body.send_data("some text".into()).await.unwrap();
+        drop(body);
+        assert_eq!(status_and_text(response).await.1, "some text");
+
+        forebay = in_time(forebay.restart(&route)).await;
+        let mut client = Client::connect(forebay.address()).await;
+        let sent = in_time(async {
+            tokio::select! {
+                response = client.send(get(uri)) => response,
+                _ = origin.request() => panic!("the object of {uri} is not stored"),
+            }
+        });
+        let response = sent.await;
+        assert_eq!(cache_status(&response), "forebay; hit; ttl=60");
+        assert_eq!(status_and_text(response).await.1, "some text");
+    }
 }
