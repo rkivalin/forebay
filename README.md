@@ -89,9 +89,10 @@ An upstream is one address or a list of them, for servers that give the same
 answers. A request goes to the first address of the list that is up. A GET or
 a HEAD without a body goes on to the next one when the connection does not
 open within 5 seconds, or when the answer is a 502, 503 or 504. An address is
-down once a connection to it did not open, and gets no requests until forebay
-can connect to it again, which it tries 2 seconds after each connection that
-failed. §7 of the design has the rest.
+down once it refused a connection, could not be reached or left one without an
+answer for 5 seconds. It gets no requests until forebay can connect to it
+again, which it tries 2 seconds after each connection that failed. §7 of the
+design has the rest.
 
 With that in `forebay.toml`, and an origin of yours as the upstream:
 
