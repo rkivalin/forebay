@@ -4,7 +4,7 @@ use http_body_util::BodyExt;
 use hyper::{Request, Response, StatusCode, header};
 use tokio::{
     net::{TcpSocket, TcpStream},
-    time::{Instant, advance, pause},
+    time::{Instant, advance, pause, timeout},
 };
 
 use crate::{
@@ -27,6 +27,14 @@ fn assert_elapsed(from: Instant, seconds: u64) {
     );
 }
 
+/// What `future` gives. The test fails when that takes longer than any
+/// timeout of forebay, which paused time makes no wait at all.
+async fn bounded<F: IntoFuture>(future: F) -> F::Output {
+    timeout(Duration::from_secs(600), future)
+        .await
+        .expect("forebay gives up in time")
+}
+
 #[tokio::test]
 async fn a_connection_that_does_not_open_is_a_504_after_5_seconds() {
     let socket = TcpSocket::new_v4().unwrap();
@@ -41,7 +49,7 @@ async fn a_connection_that_does_not_open_is_a_504_after_5_seconds() {
     let mut client = Client::connect(forebay.address()).await;
     pause();
     let start = Instant::now();
-    let response = client.send(get("/")).await;
+    let response = bounded(client.send(get("/"))).await;
     assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
     assert_elapsed(start, 5);
 }
@@ -55,7 +63,7 @@ async fn a_head_that_is_late_is_a_504_after_60_seconds() {
     let exchange = origin.request().await;
     pause();
     let start = Instant::now();
-    let response = response.await.unwrap();
+    let response = bounded(response).await.unwrap();
     assert_elapsed(start, 60);
     assert_eq!(
         status_and_text(response).await,
@@ -83,13 +91,14 @@ async fn the_head_is_not_late_while_the_body_of_the_request_moves() {
     for _ in 0..3 {
         advance(Duration::from_secs(40)).await;
         body.send_data("part".into()).await.unwrap();
-        assert_eq!(exchange.part().await.unwrap(), "part");
+        assert_eq!(bounded(exchange.part()).await.unwrap(), "part");
     }
     drop(body);
-    assert_eq!(exchange.part().await, None);
+    assert_eq!(bounded(exchange.part()).await, None);
     advance(Duration::from_secs(40)).await;
     exchange.answer(Response::new(whole("")));
-    assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+    let response = bounded(response).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -105,10 +114,12 @@ async fn a_body_that_stands_still_is_cut_after_60_seconds() {
     assert_eq!(part(&mut response).await, "first");
     pause();
     let start = Instant::now();
-    let error = response.frame().await.expect("the body does not end");
+    let error = bounded(response.frame())
+        .await
+        .expect("the body does not end");
     assert!(error.is_err(), "the client can tell that the body is cut");
     assert_elapsed(start, 60);
-    client.closed().await;
+    bounded(client.closed()).await;
 }
 
 #[tokio::test]
@@ -124,8 +135,8 @@ async fn a_body_that_moves_is_not_cut() {
     for _ in 0..3 {
         advance(Duration::from_secs(40)).await;
         body.send_data("part".into()).await.unwrap();
-        assert_eq!(part(&mut response).await, "part");
+        assert_eq!(bounded(part(&mut response)).await, "part");
     }
     drop(body);
-    assert_eq!(status_and_text(response).await.1, "");
+    assert_eq!(bounded(status_and_text(response)).await.1, "");
 }
