@@ -9,13 +9,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::policy::ObjectState;
+use crate::policy::{ObjectState, Times};
 
 /// What is known of an object without reading its file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Object {
     /// The size of its file in bytes.
     pub size: u64,
+    /// The index holds the time of a failure as it does that of a use.
     pub state: ObjectState,
     /// When it was last used. The index holds the years 1678 to 2261, and
     /// counts a time outside them as the nearest that it holds.
@@ -35,9 +36,14 @@ struct Objects {
     size: u64,
 }
 
+/// The time of the last failure where there was none.
+const NEVER: i64 = i64::MIN;
+
 struct Entry {
     size: u64,
-    state: ObjectState,
+    times: Times,
+    /// In nanoseconds from 1970, or `NEVER`.
+    failed: AtomicI64,
     /// In nanoseconds from 1970.
     last_used: AtomicI64,
 }
@@ -46,9 +52,13 @@ impl Index {
     pub fn get(&self, id: u128) -> Option<Object> {
         let objects = self.read();
         let entry = objects.entries.get(&id)?;
+        let failed = entry.failed.load(Ordering::Relaxed);
         Some(Object {
             size: entry.size,
-            state: entry.state,
+            state: ObjectState {
+                times: entry.times,
+                failed: (failed != NEVER).then(|| time(failed)),
+            },
             last_used: time(entry.last_used.load(Ordering::Relaxed)),
         })
     }
@@ -57,7 +67,8 @@ impl Index {
     pub fn insert(&self, id: u128, object: Object) {
         let entry = Entry {
             size: object.size,
-            state: object.state,
+            times: object.state.times,
+            failed: object.state.failed.map_or(NEVER, failure).into(),
             last_used: nanoseconds(object.last_used).into(),
         };
         let mut objects = self.write();
@@ -84,10 +95,10 @@ impl Index {
     }
 
     /// Marks the object that `id` has, if it has one: a fetch for it failed
-    /// at `now`.
+    /// at `now`. Like a use, that can be marked next to a lookup.
     pub fn mark_failed(&self, id: u128, now: SystemTime) {
-        if let Some(entry) = self.write().entries.get_mut(&id) {
-            entry.state.failed = Some(now);
+        if let Some(entry) = self.read().entries.get(&id) {
+            entry.failed.store(failure(now), Ordering::Relaxed);
         }
     }
 
@@ -103,6 +114,11 @@ impl Index {
     fn write(&self) -> RwLockWriteGuard<'_, Objects> {
         self.objects.write().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// The time of a failure in nanoseconds, which is not `NEVER`.
+fn failure(time: SystemTime) -> i64 {
+    nanoseconds(time).max(NEVER + 1)
 }
 
 fn nanoseconds(time: SystemTime) -> i64 {
@@ -126,7 +142,6 @@ mod tests {
     use std::{sync::mpsc, thread};
 
     use super::*;
-    use crate::policy::Times;
 
     /// An object that was last used `seconds` after 1970.
     fn object(size: u64, seconds: u64) -> Object {
@@ -221,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn a_use_is_marked_while_others_read() {
+    fn a_use_and_a_failure_are_marked_while_others_read() {
         let index = &Index::default();
         index.insert(1, object(10, 100));
         thread::scope(|scope| {
@@ -229,13 +244,16 @@ mod tests {
             let (done, is_done) = mpsc::channel();
             scope.spawn(move || {
                 index.mark_used(1, UNIX_EPOCH);
+                index.mark_failed(1, UNIX_EPOCH);
                 done.send(())
             });
             let marked = is_done.recv_timeout(Duration::from_secs(10));
             drop(reading);
             marked.expect("the mark does not wait for the one that reads");
         });
-        assert_eq!(index.get(1).unwrap().last_used, UNIX_EPOCH);
+        let object = index.get(1).unwrap();
+        assert_eq!(object.last_used, UNIX_EPOCH);
+        assert_eq!(object.state.failed, Some(UNIX_EPOCH));
     }
 
     #[test]
@@ -249,5 +267,8 @@ mod tests {
         assert_eq!(index.get(1).unwrap().last_used, nearest);
         index.mark_used(1, UNIX_EPOCH - far);
         assert_eq!(index.get(1).unwrap().last_used, UNIX_EPOCH - limit);
+        index.mark_failed(1, UNIX_EPOCH - far);
+        let nearest = UNIX_EPOCH - (limit - Duration::from_nanos(1));
+        assert_eq!(index.get(1).unwrap().state.failed, Some(nearest));
     }
 }
