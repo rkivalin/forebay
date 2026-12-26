@@ -31,7 +31,10 @@ use tokio::{
 
 use crate::{
     Clock,
-    policy::{self, CONNECTION_HEADERS, FetchDecision, Key, NotStoredReason, ObjectState, Times},
+    policy::{
+        self, CONNECTION_HEADERS, FetchDecision, Key, NotStoredReason, ObjectState, Revalidated,
+        Times,
+    },
     store::{CopyError, Head, Reader, Source, Store, Writer},
 };
 
@@ -298,7 +301,10 @@ impl Fetcher {
         let revalidated = object
             .as_ref()
             .filter(|_| !conditions.is_empty())
-            .map(|object| &object.head().headers);
+            .map(|object| Revalidated {
+                headers: &object.head().headers,
+                body_length: object.body_length(),
+            });
         request.headers_mut().extend(conditions);
         let answer = match self.send_repeatable(request, to, revalidated).await {
             Ok(answer) => answer,
@@ -540,13 +546,13 @@ impl Fetcher {
 
     /// Sends a request that may reach the upstream twice, and once more on a
     /// new connection when the first one breaks before the head of a response
-    /// has arrived. `revalidated` are the headers of the object that the
-    /// conditions of a fetch are about, if it has any.
+    /// has arrived. `revalidated` is the object that the conditions of a fetch
+    /// are about, if it has any.
     async fn send_repeatable(
         &self,
         request: Request<()>,
         to: &Destination,
-        revalidated: Option<&HeaderMap>,
+        revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
         let client = self.client_for(request.method());
         let first = request.clone().map(|()| None);
@@ -581,7 +587,7 @@ impl Fetcher {
         client: &Client<HttpConnector, RequestBody>,
         mut request: Request<Option<Incoming>>,
         to: &Destination,
-        revalidated: Option<&HeaderMap>,
+        revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
         request.headers_mut().insert(header::HOST, to.host.clone());
         *request.uri_mut() = upstream_uri(&to.upstream, request.uri());
@@ -622,7 +628,14 @@ impl Fetcher {
             return Err(NoResponse::UnknownCoding);
         }
         let (status, headers) = (response.status(), response.headers());
-        let decision = policy::decide_fetch(sent, arrived, status, headers, revalidated);
+        let decision = policy::decide_fetch(
+            sent,
+            arrived,
+            status,
+            headers,
+            revalidated,
+            self.largest_body,
+        );
         *response.version_mut() = Version::HTTP_11;
         remove_connection_headers(response.headers_mut());
         add_date(response.headers_mut(), arrived);

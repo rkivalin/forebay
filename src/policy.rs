@@ -369,17 +369,29 @@ pub fn largest_body(size: u64) -> u64 {
 /// head of the response came. `headers` are those that came from the
 /// upstream, before the headers of the connection are removed: a response
 /// whose `Connection` names its `Cache-Control` would lose a `private` with
-/// it.
+/// it. `largest_body` is the [`largest_body`] of the cache. A body whose length
+/// the headers do not say may still turn out to be larger.
 pub fn decide_response(
     sent: SystemTime,
     arrived: SystemTime,
     status: StatusCode,
     headers: &HeaderMap,
+    largest_body: u64,
 ) -> ResponseDecision {
     match times(sent, arrived, status, headers) {
+        Ok(_) if content_length(headers).is_some_and(|length| length > largest_body) => {
+            ResponseDecision::NotStored(NotStoredReason::TooLarge)
+        }
         Ok(times) => ResponseDecision::Stored(times),
         Err(reason) => ResponseDecision::NotStored(reason),
     }
+}
+
+/// The length that `Content-Length` says, or `None` when there is none that
+/// can be read.
+fn content_length(headers: &HeaderMap) -> Option<u64> {
+    let length = headers.get(header::CONTENT_LENGTH)?;
+    length.to_str().ok()?.parse().ok()
 }
 
 /// What a response means to a fetch, and to the object that is there.
@@ -398,16 +410,24 @@ pub enum FetchDecision {
     Failed,
 }
 
-/// Says what a response means to a fetch. `revalidated` are the headers of the
-/// object that the fetch asked about with the [`revalidation_conditions`], or
-/// `None` when it had none. The other arguments are those of
-/// [`decide_response`].
+/// An object that a fetch asks the upstream about.
+#[derive(Clone, Copy, Debug)]
+pub struct Revalidated<'a> {
+    pub headers: &'a HeaderMap,
+    /// `None` while the body is written.
+    pub body_length: Option<u64>,
+}
+
+/// Says what a response means to a fetch. `revalidated` is the object that the
+/// fetch asked about with the [`revalidation_conditions`], or `None` when it
+/// had none. The other arguments are those of [`decide_response`].
 pub fn decide_fetch(
     sent: SystemTime,
     arrived: SystemTime,
     status: StatusCode,
     headers: &HeaderMap,
-    revalidated: Option<&HeaderMap>,
+    revalidated: Option<Revalidated>,
+    largest_body: u64,
 ) -> FetchDecision {
     if FAILED_STATUSES.contains(&status) {
         return FetchDecision::Failed;
@@ -415,10 +435,10 @@ pub fn decide_fetch(
     if status == StatusCode::NOT_MODIFIED
         && let Some(object) = revalidated
     {
-        return decide_refresh(sent, arrived, object, headers)
+        return decide_refresh(sent, arrived, object, headers, largest_body)
             .map_or(FetchDecision::NotRefreshed, FetchDecision::Refreshed);
     }
-    match decide_response(sent, arrived, status, headers) {
+    match decide_response(sent, arrived, status, headers, largest_body) {
         ResponseDecision::Stored(times) => FetchDecision::Stored(times),
         ResponseDecision::NotStored(reason) => FetchDecision::NotStored(reason),
     }
@@ -447,14 +467,22 @@ pub fn revalidation_conditions(status: StatusCode, headers: &HeaderMap) -> Heade
 /// or gives `None` when the object is not to be used any more: the 304 is
 /// about another one, or the result may not be stored.
 ///
-/// `object` are the headers of the object. The other arguments are those of
-/// [`decide_response`], for the 304.
+/// The arguments but for `object` are those of [`decide_response`], for the
+/// 304.
 fn decide_refresh(
     sent: SystemTime,
     arrived: SystemTime,
-    object: &HeaderMap,
+    object: Revalidated,
     headers: &HeaderMap,
+    largest_body: u64,
 ) -> Option<Times> {
+    if object
+        .body_length
+        .is_some_and(|length| length > largest_body)
+    {
+        return None;
+    }
+    let object = object.headers;
     let is_of_another = headers
         .get(header::ETAG)
         .is_some_and(|etag| !is_weak(etag.as_bytes()) && object.get(header::ETAG) != Some(etag));
@@ -1095,9 +1123,20 @@ mod tests {
         }
     }
 
+    /// The length of the largest body that is stored in these tests.
+    const LARGEST_BODY: u64 = 1000;
+
+    /// An object with these headers and the largest body.
+    fn whole(headers: &HeaderMap) -> Revalidated<'_> {
+        Revalidated {
+            headers,
+            body_length: Some(LARGEST_BODY),
+        }
+    }
+
     /// Decides on a 200 that arrived in no time.
     fn decide(lines: &[&'static str]) -> ResponseDecision {
-        decide_response(at(0), at(0), StatusCode::OK, &headers(lines))
+        decide_response(at(0), at(0), StatusCode::OK, &headers(lines), LARGEST_BODY)
     }
 
     #[track_caller]
@@ -1113,6 +1152,60 @@ mod tests {
         for &(lines, reason) in cases {
             let expected = ResponseDecision::NotStored(reason);
             assert_eq!(decide(lines), expected, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_response_whose_length_is_above_the_largest_body_is_not_stored() {
+        let max_age = "cache-control: max-age=60";
+        let stored = [0, 60, 60, 60, 60];
+        check_stored(&[
+            (&[max_age], stored),
+            (&[max_age, "content-length: 0"], stored),
+            (&[max_age, "content-length: 1000"], stored),
+            (&[max_age, "content-length: "], stored),
+            (&[max_age, "content-length: a"], stored),
+            (&[max_age, "content-length: -1001"], stored),
+            (&[max_age, "content-length: 1001a"], stored),
+            (&[max_age, "content-length: 99999999999999999999"], stored),
+        ]);
+        let length = "content-length: 1001";
+        check_not_stored(&[
+            (&[max_age, length], NotStoredReason::TooLarge),
+            (
+                &[max_age, "content-length: 18446744073709551615"],
+                NotStoredReason::TooLarge,
+            ),
+            // The other reasons come first.
+            (&[length], NotStoredReason::NoLifetime),
+            (
+                &["cache-control: max-age=0", length],
+                NotStoredReason::NotReusable,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_304_does_not_refresh_an_object_whose_body_is_too_large() {
+        let kept = 60 + 7 * DAY;
+        let refreshed = FetchDecision::Refreshed(times([0, 60, 60, 60, kept]));
+        // The headers of an object need not say its length, and those of the
+        // 304 say nothing of it.
+        for lines in [&[][..], &["content-length: 5"], &["content-length: 1001"]] {
+            for (body_length, expected) in [
+                (LARGEST_BODY, refreshed),
+                (LARGEST_BODY + 1, FetchDecision::NotRefreshed),
+            ] {
+                let object = headers(&["cache-control: max-age=60", "etag: \"a\""]);
+                let object = Revalidated {
+                    headers: &object,
+                    body_length: Some(body_length),
+                };
+                let (status, headers) = (StatusCode::NOT_MODIFIED, headers(lines));
+                let decision =
+                    decide_fetch(at(0), at(0), status, &headers, Some(object), LARGEST_BODY);
+                assert_eq!(decision, expected, "{body_length} {lines:?}");
+            }
         }
     }
 
@@ -1150,8 +1243,9 @@ mod tests {
             let mut headers = HeaderMap::new();
             headers.insert(header::CACHE_CONTROL, cache_control.parse().unwrap());
             let status = StatusCode::from_u16(status).unwrap();
-            for revalidated in [None, Some(&HeaderMap::new())] {
-                let decision = decide_fetch(at(0), at(0), status, &headers, revalidated);
+            for revalidated in [None, Some(whole(&HeaderMap::new()))] {
+                let decision =
+                    decide_fetch(at(0), at(0), status, &headers, revalidated, LARGEST_BODY);
                 assert_eq!(decision, expected, "{status} {cache_control}");
             }
         }
@@ -1164,10 +1258,14 @@ mod tests {
         let refreshed = FetchDecision::Refreshed(times([0, 60, 60, 60, kept]));
         let not_stored = FetchDecision::NotStored(NotStoredReason::Status);
         for (revalidated, lines, expected) in [
-            (Some(&object), &["etag: \"a\""][..], refreshed),
-            (Some(&object), &["etag: \"b\""], FetchDecision::NotRefreshed),
+            (Some(whole(&object)), &["etag: \"a\""][..], refreshed),
             (
-                Some(&object),
+                Some(whole(&object)),
+                &["etag: \"b\""],
+                FetchDecision::NotRefreshed,
+            ),
+            (
+                Some(whole(&object)),
                 &["cache-control: no-store"],
                 FetchDecision::NotRefreshed,
             ),
@@ -1179,7 +1277,7 @@ mod tests {
         ] {
             let headers = headers(lines);
             let status = StatusCode::NOT_MODIFIED;
-            let decision = decide_fetch(at(0), at(0), status, &headers, revalidated);
+            let decision = decide_fetch(at(0), at(0), status, &headers, revalidated, LARGEST_BODY);
             assert_eq!(decision, expected, "{revalidated:?} {lines:?}");
         }
     }
@@ -1302,7 +1400,7 @@ mod tests {
             } else {
                 ResponseDecision::NotStored(NotStoredReason::Status)
             };
-            let decision = decide_response(at(0), at(0), status, &headers);
+            let decision = decide_response(at(0), at(0), status, &headers, LARGEST_BODY);
             assert_eq!(decision, expected, "{status}");
         }
     }
@@ -1420,10 +1518,22 @@ mod tests {
             (&["content-encoding: br"], [0, 60, 60, 90, kept]),
         ];
         for &(lines, expected) in cases {
-            let refreshed = decide_refresh(at(0), at(0), &headers(object), &headers(lines));
+            let refreshed = decide_refresh(
+                at(0),
+                at(0),
+                whole(&headers(object)),
+                &headers(lines),
+                LARGEST_BODY,
+            );
             assert_eq!(refreshed, Some(times(expected)), "{lines:?}");
         }
-        let refreshed = decide_refresh(at(-5), at(0), &headers(object), &headers(&["age: 7"]));
+        let refreshed = decide_refresh(
+            at(-5),
+            at(0),
+            whole(&headers(object)),
+            &headers(&["age: 7"]),
+            LARGEST_BODY,
+        );
         let expected = times([-12, 48, 48, 78, kept - 12]);
         assert_eq!(refreshed, Some(expected), "it took 5 seconds");
     }
@@ -1447,7 +1557,13 @@ mod tests {
             (&[max_age, "etag: \"a\""], &["age: 604860"]),
         ];
         for &(object, lines) in cases {
-            let refreshed = decide_refresh(at(0), at(0), &headers(object), &headers(lines));
+            let refreshed = decide_refresh(
+                at(0),
+                at(0),
+                whole(&headers(object)),
+                &headers(lines),
+                LARGEST_BODY,
+            );
             assert_eq!(refreshed, None, "{object:?} {lines:?}");
         }
     }
@@ -1990,7 +2106,7 @@ mod tests {
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("max-age=100"),
             );
-            let decision = decide_response(at(sent), at(0), StatusCode::OK, &headers);
+            let decision = decide_response(at(sent), at(0), StatusCode::OK, &headers, LARGEST_BODY);
             let fresh = born + 100;
             let expected = ResponseDecision::Stored(times([born, fresh, fresh, fresh, fresh]));
             assert_eq!(decision, expected, "sent at {sent}, {lines:?}");
@@ -2000,7 +2116,7 @@ mod tests {
     #[test]
     fn a_response_without_a_date_counts_as_made_when_it_arrives() {
         let headers = headers(&["expires: Tue, 14 Nov 2023 22:14:20 GMT"]);
-        let decision = decide_response(at(-5), at(0), StatusCode::OK, &headers);
+        let decision = decide_response(at(-5), at(0), StatusCode::OK, &headers, LARGEST_BODY);
         let expected = ResponseDecision::Stored(times([-5, 55, 55, 55, 55]));
         assert_eq!(decision, expected);
     }

@@ -1,14 +1,14 @@
 use hyper::{
     Response, StatusCode,
     body::Incoming,
-    header::{CACHE_CONTROL, IF_NONE_MATCH},
+    header::{CACHE_CONTROL, CONTENT_LENGTH, IF_NONE_MATCH},
 };
 use tempfile::TempDir;
 
 use crate::{
     Body, BodySender, Forebay, TestClock, cache_status,
     client::{self, Client, part, status_and_text},
-    exchange, fresh, get, headers, object_files,
+    exchange, fresh, get, headers, in_parts, object_files,
     origin::Origin,
     purge::{check_new_fetch, has_unfinished, send_purge, start_new_fetch, with_token},
     route_to, send_all, try_start_with_size, whole,
@@ -159,6 +159,133 @@ async fn pass_the_limit(
     assert_eq!(cache_status(&late), expected);
     read(&mut late, LARGEST + 1).await;
     responses.push(late);
+}
+
+/// Has two requests for `/` wait for a fetch, and gives their responses when
+/// the origin gives `first` to the fetch. As many of them as `passes` says
+/// have to pass then, and get a body of this length with its
+/// `Content-Length`.
+async fn send_two(
+    forebay: &Forebay,
+    origin: &mut Origin,
+    first: Response<Body>,
+    passes: usize,
+    length: usize,
+) -> Vec<Response<Incoming>> {
+    let waiting = send_all(forebay, [get("/"), get("/")]).await;
+    let exchange = origin.request().await;
+    assert_eq!(exchange.request.headers[IF_NONE_MATCH], "\"a\"");
+    exchange.answer(first);
+    for _ in 0..passes {
+        let pass = origin.request().await;
+        assert!(!pass.request.headers.contains_key(IF_NONE_MATCH));
+        pass.answer(tagged(whole(text(length))));
+    }
+    let mut responses = Vec::new();
+    for response in waiting {
+        responses.push(response.await.unwrap());
+    }
+    responses
+}
+
+#[tokio::test]
+async fn a_response_whose_length_is_above_the_limit_goes_to_one_and_the_others_pass() {
+    for length in [LARGEST + 1, 20_000] {
+        let mut origin = Origin::start().await;
+        let forebay = start_with_objects(&mut origin).await;
+        let first = tagged(whole(text(length)));
+        for response in send_two(&forebay, &mut origin, first, 1, length).await {
+            let expected = "forebay; fwd=stale; fwd-status=200; detail=too-large";
+            assert_eq!(cache_status(&response), expected);
+            assert_eq!(response.headers()[CONTENT_LENGTH], length.to_string());
+            assert_eq!(status_and_text(response).await.1.len(), length);
+        }
+        check_objects(&forebay, &mut origin, false).await;
+        check_next(&forebay, &mut origin).await;
+    }
+}
+
+#[tokio::test]
+async fn a_response_whose_length_is_at_the_limit_is_stored() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with_objects(&mut origin).await;
+    let first = tagged(whole(text(LARGEST)));
+    let responses = send_two(&forebay, &mut origin, first, 0, 0).await;
+    for (response, joined) in responses.into_iter().zip(["", "; collapsed"]) {
+        let expected = format!("forebay; fwd=stale; fwd-status=200; stored{joined}");
+        assert_eq!(cache_status(&response), expected);
+        assert_eq!(status_and_text(response).await.1.len(), LARGEST);
+    }
+    check_objects(&forebay, &mut origin, true).await;
+}
+
+/// Starts forebay with room for 10 kB on a cache that had room for more, and
+/// has only an object for `/` whose body has this length. The object came with
+/// a `Content-Length` or without, and is stale.
+async fn start_smaller(origin: &mut Origin, length: usize, has_length: bool) -> Forebay {
+    let forebay = start(TempDir::new().unwrap(), TestClock::new(), "1MB", origin).await;
+    let body = if has_length {
+        whole(text(length))
+    } else {
+        let (mut sender, body) = in_parts();
+        tokio::spawn(async move { sender.send_data(text(length).into()).await });
+        body
+    };
+    store(&forebay, origin, "/", tagged(body)).await;
+    let Forebay { server, clock, dir } = forebay;
+    server.shutdown().await;
+    let forebay = start(dir, clock, "10kB", origin).await;
+    // The start removes nothing for the limit, and a hit does not either.
+    let response = forebay.get_after_fetch("/").await;
+    assert_eq!(cache_status(&response), "forebay; hit; ttl=60");
+    assert_eq!(status_and_text(response).await.1.len(), length);
+    assert_eq!(object_files(forebay.dir.path()).len(), 1);
+    forebay.clock.advance(60);
+    forebay
+}
+
+/// A 304 that lays nothing over the headers of an object.
+fn not_modified() -> Response<Body> {
+    let mut response = Response::new(whole(""));
+    *response.status_mut() = StatusCode::NOT_MODIFIED;
+    response
+}
+
+#[tokio::test]
+async fn a_304_removes_an_object_that_is_too_large_since_a_restart() {
+    for has_length in [true, false] {
+        let mut origin = Origin::start().await;
+        let length = LARGEST + 1;
+        let forebay = start_smaller(&mut origin, length, has_length).await;
+        for response in send_two(&forebay, &mut origin, not_modified(), 2, length).await {
+            let expected = "forebay; fwd=stale; fwd-status=200; detail=too-large";
+            assert_eq!(cache_status(&response), expected);
+            assert_eq!(status_and_text(response).await.1.len(), length);
+        }
+        forebay.no_fetch_runs().await;
+        let objects = object_files(forebay.dir.path());
+        assert!(objects.is_empty(), "with a length: {has_length}");
+        has_unfinished(&forebay, 0).await;
+        origin.got_nothing();
+    }
+}
+
+#[tokio::test]
+async fn a_304_refreshes_an_object_at_the_limit() {
+    for has_length in [true, false] {
+        let mut origin = Origin::start().await;
+        let forebay = start_smaller(&mut origin, LARGEST, has_length).await;
+        let responses = send_two(&forebay, &mut origin, not_modified(), 0, 0).await;
+        for (response, joined) in responses.into_iter().zip(["", "; collapsed"]) {
+            let expected = format!("forebay; fwd=stale; fwd-status=304; stored{joined}");
+            assert_eq!(cache_status(&response), expected);
+            assert_eq!(status_and_text(response).await.1.len(), LARGEST);
+        }
+        let response = forebay.get_after_fetch("/").await;
+        assert_eq!(cache_status(&response), "forebay; hit; ttl=60");
+        assert_eq!(status_and_text(response).await.1.len(), LARGEST);
+        origin.got_nothing();
+    }
 }
 
 #[tokio::test]

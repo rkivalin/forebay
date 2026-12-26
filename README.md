@@ -21,6 +21,7 @@ It is a prototype and **not ready for use**. It has the three milestones of
   for 10 seconds, as long as it may be served stale.
 - A client that has the object already, by its `If-None-Match` or
   `If-Modified-Since`, gets a 304.
+- It stores no response whose body is larger than a tenth of `size`.
 - When the object files together pass `size`, it removes objects until they
   are at nine tenths of it: first those past their keep time (§6 of the
   design), then the ones that were used longest ago. A file that is still

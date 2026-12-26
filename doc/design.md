@@ -132,7 +132,8 @@ upstream = "192.0.2.11:8080"
   file while it runs, so a second forebay does not start on the same
   directory.
 - `size` bounds the sum of the sizes of the object files, and has no
-  default. 1 GB is 1000000000 bytes, and `GiB` is accepted too.
+  default. 1 GB is 1000000000 bytes, and `GiB` is accepted too. A response
+  whose body is larger than a tenth of `size` is not stored (§6).
 - Without `[purge]` nothing can be purged. The token is what the file
   holds, without a newline at its end.
 - The file is read at start. A change needs a restart, which keeps the
@@ -214,6 +215,9 @@ A response is stored when all of this holds:
   its head arrived. That is, it is fresh for some time, or may be served
   stale for some time, or has a validator and is not more than 7 days
   past both.
+- Its body is not larger than a tenth of `size`, as far as its
+  `Content-Length` says. A body without one is measured as it arrives
+  (§7).
 
 A stored object has a time when it was **born**: when its head arrived,
 less the age it already had by RFC 9111 §4.2.3. Its `Age` is the time
