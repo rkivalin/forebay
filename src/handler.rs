@@ -12,9 +12,9 @@ use std::{
 
 use http_body_util::Full;
 use hyper::{
-    Method, Request, Response, StatusCode,
+    HeaderMap, Method, Request, Response, StatusCode,
     body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint},
-    header::{self, HeaderValue},
+    header::{self, HeaderName, HeaderValue},
 };
 use tokio::time::Instant;
 
@@ -73,6 +73,19 @@ const LATE_RESPONSE: OwnResponse = (
     StatusCode::GATEWAY_TIMEOUT,
     "the upstream did not respond in time\n",
 );
+
+/// The headers of an object that a 304 has. `Cache-Status` holds what the
+/// caches before this one said.
+const NOT_MODIFIED_HEADERS: [HeaderName; 8] = [
+    header::CACHE_CONTROL,
+    header::CACHE_STATUS,
+    header::CONTENT_LOCATION,
+    header::DATE,
+    header::ETAG,
+    header::EXPIRES,
+    header::LAST_MODIFIED,
+    header::VARY,
+];
 
 /// Where the body of a response comes from.
 enum Content {
@@ -188,7 +201,7 @@ impl Handler {
                         let _ = self.fetcher.join(key, Some(object), &request, to);
                     }
                 }
-                return Ok((object_response(reader, now), member));
+                return Ok((object_response(request.headers(), reader, now), member));
             }
             log.cache = Some("miss");
             // An object that would be served and was not given counts as absent.
@@ -239,7 +252,7 @@ impl Handler {
                 return Ok(from_upstream(answer.response, fwd, detail));
             }
         };
-        Ok((object_response(reader, now), member))
+        Ok((object_response(request.headers(), reader, now), member))
     }
 
     /// Gives a reader of the object with this key and says what the object is,
@@ -591,16 +604,30 @@ fn from_upstream(
     (response.map(Content::Upstream), member)
 }
 
-/// The response that an object is at `now`. hyper leaves the body out for a
-/// HEAD.
-fn object_response(reader: Reader, now: SystemTime) -> Response<Content> {
+/// The response that an object is at `now` to a request with these headers: the
+/// whole object, or a 304 when the request has conditions that match it. hyper
+/// leaves the body out for a HEAD.
+fn object_response(request: &HeaderMap, reader: Reader, now: SystemTime) -> Response<Content> {
     let head = reader.head();
     let mut response = Response::new(());
-    *response.status_mut() = head.status;
-    *response.headers_mut() = head.headers.clone();
+    let is_not_modified = policy::is_not_modified(request, head.status, &head.headers);
+    if is_not_modified {
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        let headers = head.headers.iter();
+        let kept = headers.filter(|(name, _)| NOT_MODIFIED_HEADERS.contains(name));
+        for (name, value) in kept {
+            response.headers_mut().append(name, value.clone());
+        }
+    } else {
+        *response.status_mut() = head.status;
+        *response.headers_mut() = head.headers.clone();
+    }
     response
         .headers_mut()
         .insert(header::AGE, head.times.age(now).into());
+    if is_not_modified {
+        return response.map(|()| Content::Own(Full::default()));
+    }
     if let Some(length) = reader.body_length() {
         response
             .headers_mut()
