@@ -46,6 +46,14 @@ const NEVER_STALE: [&str; 4] = [
     "no-cache",
 ];
 
+/// The headers that describe the body that came with them. A 304 has no body,
+/// and changes none of them.
+const BODY_HEADERS: [HeaderName; 3] = [
+    header::CONTENT_LENGTH,
+    header::CONTENT_ENCODING,
+    header::CONTENT_RANGE,
+];
+
 /// The largest number of seconds that a header may give. A larger one
 /// counts as this one.
 const MAX_SECONDS: u64 = 1 << 31;
@@ -359,6 +367,73 @@ pub fn decide_fetch(
         ResponseDecision::Stored(times) => FetchDecision::Stored(times),
         ResponseDecision::NotStored(reason) => FetchDecision::NotStored(reason),
     }
+}
+
+/// The conditions that ask an upstream whether an object still stands, for a
+/// request to have them. There are none for an object that is not revalidated:
+/// one that is not a 200 or has no validator.
+pub fn revalidation_conditions(status: StatusCode, headers: &HeaderMap) -> HeaderMap {
+    let mut conditions = HeaderMap::new();
+    if status != StatusCode::OK {
+        return conditions;
+    }
+    for (validator, condition) in [
+        (header::ETAG, header::IF_NONE_MATCH),
+        (header::LAST_MODIFIED, header::IF_MODIFIED_SINCE),
+    ] {
+        if let Some(value) = headers.get(validator) {
+            conditions.insert(condition, value.clone());
+        }
+    }
+    conditions
+}
+
+/// Says with which times a 304 refreshes the object that it was asked about,
+/// or gives `None` when the object is not to be used any more: the 304 is
+/// about another one, or the result may not be stored.
+///
+/// `object` are the headers of the object. The other arguments are those of
+/// [`decide_response`], for the 304.
+pub fn decide_refresh(
+    sent: SystemTime,
+    arrived: SystemTime,
+    object: &HeaderMap,
+    headers: &HeaderMap,
+) -> Option<Times> {
+    let is_of_another = headers
+        .get(header::ETAG)
+        .is_some_and(|etag| !is_weak(etag.as_bytes()) && object.get(header::ETAG) != Some(etag));
+    if is_of_another {
+        return None;
+    }
+    let headers = refreshed_headers(object, headers);
+    times(sent, arrived, StatusCode::OK, &headers).ok()
+}
+
+/// The headers of an object once a 304 has refreshed it: those of the 304
+/// laid over its own, but for those that describe the body. The object's own
+/// `Date` and `Age` go in any case, as they are not about the 304.
+pub fn refreshed_headers(object: &HeaderMap, headers: &HeaderMap) -> HeaderMap {
+    let mut refreshed = object.clone();
+    refreshed.remove(header::DATE);
+    refreshed.remove(header::AGE);
+    let laid_over = || {
+        headers
+            .iter()
+            .filter(|(name, _)| !BODY_HEADERS.contains(name))
+    };
+    for (name, _) in laid_over() {
+        refreshed.remove(name);
+    }
+    for (name, value) in laid_over() {
+        refreshed.append(name, value.clone());
+    }
+    refreshed
+}
+
+/// Whether an entity tag is weak.
+fn is_weak(tag: &[u8]) -> bool {
+    tag.starts_with(b"W/")
 }
 
 fn times(
@@ -1040,6 +1115,151 @@ mod tests {
             };
             let decision = decide_response(at(0), at(0), status, &headers);
             assert_eq!(decision, expected, "{status}");
+        }
+    }
+
+    #[test]
+    fn an_object_is_revalidated_by_its_validators_as_they_are() {
+        let modified = "last-modified: Tue, 14 Nov 2023 00:00:00 GMT";
+        let since = "if-modified-since: Tue, 14 Nov 2023 00:00:00 GMT";
+        let cases: &[(u16, &[&str], &[&str])] = &[
+            (200, &["etag: \"a\""], &["if-none-match: \"a\""]),
+            (200, &["etag: W/\"a\""], &["if-none-match: W/\"a\""]),
+            (200, &["etag: a b"], &["if-none-match: a b"]),
+            (200, &[modified], &[since]),
+            (200, &["last-modified: x"], &["if-modified-since: x"]),
+            (
+                200,
+                &["etag: \"a\"", modified],
+                &["if-none-match: \"a\"", since],
+            ),
+            (200, &["date: Tue, 14 Nov 2023 00:00:00 GMT"], &[]),
+            (404, &["etag: \"a\"", modified], &[]),
+            (301, &["etag: \"a\"", modified], &[]),
+        ];
+        for &(status, lines, conditions) in cases {
+            let status = StatusCode::from_u16(status).unwrap();
+            assert_eq!(
+                revalidation_conditions(status, &headers(lines)),
+                headers(conditions),
+                "{status} {lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_headers_of_a_304_are_laid_over_those_of_the_object() {
+        let object = headers(&[
+            "date: Tue, 14 Nov 2023 00:00:00 GMT",
+            "age: 5",
+            "etag: \"a\"",
+            "x-a: 1",
+            "x-a: 2",
+            "x-b: 1",
+            "content-length: 9",
+            "content-type: text/plain",
+        ]);
+        let cases: &[(&[&str], &[&str])] = &[
+            (
+                &[],
+                &[
+                    "etag: \"a\"",
+                    "x-a: 1",
+                    "x-a: 2",
+                    "x-b: 1",
+                    "content-length: 9",
+                    "content-type: text/plain",
+                ],
+            ),
+            (
+                &[
+                    "date: Tue, 14 Nov 2023 22:13:20 GMT",
+                    "age: 7",
+                    "etag: W/\"a\"",
+                    "x-a: 3",
+                    "x-b: 4",
+                    "x-b: 5",
+                    "x-c: 6",
+                    "content-length: 0",
+                    "content-encoding: br",
+                    "content-range: bytes 0-1/9",
+                    "content-type: text/html",
+                ],
+                &[
+                    "date: Tue, 14 Nov 2023 22:13:20 GMT",
+                    "age: 7",
+                    "etag: W/\"a\"",
+                    "x-a: 3",
+                    "x-b: 4",
+                    "x-b: 5",
+                    "x-c: 6",
+                    "content-length: 9",
+                    "content-type: text/html",
+                ],
+            ),
+        ];
+        for &(lines, expected) in cases {
+            let refreshed = refreshed_headers(&object, &headers(lines));
+            assert_eq!(refreshed, headers(expected), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_304_gives_an_object_new_times() {
+        let object = &[
+            "date: Mon, 13 Nov 2023 22:13:20 GMT",
+            "age: 5",
+            "cache-control: max-age=60, stale-if-error=30",
+            "etag: \"a\"",
+        ];
+        let kept = 90 + 7 * DAY;
+        let cases: &[(&[&str], [i64; 5])] = &[
+            // Its own old `Date` and `Age` say nothing any more.
+            (&[], [0, 60, 60, 90, kept]),
+            (&["etag: \"a\""], [0, 60, 60, 90, kept]),
+            (&["etag: W/\"b\""], [0, 60, 60, 90, kept]),
+            (&["age: 7"], [-7, 53, 53, 83, kept - 7]),
+            (
+                &["date: Tue, 14 Nov 2023 22:13:10 GMT"],
+                [-10, 50, 50, 80, kept - 10],
+            ),
+            (
+                &["cache-control: max-age=10"],
+                [0, 10, 10, 10, 10 + 7 * DAY],
+            ),
+            (&["cache-control: no-cache"], [0, 0, 0, 0, 7 * DAY]),
+            (&["content-encoding: br"], [0, 60, 60, 90, kept]),
+        ];
+        for &(lines, expected) in cases {
+            let refreshed = decide_refresh(at(0), at(0), &headers(object), &headers(lines));
+            assert_eq!(refreshed, Some(times(expected)), "{lines:?}");
+        }
+        let refreshed = decide_refresh(at(-5), at(0), &headers(object), &headers(&["age: 7"]));
+        let expected = times([-12, 48, 48, 78, kept - 12]);
+        assert_eq!(refreshed, Some(expected), "it took 5 seconds");
+    }
+
+    #[test]
+    fn a_304_that_does_not_refresh_the_object() {
+        let max_age = "cache-control: max-age=60";
+        let cases: &[(&[&str], &[&str])] = &[
+            (&[max_age, "etag: \"a\""], &["etag: \"b\""]),
+            (&[max_age, "etag: W/\"a\""], &["etag: \"a\""]),
+            (&[max_age, "etag: \"a\""], &["etag: a"]),
+            (&[max_age, "last-modified: x"], &["etag: \"a\""]),
+            (
+                &[max_age, "etag: \"a\""],
+                &["cache-control: max-age=60, no-store"],
+            ),
+            (&[max_age, "etag: \"a\""], &["cache-control: private"]),
+            (&[max_age, "etag: \"a\""], &["cache-control: public"]),
+            (&[max_age, "etag: \"a\""], &["set-cookie: a=b"]),
+            (&[max_age, "etag: \"a\""], &["vary: Cookie"]),
+            (&[max_age, "etag: \"a\""], &["age: 604860"]),
+        ];
+        for &(object, lines) in cases {
+            let refreshed = decide_refresh(at(0), at(0), &headers(object), &headers(lines));
+            assert_eq!(refreshed, None, "{object:?} {lines:?}");
         }
     }
 
