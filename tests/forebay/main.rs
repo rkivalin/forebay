@@ -2,6 +2,7 @@
 //! and a client.
 
 mod client;
+mod log;
 mod origin;
 mod pass;
 mod shutdown;
@@ -62,6 +63,7 @@ async fn start(routes: &str) -> Server {
     )
     .parse()
     .unwrap();
+    log::collect();
     server::start(config).await.unwrap()
 }
 

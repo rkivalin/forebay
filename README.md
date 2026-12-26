@@ -49,7 +49,8 @@ target/release/forebay --config forebay.toml
 curl -H 'Host: www.example.com' http://127.0.0.1:6081/
 ```
 
-SIGTERM or Ctrl-C stops it once the requests in progress have finished.
+It logs a line for each request on standard error. SIGTERM or Ctrl-C
+stops it once the requests in progress have finished.
 
 ## License
 

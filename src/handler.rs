@@ -9,7 +9,7 @@ use std::{
 
 use http_body_util::{Either, Full};
 use hyper::{
-    HeaderMap, Request, Response, StatusCode, Uri, Version,
+    HeaderMap, Method, Request, Response, StatusCode, Uri, Version,
     body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint},
     header::{self, HeaderName, HeaderValue},
     http::uri::{Authority, PathAndQuery, Scheme},
@@ -49,8 +49,12 @@ const CONNECTION_HEADERS: [HeaderName; 9] = [
     header::PROXY_AUTHORIZATION,
 ];
 
-/// The body of a response: from the upstream, or forebay's own.
-pub type Body = Either<ResponseBody, Full<Bytes>>;
+/// The body of a response, from the upstream or forebay's own. The request
+/// is logged when it is dropped.
+pub struct Body {
+    content: Either<PassedBody, Full<Bytes>>,
+    log: LogLine,
+}
 
 /// Answers requests.
 pub struct Handler {
@@ -71,19 +75,28 @@ impl Handler {
 
     pub async fn handle(&self, request: Request<Incoming>) -> Response<Body> {
         let host = host(&request);
-        let path = request.uri().path();
-        let Some(route) = route::find(&self.routes, host.as_deref(), path) else {
-            return own_response(StatusCode::NOT_FOUND);
+        let mut log = LogLine {
+            start: Instant::now(),
+            method: request.method().clone(),
+            host: host.clone(),
+            path: request.uri().path().to_owned(),
+            status: None,
+            bytes: 0,
         };
-        match self.pass(request, host, &route.upstream).await {
-            Ok(response) => response.map(|incoming| {
-                Either::Left(ResponseBody {
-                    incoming,
-                    timeout: None,
-                })
-            }),
-            Err(status) => own_response(status),
-        }
+        let response = match route::find(&self.routes, host.as_deref(), &log.path) {
+            Some(route) => match self.pass(request, host, &route.upstream).await {
+                Ok(response) => response.map(|incoming| {
+                    Either::Left(PassedBody {
+                        incoming,
+                        timeout: None,
+                    })
+                }),
+                Err(status) => own_response(status),
+            },
+            None => own_response(StatusCode::NOT_FOUND),
+        };
+        log.status = Some(response.status().as_u16());
+        response.map(|content| Body { content, log })
     }
 
     /// Sends the request to the upstream and gives its response, or the
@@ -160,13 +173,13 @@ impl HttpBody for RequestBody {
 
 /// The body of a response on its way to the client. It fails when it stands
 /// still for `BODY_TIMEOUT`.
-pub struct ResponseBody {
+struct PassedBody {
     incoming: Incoming,
     /// Set while the upstream is waited for.
     timeout: Option<Pin<Box<Sleep>>>,
 }
 
-impl HttpBody for ResponseBody {
+impl HttpBody for PassedBody {
     type Data = Bytes;
     type Error = Box<dyn Error + Send + Sync>;
 
@@ -191,6 +204,56 @@ impl HttpBody for ResponseBody {
 
     fn size_hint(&self) -> SizeHint {
         self.incoming.size_hint()
+    }
+}
+
+impl HttpBody for Body {
+    type Data = Bytes;
+    type Error = Box<dyn Error + Send + Sync>;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let frame = ready!(Pin::new(&mut self.content).poll_frame(cx));
+        if let Some(Ok(frame)) = &frame {
+            self.log.bytes += frame.data_ref().map_or(0, Bytes::len);
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.content.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.content.size_hint()
+    }
+}
+
+/// What the log says of a request. It is written when this is dropped: when
+/// the response has ended, or when the client has gone away before.
+struct LogLine {
+    start: Instant,
+    method: Method,
+    host: Option<String>,
+    path: String,
+    /// `None` until the response has a head.
+    status: Option<u16>,
+    bytes: usize,
+}
+
+impl Drop for LogLine {
+    fn drop(&mut self) {
+        tracing::info!(
+            method = self.method.as_str(),
+            host = self.host,
+            path = self.path,
+            status = self.status,
+            cache = "pass",
+            bytes = self.bytes,
+            time = ?self.start.elapsed(),
+        );
     }
 }
 
@@ -233,7 +296,7 @@ fn remove_connection_headers(headers: &mut HeaderMap) {
     }
 }
 
-fn own_response(status: StatusCode) -> Response<Body> {
+fn own_response(status: StatusCode) -> Response<Either<PassedBody, Full<Bytes>>> {
     let text = match status {
         StatusCode::NOT_FOUND => "no route takes this request\n",
         StatusCode::GATEWAY_TIMEOUT => "the upstream did not respond in time\n",

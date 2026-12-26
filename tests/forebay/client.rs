@@ -33,6 +33,12 @@ impl Client {
         self.sender.send_request(request).await.unwrap()
     }
 
+    /// Closes the connection, whatever is in progress on it.
+    pub async fn leave(self) {
+        self.connection.abort();
+        let _ = self.connection.await;
+    }
+
     /// Returns when forebay has closed the connection.
     pub async fn closed(self) {
         let _ = self.connection.await.unwrap();

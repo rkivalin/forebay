@@ -32,8 +32,8 @@ from them, it says so, and the design holds.
 - `src/server.rs` has the listener, the connections of clients and the
   shutdown. A test starts forebay with its `start`.
 - `src/route.rs` finds the route of a request.
-- `src/handler.rs` answers one request. It passes each to the upstream of
-  its route.
+- `src/handler.rs` answers one request: it passes each to the upstream of
+  its route, and logs it.
 - `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is
   the origin that a test scripts, `client.rs` one connection of a client,
   and `main.rs` starts forebay between the two.
