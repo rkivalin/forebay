@@ -179,7 +179,7 @@ async fn a_second_forebay_answers_from_the_directory_with_the_origin_gone() {
 
 /// Checks the responses to three requests that waited for a fetch when the
 /// response of the origin is `status` with `lines` and none that the others
-/// may have.
+/// may have. The lines that a `connection` among them names are to be gone.
 async fn check_not_shared(
     forebay: &Forebay,
     origin: &mut Origin,
@@ -200,10 +200,16 @@ async fn check_not_shared(
     origin.got_nothing();
     first.answer(answer("first"));
     let expected = format!("forebay; fwd=stale; fwd-status={status}{detail}");
+    let named = lines.iter().find(|(name, _)| *name == "connection");
+    let is_of_connection =
+        |line: &str| named.is_some_and(|named| [named.0, named.1].contains(&line));
     let check = |response: &Response<Incoming>| {
         assert_eq!(response.status(), status);
         for &(name, value) in lines {
-            assert_eq!(response.headers()[name], value, "{status} {lines:?}");
+            let expected = (!is_of_connection(name)).then_some(value);
+            let got = response.headers().get(name);
+            let got = got.map(|got| got.to_str().unwrap());
+            assert_eq!(got, expected, "{status} {lines:?}");
         }
         assert!(!response.headers().contains_key(AGE));
         assert_eq!(cache_status(response), expected, "{status} {lines:?}");
@@ -247,6 +253,24 @@ async fn a_response_that_is_not_stored_goes_to_one_and_removes_the_object() {
             200,
             &[("cache-control", "max-age=60"), ("content-encoding", "br")],
             "content-encoding",
+        ),
+        // It is judged by the headers that came, also those that go no further.
+        (
+            200,
+            &[
+                ("connection", "set-cookie"),
+                ("cache-control", "max-age=60"),
+                ("set-cookie", "a=1"),
+            ],
+            "set-cookie",
+        ),
+        (
+            200,
+            &[
+                ("connection", "cache-control"),
+                ("cache-control", "private"),
+            ],
+            "private",
         ),
         (403, &[("cache-control", "max-age=60")], "status"),
         (501, &[], "status"),
