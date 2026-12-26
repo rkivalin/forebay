@@ -56,6 +56,7 @@ and for the client to the upstream, serde with toml, clap, tracing.
 config    the TOML file
 server    the listener, the hyper service, what is known of a connection
 route     which route a request takes
+token     the token of a purge: its file, and whether a request has it
 policy    the rules of RFC 9111 as functions: no I/O, the time is an argument
 store     the object files
 index     what is stored, in memory: times, sizes, eviction
