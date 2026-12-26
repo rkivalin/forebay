@@ -1,0 +1,392 @@
+use std::{fs, time::Duration};
+
+use hyper::{
+    Method, Response, StatusCode,
+    body::Incoming,
+    header::{AGE, IF_NONE_MATCH},
+};
+use tokio::time::{Instant, pause};
+
+use crate::{
+    Body, Forebay, cache_status,
+    client::{self, Client, part, status_and_text},
+    files, get, head, headers, no_upstream, object_files,
+    origin::{Exchange, Origin},
+    route_to, send_all, start_for, store, whole,
+};
+
+fn response(status: u16, cache_control: &'static str, text: &'static str) -> Response<Body> {
+    let mut response = Response::new(whole(text));
+    *response.status_mut() = StatusCode::from_u16(status).unwrap();
+    let lines = [("cache-control", cache_control), ("etag", "\"a\"")];
+    response.headers_mut().extend(headers(&lines));
+    response
+}
+
+/// Starts forebay with an object for `/` that has this `Cache-Control`, is
+/// stored now and has the text `old`.
+async fn start_with(origin: &mut Origin, cache_control: &'static str) -> Forebay {
+    let forebay = start_for(origin.address()).await;
+    store(&forebay, origin, response(200, cache_control, "old")).await;
+    forebay
+}
+
+/// Checks that a GET and a HEAD for `/` get the old object at once with this
+/// member of `Cache-Status`.
+async fn check_old(forebay: &Forebay, member: &str) {
+    for (request, text) in [(get("/"), "old"), (head("/"), "")] {
+        let mut client = Client::connect(forebay.address()).await;
+        check_is_old(client.send(request).await, member, text).await;
+    }
+}
+
+async fn check_is_old(response: Response<Incoming>, member: &str, text: &str) {
+    assert_eq!(cache_status(&response), member);
+    assert_eq!(response.headers()["content-length"], "3");
+    let expected = (StatusCode::OK, text.to_owned());
+    assert_eq!(status_and_text(response).await, expected);
+}
+
+/// Has the fetch of `exchange` fail, with a 503 or without a response, and
+/// returns when it is over.
+async fn fail(forebay: &Forebay, origin: &mut Origin, exchange: Exchange, has_response: bool) {
+    if has_response {
+        exchange.answer(response(503, "no-store", "down"));
+    } else {
+        drop(exchange);
+        drop(origin.request().await);
+    }
+    forebay.no_fetch_runs().await;
+}
+
+#[tokio::test]
+async fn a_stale_object_is_served_at_once_while_one_fetch_runs() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with(&mut origin, "max-age=60, stale-while-revalidate=30").await;
+    forebay.clock.advance(70);
+    let stale = "forebay; hit; ttl=-10; detail=stale-while-revalidate";
+    for _ in 0..5 {
+        check_old(&forebay, stale).await;
+    }
+    let exchange = origin.request().await;
+    assert_eq!(exchange.request.method, Method::GET);
+    assert_eq!(exchange.request.headers[IF_NONE_MATCH], "\"a\"");
+    origin.got_nothing();
+    forebay.clock.advance(19);
+    let mut client = Client::connect(forebay.address()).await;
+    let response = client.send(get("/")).await;
+    assert_eq!(response.headers()[AGE], "89");
+    let last = "forebay; hit; ttl=-29; detail=stale-while-revalidate";
+    check_is_old(response, last, "old").await;
+
+    // Past that time a request waits for the fetch that runs.
+    forebay.clock.advance(1);
+    let waiting = send_all(&forebay, [get("/")]).await;
+    exchange.answer(new_object());
+    for response in waiting {
+        let response = response.await.unwrap();
+        let joined = "forebay; fwd=stale; fwd-status=200; stored; collapsed";
+        assert_eq!(cache_status(&response), joined);
+        assert_eq!(status_and_text(response).await.1, "new");
+    }
+    let response = forebay.get_after_fetch("/").await;
+    // It is as old as the time that the fetch took.
+    assert_eq!(cache_status(&response), "forebay; hit; ttl=40");
+    assert_eq!(status_and_text(response).await.1, "new");
+    origin.got_nothing();
+}
+
+fn new_object() -> Response<Body> {
+    response(200, "max-age=60", "new")
+}
+
+#[tokio::test]
+async fn a_fetch_in_the_background_acts_on_the_object_like_any_other() {
+    for (answer, member, text) in [
+        (
+            response(304, "max-age=60", ""),
+            "forebay; hit; ttl=60",
+            "old",
+        ),
+        (new_object(), "forebay; hit; ttl=60", "new"),
+        (
+            response(200, "no-store", "private"),
+            "forebay; fwd=uri-miss; fwd-status=200; stored",
+            "new",
+        ),
+        (
+            response(304, "no-store", ""),
+            "forebay; fwd=uri-miss; fwd-status=200; stored",
+            "new",
+        ),
+    ] {
+        let mut origin = Origin::start().await;
+        let forebay = start_with(&mut origin, "max-age=60, stale-while-revalidate=30").await;
+        forebay.clock.advance(60);
+        let stale = "forebay; hit; ttl=0; detail=stale-while-revalidate";
+        check_old(&forebay, stale).await;
+        origin.request().await.answer(answer);
+        forebay.no_fetch_runs().await;
+        let mut waiting = send_all(&forebay, [get("/")]).await;
+        if member.contains("miss") {
+            origin.request().await.answer(new_object());
+        }
+        let response = waiting.remove(0).await.unwrap();
+        assert_eq!(cache_status(&response), member);
+        assert_eq!(status_and_text(response).await.1, text);
+        origin.got_nothing();
+    }
+}
+
+#[tokio::test]
+async fn a_stale_object_that_cannot_be_read_counts_as_absent() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with(&mut origin, "max-age=60, stale-while-revalidate=30").await;
+    forebay.clock.advance(60);
+    fs::write(&object_files(forebay.dir.path())[0], "").unwrap();
+    let mut waiting = send_all(&forebay, [get("/")]).await;
+    let exchange = origin.request().await;
+    assert!(!exchange.request.headers.contains_key(IF_NONE_MATCH));
+    exchange.answer(new_object());
+    let response = waiting.remove(0).await.unwrap();
+    let expected = "forebay; fwd=uri-miss; fwd-status=200; stored";
+    assert_eq!(cache_status(&response), expected);
+    assert_eq!(status_and_text(response).await.1, "new");
+}
+
+#[tokio::test]
+async fn a_stale_object_is_served_while_the_origin_is_down_a_month_later() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with(&mut origin, "max-age=60, stale-if-error=2592000").await;
+    let (_socket, upstream) = no_upstream();
+    let forebay = forebay.restart(&route_to(upstream)).await;
+    forebay.clock.advance(2_592_000);
+    let mut client = Client::connect(forebay.address()).await;
+    let response = client.send(get("/")).await;
+    assert_eq!(response.headers()[AGE], "2592000");
+    let failed = "forebay; fwd=stale; ttl=-2591940; detail=stale-if-error";
+    check_is_old(response, failed, "old").await;
+
+    // The last second of its if-error time, and the end of it.
+    forebay.clock.advance(59);
+    let response = client.send(get("/")).await;
+    let failed = "forebay; fwd=stale; ttl=-2591999; detail=stale-if-error";
+    check_is_old(response, failed, "old").await;
+    forebay.clock.advance(1);
+    let response = client.send(get("/")).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(cache_status(&response), "");
+}
+
+#[tokio::test]
+async fn everyone_who_waits_gets_the_object_when_the_fetch_fails() {
+    for status in [Some(500), Some(502), Some(503), Some(504), None] {
+        let mut origin = Origin::start().await;
+        let forebay = start_with(&mut origin, "max-age=60, stale-if-error=30").await;
+        forebay.clock.advance(70);
+        let waiting = send_all(&forebay, [get("/"), get("/"), head("/")]).await;
+        let exchange = origin.request().await;
+        let fwd_status = match status {
+            Some(status) => {
+                exchange.answer(response(status, "max-age=60", "down"));
+                format!("; fwd-status={status}")
+            }
+            None => {
+                drop(exchange);
+                drop(origin.request().await);
+                String::new()
+            }
+        };
+        let joined = ["", "; collapsed", "; collapsed"];
+        for ((response, joined), text) in waiting.into_iter().zip(joined).zip(["old", "old", ""]) {
+            let response = response.await.unwrap();
+            let expected =
+                format!("forebay; fwd=stale{fwd_status}{joined}; ttl=-10; detail=stale-if-error");
+            assert_eq!(response.headers()[AGE], "70");
+            check_is_old(response, &expected, text).await;
+        }
+        origin.got_nothing();
+        assert_eq!(object_files(forebay.dir.path()).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn an_object_without_a_validator_or_of_another_status_is_served_on_a_failure_too() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut missing = response(404, "max-age=60, stale-if-error=30", "old");
+    missing.headers_mut().remove("etag");
+    store(&forebay, &mut origin, missing).await;
+    forebay.clock.advance(60);
+    let mut waiting = send_all(&forebay, [get("/")]).await;
+    let exchange = origin.request().await;
+    fail(&forebay, &mut origin, exchange, true).await;
+    let response = waiting.remove(0).await.unwrap();
+    let expected = "forebay; fwd=stale; fwd-status=503; ttl=0; detail=stale-if-error";
+    assert_eq!(cache_status(&response), expected);
+    let expected = (StatusCode::NOT_FOUND, "old".to_owned());
+    assert_eq!(status_and_text(response).await, expected);
+}
+
+#[tokio::test]
+async fn an_object_is_served_when_the_head_is_late() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with(&mut origin, "max-age=60, stale-if-error=30").await;
+    forebay.clock.advance(60);
+    let waiting = send_all(&forebay, [get("/"), get("/")]).await;
+    let exchange = origin.request().await;
+    pause();
+    let start = Instant::now();
+    for (response, joined) in waiting.into_iter().zip(["", "; collapsed"]) {
+        let expected = format!("forebay; fwd=stale{joined}; ttl=0; detail=stale-if-error");
+        check_is_old(response.await.unwrap(), &expected, "old").await;
+    }
+    let elapsed = start.elapsed();
+    let expected = Duration::from_secs(59)..Duration::from_secs(62);
+    assert!(expected.contains(&elapsed), "it took {elapsed:?}");
+    drop(exchange);
+}
+
+#[tokio::test]
+async fn the_time_when_the_failure_is_known_decides() {
+    for has_response in [true, false] {
+        for (seconds, is_served) in [(9, true), (10, false)] {
+            let mut origin = Origin::start().await;
+            let forebay = start_with(&mut origin, "max-age=60, stale-if-error=30").await;
+            forebay.clock.advance(80);
+            let mut waiting = send_all(&forebay, [get("/")]).await;
+            let exchange = origin.request().await;
+            forebay.clock.advance(seconds);
+            fail(&forebay, &mut origin, exchange, has_response).await;
+            // What comes after it changes nothing.
+            forebay.clock.advance(100);
+            let response = waiting.remove(0).await.unwrap();
+            let expected = match (is_served, has_response) {
+                (true, _) => StatusCode::OK,
+                (false, true) => StatusCode::SERVICE_UNAVAILABLE,
+                (false, false) => StatusCode::BAD_GATEWAY,
+            };
+            assert_eq!(response.status(), expected, "{seconds} {has_response}");
+            assert_eq!(object_files(forebay.dir.path()).len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_fetch_starts_for_10_seconds_after_a_failure() {
+    for has_response in [true, false] {
+        let mut origin = Origin::start().await;
+        let forebay = start_with(&mut origin, "max-age=60, stale-if-error=300").await;
+        forebay.clock.advance(60);
+        let mut waiting = send_all(&forebay, [get("/")]).await;
+        for ttl in [-5, -20] {
+            let exchange = origin.request().await;
+            // They count from when the failure is known.
+            forebay.clock.advance(5);
+            fail(&forebay, &mut origin, exchange, has_response).await;
+            waiting.remove(0).await.unwrap();
+            let member = |ttl| format!("forebay; hit; ttl={ttl}; detail=stale-if-error");
+            check_old(&forebay, &member(ttl)).await;
+            forebay.clock.advance(9);
+            check_old(&forebay, &member(ttl - 9)).await;
+            origin.got_nothing();
+            forebay.clock.advance(1);
+            waiting = send_all(&forebay, [get("/")]).await;
+        }
+
+        origin
+            .request()
+            .await
+            .answer(response(304, "max-age=60", ""));
+        let response = waiting.remove(0).await.unwrap();
+        let expected = "forebay; fwd=stale; fwd-status=304; stored";
+        check_is_old(response, expected, "old").await;
+        origin.got_nothing();
+    }
+}
+
+#[tokio::test]
+async fn a_failure_in_the_background_holds_back_the_next_only_with_an_if_error_time() {
+    let mut origin = Origin::start().await;
+    let both = "max-age=60, stale-while-revalidate=5, stale-if-error=30";
+    let forebay = start_with(&mut origin, both).await;
+    forebay.clock.advance(61);
+    let while_revalidate = "forebay; hit; ttl=-1; detail=stale-while-revalidate";
+    check_old(&forebay, while_revalidate).await;
+    let exchange = origin.request().await;
+    fail(&forebay, &mut origin, exchange, true).await;
+    check_old(&forebay, while_revalidate).await;
+    forebay.clock.advance(5);
+    let if_error = "forebay; hit; ttl=-6; detail=stale-if-error";
+    check_old(&forebay, if_error).await;
+    origin.got_nothing();
+
+    let mut origin = Origin::start().await;
+    let forebay = start_with(&mut origin, "max-age=60, stale-while-revalidate=5").await;
+    forebay.clock.advance(61);
+    for _ in 0..2 {
+        check_old(&forebay, while_revalidate).await;
+        let exchange = origin.request().await;
+        fail(&forebay, &mut origin, exchange, true).await;
+    }
+    origin.got_nothing();
+}
+
+#[tokio::test]
+async fn a_body_that_breaks_off_is_a_failure_too() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with(&mut origin, "max-age=60, stale-if-error=30").await;
+    forebay.clock.advance(60);
+    let mut waiting = send_all(&forebay, [get("/")]).await;
+    let answer = Response::builder()
+        .header("cache-control", "max-age=60")
+        .header("content-length", "10")
+        .body(())
+        .unwrap();
+    let mut body = origin.request().await.answer_in_parts(answer);
+    body.send_data("first".into()).await.unwrap();
+    let mut response = waiting.remove(0).await.unwrap();
+    assert_eq!(part(&mut response).await, "first");
+    drop(body);
+    assert!(client::body(response).await.is_err());
+    forebay.no_fetch_runs().await;
+    forebay.clock.advance(9);
+    check_old(&forebay, "forebay; hit; ttl=-9; detail=stale-if-error").await;
+    origin.got_nothing();
+    assert!(files(&forebay.dir.path().join("tmp")).is_empty());
+
+    forebay.clock.advance(1);
+    let mut waiting = send_all(&forebay, [get("/")]).await;
+    origin.request().await.answer(new_object());
+    let response = waiting.remove(0).await.unwrap();
+    assert_eq!(status_and_text(response).await.1, "new");
+}
+
+#[tokio::test]
+async fn an_object_that_forbids_it_is_never_served_stale() {
+    for cache_control in [
+        "max-age=60, stale-while-revalidate=30, stale-if-error=30, must-revalidate",
+        "max-age=60, stale-while-revalidate=30, stale-if-error=30, proxy-revalidate",
+        "s-maxage=60, stale-while-revalidate=30, stale-if-error=30",
+        "max-age=60, stale-while-revalidate=30, stale-if-error=30, no-cache",
+        "max-age=60",
+    ] {
+        let mut origin = Origin::start().await;
+        let forebay = start_for(origin.address()).await;
+        let mut waiting = send_all(&forebay, [get("/")]).await;
+        let answer = response(200, cache_control, "old");
+        origin.request().await.answer(answer);
+        status_and_text(waiting.remove(0).await.unwrap()).await;
+        forebay.no_fetch_runs().await;
+        forebay.clock.advance(61);
+        // The second one comes within 10 seconds after the failure.
+        for has_response in [true, false] {
+            let mut waiting = send_all(&forebay, [get("/")]).await;
+            let exchange = origin.request().await;
+            fail(&forebay, &mut origin, exchange, has_response).await;
+            let response = waiting.remove(0).await.unwrap();
+            let expected = if has_response { 503 } else { 502 };
+            assert_eq!(response.status(), expected, "{cache_control}");
+        }
+    }
+}

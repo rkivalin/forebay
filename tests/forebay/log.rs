@@ -167,6 +167,38 @@ async fn a_line_says_when_a_304_refreshed_the_object() {
     }
 }
 
+#[tokio::test]
+async fn a_line_says_when_the_object_was_stale() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut answer = Response::new(whole("some text"));
+    let times = "max-age=60, stale-while-revalidate=10, stale-if-error=60";
+    answer
+        .headers_mut()
+        .extend(headers(&[("cache-control", times)]));
+    store(&forebay, &mut origin, answer).await;
+    let logged = lines().len();
+    // While a fetch runs, when one fails, and after it.
+    forebay.clock.advance(60);
+    let mut waiting = send_all(&forebay, [get("/")]).await;
+    let exchange = origin.request().await;
+    forebay.clock.advance(10);
+    waiting.extend(send_all(&forebay, [get("/")]).await);
+    let mut failure = Response::new(whole(""));
+    *failure.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    exchange.answer(failure);
+    for response in waiting {
+        status_and_text(response.await.unwrap()).await;
+    }
+    status_and_text(forebay.get_after_fetch("/").await).await;
+    forebay.shutdown().await;
+    let lines = lines().split_off(logged);
+    let expected =
+        r#"method="GET" host="www.example.com" path="/" status=200 cache="stale" bytes=9 "#;
+    let found = lines.iter().filter(|line| line.contains(expected)).count();
+    assert_eq!(found, 3, "{lines:#?}");
+}
+
 /// Starts to write an object with this path in its key.
 async fn write_object(store: &Store, path: &str, now: SystemTime) -> Writer {
     let later = now + Duration::from_secs(1);

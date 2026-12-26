@@ -394,6 +394,11 @@ impl Reader {
         &self.source.head
     }
 
+    /// What gives other readers of the same object.
+    pub fn source(&self) -> Source {
+        self.source.clone()
+    }
+
     /// The length of the whole body, or `None` while it is written.
     pub fn body_length(&self) -> Option<u64> {
         let progress = *self.source.progress.borrow();
@@ -1390,10 +1395,7 @@ mod tests {
             .collect();
         put(&store, &key("/"), head(), &[&long]).await;
         let mut old = store.read(&key("/"), *NOW).await.unwrap().unwrap();
-        let mut follower = Reader {
-            source: old.source.clone(),
-            position: 0,
-        };
+        let mut follower = old.source().reader();
         let start = part(&mut follower).await.unwrap();
 
         let new_head = Head {
@@ -1439,7 +1441,7 @@ mod tests {
         let mut copies = JoinSet::new();
         for name in NAMES {
             let mut writer = store.write(&key(name), head()).await.unwrap();
-            let mut old = old.source.reader();
+            let mut old = old.source().reader();
             copies.spawn(async move {
                 while writer.copy(&mut old).await.unwrap() {}
                 writer.end(*NOW).await.unwrap();

@@ -125,6 +125,13 @@ pub enum Fetched {
     Stored(Reader),
     /// The object that a 304 refreshed, which may still be written.
     Refreshed(Reader),
+    /// The stale object that may be served although the fetch failed.
+    Stale {
+        object: Reader,
+        /// The status that the upstream gave, or `None` when it gave no
+        /// response.
+        status: Option<StatusCode>,
+    },
     /// The response, for the request that started the fetch.
     NotStored(NotStored),
     /// Nothing: there is neither an object nor a response for this request.
@@ -169,7 +176,8 @@ impl Fetcher {
     }
 
     /// Joins the fetch that runs for `key`, or starts one, which goes on
-    /// when nobody waits for it.
+    /// when nobody waits for it, also when what this gives is dropped at
+    /// once.
     ///
     /// `object` is the state that the store gave for the key. When none runs
     /// and the store has another by now, this gives `None`, and the store is
@@ -231,8 +239,9 @@ impl Fetcher {
         let answer = match self.send_fetch(request, to, revalidated).await {
             Ok(answer) => answer,
             Err(why) => {
+                let stale = self.fail(key, object, None);
                 drop(place);
-                return waiters.tell(Outcome::NoResponse(why));
+                return waiters.tell(stale.unwrap_or(Outcome::NoResponse(why)));
             }
         };
         let mut detail = answer.detail();
@@ -250,9 +259,15 @@ impl Fetcher {
             let headers = response.into_parts().0.headers;
             return self.refresh(place, object, times, &headers, waiters).await;
         }
-        if decision != FetchDecision::Failed
-            && let Err(error) = self.store.remove(key).await
-        {
+        if decision == FetchDecision::Failed {
+            let stale = self.fail(key, object, Some(response.status()));
+            drop(place);
+            return match stale {
+                Some(stale) => waiters.tell(stale),
+                None => waiters.give(NotStored { response, detail }),
+            };
+        }
+        if let Err(error) = self.store.remove(key).await {
             tracing::warn!(
                 "cannot remove the object of {}: {error}",
                 key.without_query()
@@ -263,6 +278,24 @@ impl Fetcher {
             return waiters.tell(Outcome::Nothing);
         }
         waiters.give(NotStored { response, detail });
+    }
+
+    /// Notes that a fetch has just failed. Gives what those who wait learn
+    /// when `object`, the one that was there, may still be served. `status`
+    /// is the one that the upstream gave, if it gave a response.
+    fn fail(
+        &self,
+        key: &Key,
+        object: Option<Reader>,
+        status: Option<StatusCode>,
+    ) -> Option<Outcome> {
+        let now = (self.clock)();
+        self.store.mark_failed(key, now);
+        let object = object.filter(|object| object.head().times.is_served_on_failure(now))?;
+        Some(Outcome::Stale {
+            object: object.source(),
+            status,
+        })
     }
 
     /// Gives a reader of the object with this key, or `None` when there is
@@ -354,6 +387,7 @@ impl Fetcher {
                 // Trailers are not stored.
                 Ok(Err(_)) => Ok(()),
                 Err(_) => {
+                    self.store.mark_failed(&place.key, (self.clock)());
                     // A request that comes now is not to join.
                     drop(place);
                     return;
@@ -489,8 +523,14 @@ enum Outcome {
     Stored(Source),
     /// The object that a 304 refreshed is written, or it was.
     Refreshed(Source),
-    /// There is no object. The response goes to the request that started the
-    /// fetch.
+    /// The fetch failed, and the object that was there may be served. The
+    /// status is the one that the upstream gave, if it gave a response.
+    Stale {
+        object: Source,
+        status: Option<StatusCode>,
+    },
+    /// There is no object to give. The response goes to the request that
+    /// started the fetch.
     NotStored,
     /// There is neither an object nor a response to give.
     Nothing,
@@ -541,6 +581,10 @@ impl Waiting {
         match outcome {
             Some(Outcome::Stored(source)) => Ok(Fetched::Stored(source.reader())),
             Some(Outcome::Refreshed(source)) => Ok(Fetched::Refreshed(source.reader())),
+            Some(Outcome::Stale { object, status }) => Ok(Fetched::Stale {
+                object: object.reader(),
+                status,
+            }),
             Some(Outcome::Nothing) => Ok(Fetched::Nothing),
             Some(Outcome::NotStored) => match self.own {
                 Some(own) => own

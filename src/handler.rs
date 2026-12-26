@@ -25,7 +25,7 @@ use crate::{
         Answer, Destination, Fetched, Fetcher, NoResponse, NotStored, UpstreamBody, add_date,
         has_unknown_coding,
     },
-    policy::{self, Key, PassReason, RequestDecision},
+    policy::{self, Key, ObjectDecision, ObjectState, PassReason, RequestDecision, StaleReason},
     route,
     store::{Reader, Store},
 };
@@ -167,19 +167,34 @@ impl Handler {
         let (fwd, waiting) = loop {
             let now = (self.clock)();
             let object = self.store.state(key);
-            let is_fresh = object.is_some_and(|object| object.times.is_fresh(now));
-            if is_fresh && let Some(reader) = self.read(key, now).await {
+            if let Some(object) = object
+                && let Some((reader, decision)) = self.read(key, object, now).await
+            {
                 log.cache = Some("hit");
-                let member = Member {
+                let mut member = Member {
                     is_hit: true,
                     ttl: Some(reader.head().times.ttl(now)),
                     ..Member::default()
                 };
+                if let ObjectDecision::Stale {
+                    reason,
+                    needs_fetch,
+                } = decision
+                {
+                    log.cache = Some("stale");
+                    member.detail = Some(reason.token());
+                    if needs_fetch {
+                        // When the store has changed, a fetch has just ended.
+                        let _ = self.fetcher.join(key, Some(object), &request, to);
+                    }
+                }
                 return Ok((object_response(reader, now), member));
             }
             log.cache = Some("miss");
-            // An object that is fresh and was not given counts as absent.
-            let is_absent = is_fresh || object.is_none();
+            // An object that would be served and was not given counts as absent.
+            let is_absent = object.is_none_or(|object| {
+                policy::decide_object(&object, now) != ObjectDecision::NeedsFetch
+            });
             if is_head && is_absent {
                 let response = self.pass(request, to).await?.response;
                 let member = Member::forwarded("uri-miss", response.status());
@@ -191,7 +206,9 @@ impl Handler {
         };
 
         let has_joined = waiting.has_joined();
-        let (reader, member) = match waiting.fetched().await.map_err(no_response)? {
+        let fetched = waiting.fetched().await.map_err(no_response)?;
+        let now = (self.clock)();
+        let (reader, member) = match fetched {
             Fetched::Stored(reader) => {
                 let status = reader.head().status;
                 (reader, Member::stored(fwd, status, has_joined))
@@ -200,6 +217,18 @@ impl Handler {
                 log.cache = Some("revalidated");
                 let status = StatusCode::NOT_MODIFIED;
                 (reader, Member::stored(fwd, status, has_joined))
+            }
+            Fetched::Stale { object, status } => {
+                log.cache = Some("stale");
+                let member = Member {
+                    fwd: Some(fwd),
+                    fwd_status: status,
+                    has_joined,
+                    ttl: Some(object.head().times.ttl(now)),
+                    detail: Some(StaleReason::IfError.token()),
+                    ..Member::default()
+                };
+                (object, member)
             }
             Fetched::NotStored(NotStored { response, detail }) => {
                 return Ok(from_upstream(response, fwd, detail));
@@ -210,19 +239,30 @@ impl Handler {
                 return Ok(from_upstream(answer.response, fwd, detail));
             }
         };
-        Ok((object_response(reader, (self.clock)()), member))
+        Ok((object_response(reader, now), member))
     }
 
-    /// Gives a reader of the object with this key, or `None` when there is
-    /// none that is fresh and can be read.
-    async fn read(&self, key: &Key, now: SystemTime) -> Option<Reader> {
-        match self.store.read(key, now).await {
-            Ok(reader) => reader.filter(|reader| reader.head().times.is_fresh(now)),
-            Err(error) => {
-                tracing::warn!("cannot read the object of {}: {error}", key.without_query());
-                None
-            }
+    /// Gives a reader of the object with this key and says what the object is,
+    /// or gives `None` when it cannot be read or is served only once a fetch
+    /// says so. `state` is what the store said of it.
+    async fn read(
+        &self,
+        key: &Key,
+        state: ObjectState,
+        now: SystemTime,
+    ) -> Option<(Reader, ObjectDecision)> {
+        if policy::decide_object(&state, now) == ObjectDecision::NeedsFetch {
+            return None;
         }
+        let read = self.store.read(key, now).await;
+        let reader = read.unwrap_or_else(|error| {
+            tracing::warn!("cannot read the object of {}: {error}", key.without_query());
+            None
+        })?;
+        // It may have been replaced since.
+        let times = reader.head().times;
+        let decision = policy::decide_object(&ObjectState { times, ..state }, now);
+        (decision != ObjectDecision::NeedsFetch).then_some((reader, decision))
     }
 
     /// Sends the request to the upstream and gives its response, or the
@@ -358,8 +398,8 @@ struct LogLine {
     path: String,
     /// `None` until the response has a head.
     status: Option<u16>,
-    /// What the cache did: hit, revalidated, miss or pass. `None` when it had
-    /// no part.
+    /// What the cache did: hit, stale, revalidated, miss or pass. `None` when
+    /// it had no part.
     cache: Option<&'static str>,
     bytes: usize,
 }

@@ -11,6 +11,7 @@ mod origin;
 mod pass;
 mod revalidation;
 mod shutdown;
+mod stale;
 mod start;
 mod timeouts;
 

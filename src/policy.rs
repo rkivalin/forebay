@@ -127,7 +127,7 @@ impl Times {
     }
 
     /// Whether it is served at `now` as it is.
-    pub fn is_fresh(&self, now: SystemTime) -> bool {
+    fn is_fresh(&self, now: SystemTime) -> bool {
         now < self.fresh
     }
 
