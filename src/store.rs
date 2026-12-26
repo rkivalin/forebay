@@ -77,8 +77,9 @@ impl Store {
     /// It reads the head of every object, and removes what an earlier
     /// forebay did not finish, every file that is not an object of this
     /// version of the format, and the objects that are past their keep time
-    /// at `now`. A file that cannot be removed is logged and left alone. It
-    /// blocks until all of this is done.
+    /// at `now`. A file that the system does not let it read or remove is
+    /// logged and left alone, and is not in the store. It blocks until all
+    /// of this is done.
     pub fn open(dir: &Path, now: SystemTime) -> io::Result<Self> {
         let files = Files {
             objects: dir.join("objects"),
@@ -364,20 +365,26 @@ impl Files {
             for (path, file_type) in list(&dir)? {
                 if file_type.is_dir() {
                     dirs.push(path);
-                } else if !file_type.is_file() || !self.add(&path, now) {
-                    log_if_left(&path, fs::remove_file(&path));
+                    continue;
+                }
+                let read = if file_type.is_file() {
+                    ObjectFile::open(&path)
+                } else {
+                    Ok(None)
+                };
+                match read {
+                    Ok(Some(object)) if self.add(&path, &object, now) => {}
+                    Ok(_) => log_if_left(&path, fs::remove_file(&path)),
+                    Err(error) => tracing::warn!("{}", about("read", &path, error)),
                 }
             }
         }
         Ok(())
     }
 
-    /// Adds the file at `path` to the index, and says whether it is an
-    /// object that may stay.
-    fn add(&self, path: &Path, now: SystemTime) -> bool {
-        let Ok(Some(object)) = ObjectFile::open(path) else {
-            return false;
-        };
+    /// Adds the object in the file at `path` to the index, and says whether
+    /// it may stay.
+    fn add(&self, path: &Path, object: &ObjectFile, now: SystemTime) -> bool {
         let id = id(&object.key);
         let times = object.head.times;
         if path != self.path(id) || times.keep <= now {

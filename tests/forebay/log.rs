@@ -1,6 +1,19 @@
-use std::{cell::RefCell, io, sync::Once};
+use std::{
+    cell::RefCell,
+    fs::{self, File, Permissions},
+    io,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    sync::Once,
+    time::{Duration, SystemTime},
+};
 
-use hyper::{Response, header::HOST};
+use forebay::{
+    policy::{Key, Times},
+    store::{Head, Store},
+};
+use hyper::{HeaderMap, Response, StatusCode, header::HOST};
+use tempfile::TempDir;
 
 use crate::{
     client::{Client, status_and_text},
@@ -90,4 +103,64 @@ async fn each_request_is_one_line() {
     for (line, expected) in lines.iter().zip(expected) {
         assert!(line.contains(expected), "{expected} is not in {line}");
     }
+}
+
+/// Stores an object with this path in its key and no body.
+async fn store_object(store: &Store, path: &str, now: SystemTime) {
+    let later = now + Duration::from_secs(1);
+    let head = Head {
+        times: Times {
+            born: now,
+            fresh: later,
+            while_revalidate: later,
+            if_error: later,
+            keep: later,
+        },
+        status: StatusCode::OK,
+        headers: HeaderMap::new(),
+    };
+    let key = Key::new("www.example.com", path);
+    let writer = store.write(&key, head).await.unwrap();
+    writer.end(now).await.unwrap();
+}
+
+/// The files of the objects in `dir`.
+fn object_files(dir: &TempDir) -> Vec<PathBuf> {
+    fs::read_dir(dir.path().join("objects"))
+        .unwrap()
+        .flat_map(|dir| fs::read_dir(dir.unwrap().path()).unwrap())
+        .map(|file| file.unwrap().path())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_start_names_a_file_that_it_cannot_read_and_leaves_it_alone() {
+    collect();
+    let dir = TempDir::new().unwrap();
+    let now = SystemTime::now();
+    let key = Key::new("www.example.com", "/");
+    store_object(&Store::open(dir.path(), now).unwrap(), "/", now).await;
+    let files = object_files(&dir);
+    fs::set_permissions(&files[0], Permissions::from_mode(0o000)).unwrap();
+    if File::open(&files[0]).is_ok() {
+        eprintln!("nothing is checked: this user may read every file");
+        return;
+    }
+
+    let store = Store::open(dir.path(), now).unwrap();
+    assert_eq!(store.times(&key), None);
+    assert_eq!(object_files(&dir), files);
+    let expected = format!(
+        "WARN forebay::store: cannot read {}: Permission denied (os error 13)",
+        files[0].display()
+    );
+    let lines = lines();
+    assert!(
+        lines.iter().any(|line| line.ends_with(&expected)),
+        "{expected} is not in {lines:#?}"
+    );
+
+    fs::set_permissions(&files[0], Permissions::from_mode(0o600)).unwrap();
+    let store = Store::open(dir.path(), now).unwrap();
+    assert!(store.times(&key).is_some());
 }
