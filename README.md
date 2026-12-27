@@ -37,11 +37,19 @@ It is a prototype and **not ready for use**. It has the six milestones of
 - An upstream may have more than one address, and another answers when the
   first is down.
 - A route may have a `lifetime`, for how long a 200 is fresh that does not say
-  so itself. With `"0s"` such a response is stored if it has an `ETag` or a
-  `Last-Modified`, and every request for it asks the origin whether it still
-  stands. A changed `lifetime` holds for what is stored or refreshed after it.
-  Give one only to a route whose responses are the same for everyone: a page
-  made for the `Cookie` of one reader can be stored and served to the next.
+  so itself. With `"0s"` such a response is stale at once. It is stored if it
+  has an `ETag` or a `Last-Modified` or may be served stale, and unless it is
+  served stale a request for it asks the origin: whether it still stands, or
+  for all of it again where it has neither.
+- A route may have a `stale_while_revalidate` and a `stale_if_error`, for how
+  long a response may be served stale whose `Cache-Control` has no directive
+  of that name. They change nothing for one that forbids it, with `no-cache`,
+  `must-revalidate`, `proxy-revalidate` or `s-maxage`. With either key
+  forebay also stores a response without an `ETag` or a `Last-Modified` that is
+  stale as it arrives, such as one with `max-age=0`.
+- A change of these three holds for what is stored or refreshed after it. Give
+  them only to a route whose responses are the same for everyone: a page made
+  for the `Cookie` of one reader can be stored and served to the next.
 - A route may take only the paths that end with a `suffix`, so that the files
   of a host that never change have another `lifetime` than the rest.
 - With `upstream_host = "address"` each address of an upstream gets its own
@@ -90,6 +98,7 @@ host = "mirror.example.com"
 upstream = ["mirror.example.net:80", "mirror.example.org:80"]
 upstream_host = "address"
 lifetime = "0s"
+stale_if_error = "1d"
 ```
 
 forebay makes the directory if there is none, and writes a file
