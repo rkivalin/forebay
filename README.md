@@ -5,7 +5,7 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype and **not ready for use**. It has the four milestones of
+It is a prototype and **not ready for use**. It has the five milestones of
 [doc/design.md](doc/design.md):
 
 - It stores the response to a GET where the headers of the origin allow it
@@ -21,6 +21,11 @@ It is a prototype and **not ready for use**. It has the four milestones of
   for 10 seconds, as long as it may be served stale.
 - A client that has the object already, by its `If-None-Match` or
   `If-Modified-Since`, gets a 304.
+- A client that asks for one part of a 200, with `Range`, gets it from the
+  file of the object, also while that is written. When the part begins more
+  than 8 MB beyond what is there, or when it is counted from the end and
+  nothing is there, forebay asks the origin for that part alone and does not
+  store it. A request for several ranges gets the whole.
 - It stores no response whose body is larger than a tenth of `size`. Such a
   body without a `Content-Length` is still written to the disk to its end,
   and removed then.
@@ -33,8 +38,6 @@ It is a prototype and **not ready for use**. It has the four milestones of
 - A `PURGE` with a token removes an object ([below](#purge)).
 - A `Cache-Status` header (RFC 9211) in each response of an origin and a
   field in the log say what the cache did.
-
-A client that asks for a part of an object, with `Range`, gets the whole.
 
 ## Try it
 

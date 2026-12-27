@@ -36,12 +36,13 @@ from them, it says so, and the design holds.
   request has it.
 - `src/policy.rs` decides whether a request is looked up, and under what
   key, whether a response is stored, and with which times, what an object is
-  at a given time, whether the conditions of a client match it, and what a
-  response means to a fetch.
+  at a given time, whether the conditions of a client match it, which part of
+  a body a request asks for and whether a file is near enough to it, and what
+  a response means to a fetch.
 - `src/store.rs` has the cache directory: the file that marks it and holds
   its lock, the format of the object files, the one who writes an object,
-  from a response or with the body of another, those who read it, what a
-  start finds and removes, and the eviction.
+  from a response or with the body of another, those who read it or a part of
+  it, what a start finds and removes, and the eviction.
 - `src/index.rs` keeps in memory what is stored: the size of each object,
   its times, when it was last used and when a fetch for it last failed, and
   the order in which they are evicted.
@@ -49,11 +50,13 @@ from them, it says so, and the design holds.
   are down, and tries to connect to those until it can.
 - `src/fetch.rs` sends the requests to the upstreams, and has the fetch: one
   at a time for a key, which revalidates the object that is there, stores
-  what comes or refreshes the object, and tells all who wait. It has the
-  purge too, which removes an object and cuts off the fetch for its key.
+  what comes or refreshes the object, and tells all who wait. It says whether
+  the fetch for a key has a file to read. It has the purge too, which removes
+  an object and cuts off the fetch for its key.
 - `src/handler.rs` answers one request: from an object, fresh or stale, from
-  a fetch, with a pass or with a refusal, adds `Cache-Status` and logs it. It
-  has a purge carried out for one who has the token.
+  a fetch, with a pass or with a refusal, gives the part of a body that it asks
+  for, adds `Cache-Status` and logs it. It has a purge carried out for one who
+  has the token.
 - `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is
   the origin that a test scripts, `client.rs` one connection of a client,
   and `main.rs` starts forebay between the two, with a clock that the test
