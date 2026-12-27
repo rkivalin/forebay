@@ -1,0 +1,19 @@
+[Unit]
+Description=Socket of the forebay caching reverse proxy
+Documentation=https://github.com/rkivalin/forebay
+
+[Socket]
+# The address that forebay listens on, in place of `listen` in its
+# configuration. Another one goes into a drop-in (systemctl edit
+# forebay.socket), where the empty line removes this one:
+#
+#     [Socket]
+#     ListenStream=
+#     ListenStream=192.0.2.10:6081
+#
+# An address that the host gets only when its network is up needs
+# FreeBind=yes there too.
+ListenStream=127.0.0.1:6081
+
+[Install]
+WantedBy=sockets.target

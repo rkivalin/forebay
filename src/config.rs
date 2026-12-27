@@ -20,8 +20,9 @@ use crate::upstream::CONNECT_TIMEOUT;
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// The address that forebay listens on.
-    pub listen: SocketAddr,
+    /// The address that forebay listens on. `None` where systemd hands it a
+    /// socket.
+    pub listen: Option<SocketAddr>,
     pub cache: Cache,
     /// Without it nothing can be purged.
     pub purge: Option<Purge>,
@@ -475,7 +476,7 @@ late_after = "8s"
         assert_eq!(
             config,
             Config {
-                listen: "127.0.0.1:6081".parse().unwrap(),
+                listen: Some("127.0.0.1:6081".parse().unwrap()),
                 cache: Cache {
                     dir: "/var/cache/forebay".into(),
                     size: 5_000_000_000,
@@ -547,12 +548,12 @@ late_after = "8s"
     #[test]
     fn what_may_be_left_out_can_be() {
         let config: Config = r#"
-            listen = "[::1]:6081"
             cache = { dir = "/var/cache/forebay", size = "1GiB" }
             route = [{ upstream = "origin.example.com:80" }]
         "#
         .parse()
         .unwrap();
+        assert_eq!(config.listen, None);
         assert_eq!(config.purge, None);
         assert_eq!(config.routes[0].host, None);
         assert_eq!(config.routes[0].path, None);
@@ -837,7 +838,6 @@ late_after = "8s"
             ("dir = ", "path = ", "unknown field `path`"),
             ("token_file = ", "token = ", "unknown field `token`"),
             ("path = ", "prefix = ", "unknown field `prefix`"),
-            ("listen = \"127.0.0.1:6081\"", "", "missing field `listen`"),
             ("size = \"5GB\"", "", "missing field `size`"),
             (
                 "upstream = \"192.0.2.11:8080\"",

@@ -1,6 +1,19 @@
 //! The listener and the connections of clients.
 
-use std::{convert::Infallible, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    env,
+    ffi::{OsStr, OsString},
+    io,
+    net::{self, SocketAddr},
+    os::fd::{FromRawFd, OwnedFd, RawFd},
+    process,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::{rt::TokioIo, server::graceful::GracefulShutdown};
@@ -17,6 +30,48 @@ use crate::{Clock, config::Config, handler::Handler, store::Store, token::Token}
 /// when the process has no file descriptor left.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
+/// The descriptor of the first socket that systemd hands over.
+const FIRST_SOCKET: RawFd = 3;
+
+/// Gives the socket that systemd hands to this process, as `sd_listen_fds(3)`
+/// has it, or `None` when there is none. Only the first call gives it.
+///
+/// More than one socket is an error. [`start`] finds out what kind it is.
+pub fn socket_of_systemd() -> io::Result<Option<net::TcpListener>> {
+    static IS_TAKEN: AtomicBool = AtomicBool::new(false);
+    let (pid, count) = (env::var_os("LISTEN_PID"), env::var_os("LISTEN_FDS"));
+    let has_socket = has_socket(process::id(), pid, count).map_err(io::Error::other)?;
+    if !has_socket || IS_TAKEN.swap(true, Ordering::Relaxed) {
+        return Ok(None);
+    }
+    // SAFETY: systemd opened this descriptor for this process, as the two
+    // variables say, and nothing else here takes it: this is reached once.
+    let socket = unsafe { OwnedFd::from_raw_fd(FIRST_SOCKET) };
+    Ok(Some(socket.into()))
+}
+
+/// Whether the process with the number `own` is handed a socket, by what
+/// `LISTEN_PID` and `LISTEN_FDS` say. An error says why it cannot be used.
+fn has_socket(own: u32, pid: Option<OsString>, count: Option<OsString>) -> Result<bool, String> {
+    let number = |text: &OsStr| text.to_str()?.parse::<u32>().ok();
+    // Another number is there when the variables were for a parent.
+    if pid.as_deref().and_then(number) != Some(own) {
+        return Ok(false);
+    }
+    let Some(count) = count else {
+        return Ok(false);
+    };
+    match number(&count) {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        Some(count) => Err(format!(
+            "systemd hands over {count} sockets, and forebay takes one: leave one \
+             `ListenStream` in the socket unit"
+        )),
+        None => Err(format!("`LISTEN_FDS` is {count:?}: it must be a number")),
+    }
+}
+
 /// A forebay that listens.
 pub struct Server {
     address: SocketAddr,
@@ -27,10 +82,16 @@ pub struct Server {
 }
 
 /// Reads the token of a purge if `config` names its file, opens the store in
-/// the directory of `config`, then listens on its address and answers requests
-/// by it, in the background. The time of day comes from `clock`. An error says
-/// what could not be done.
-pub async fn start(config: Config, clock: Clock) -> io::Result<Server> {
+/// the directory of `config`, then listens and answers requests by it, in the
+/// background. It listens on the address of `config` or on `socket`, and has to
+/// be given one of the two and not both. The time of day comes from `clock`. An
+/// error says what could not be done.
+pub async fn start(
+    config: Config,
+    socket: Option<net::TcpListener>,
+    clock: Clock,
+) -> io::Result<Server> {
+    let place = Place::new(config.listen, socket).map_err(io::Error::other)?;
     let purge_token = config
         .purge
         .map(|purge| Token::load(&purge.token_file))
@@ -40,12 +101,7 @@ pub async fn start(config: Config, clock: Clock) -> io::Result<Server> {
     let store = spawn_blocking(move || Store::open(&cache.dir, cache.size, now))
         .await
         .unwrap_or_else(|error| Err(io::Error::other(error)))?;
-    let listener = TcpListener::bind(config.listen).await.map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("cannot listen on {}: {error}", config.listen),
-        )
-    })?;
+    let (listener, first) = place.listen().await?;
     let address = listener.local_addr()?;
     let handler = Arc::new(Handler::new(
         config.routes,
@@ -54,7 +110,7 @@ pub async fn start(config: Config, clock: Clock) -> io::Result<Server> {
         clock,
     ));
     let (stop, stopped) = oneshot::channel();
-    let task = tokio::spawn(serve(listener, handler.clone(), stopped));
+    let task = tokio::spawn(serve(listener, first, handler.clone(), stopped));
     Ok(Server {
         address,
         handler,
@@ -62,6 +118,81 @@ pub async fn start(config: Config, clock: Clock) -> io::Result<Server> {
         stop,
         task,
     })
+}
+
+/// Where forebay listens.
+enum Place {
+    Address(SocketAddr),
+    Socket(net::TcpListener),
+}
+
+impl Place {
+    fn new(
+        address: Option<SocketAddr>,
+        socket: Option<net::TcpListener>,
+    ) -> Result<Self, &'static str> {
+        match (address, socket) {
+            (Some(address), None) => Ok(Self::Address(address)),
+            (None, Some(socket)) => Ok(Self::Socket(socket)),
+            (Some(_), Some(_)) => Err(
+                "the configuration has `listen`, and systemd hands over a socket: \
+                 take `listen` out, or disable the socket unit and stop it",
+            ),
+            (None, None) => Err(
+                "the configuration has no `listen`, and systemd hands over no socket: \
+                 add `listen`, or enable the socket unit and start it",
+            ),
+        }
+    }
+
+    /// Listens there. Gives a connection too if one has waited on the socket.
+    async fn listen(self) -> io::Result<(TcpListener, Option<TcpStream>)> {
+        match self {
+            Self::Address(address) => match TcpListener::bind(address).await {
+                Ok(listener) => Ok((listener, None)),
+                Err(error) => {
+                    let why = format!("cannot listen on {address}: {error}");
+                    Err(io::Error::new(error.kind(), why))
+                }
+            },
+            Self::Socket(socket) => take(socket).map_err(|error| {
+                let why = format!(
+                    "cannot listen on the socket of systemd: {error}. It must be a TCP \
+                     socket that listens, as `ListenStream` with an address and a port \
+                     makes one"
+                );
+                io::Error::new(error.kind(), why)
+            }),
+        }
+    }
+}
+
+/// Makes a socket one of the runtime, and gives a connection that has waited on
+/// it, if there is one. It is an error when the socket is not a TCP socket that
+/// listens.
+fn take(socket: net::TcpListener) -> io::Result<(TcpListener, Option<TcpStream>)> {
+    socket.set_nonblocking(true)?;
+    // It has none when it is not a socket of an IP address.
+    socket.local_addr()?;
+    // Nothing in the standard library but this tells whether it listens.
+    let first = match socket.accept() {
+        Ok((stream, _)) => {
+            stream.set_nonblocking(true)?;
+            Some(TcpStream::from_std(stream)?)
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) =>
+        {
+            return Err(error);
+        }
+        // None waits, or one was given up and is gone. Any other error comes
+        // again when `serve` accepts.
+        Err(_) => None,
+    };
+    Ok((TcpListener::from_std(socket)?, first))
 }
 
 impl Server {
@@ -91,8 +222,17 @@ impl Server {
     }
 }
 
-async fn serve(listener: TcpListener, handler: Arc<Handler>, mut stopped: oneshot::Receiver<()>) {
+/// Serves the connections of `listener` until it is stopped, after `first`.
+async fn serve(
+    listener: TcpListener,
+    first: Option<TcpStream>,
+    handler: Arc<Handler>,
+    mut stopped: oneshot::Receiver<()>,
+) {
     let connections = GracefulShutdown::new();
+    if let Some(stream) = first {
+        serve_connection(stream, handler.clone(), &connections);
+    }
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
@@ -118,4 +258,35 @@ fn serve_connection(stream: TcpStream, handler: Arc<Handler>, connections: &Grac
     });
     let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service);
     tokio::spawn(connections.watch(connection));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_process_has_a_socket_when_both_variables_say_so() {
+        let one_only = "systemd hands over 2 sockets, and forebay takes one: leave one \
+                        `ListenStream` in the socket unit";
+        let no_number = |text| Err(format!("`LISTEN_FDS` is {text}: it must be a number"));
+        for (pid, count, expected) in [
+            (Some("42"), Some("1"), Ok(true)),
+            (Some("42"), Some("0"), Ok(false)),
+            (Some("42"), None, Ok(false)),
+            (None, Some("1"), Ok(false)),
+            (None, None, Ok(false)),
+            (Some("41"), Some("1"), Ok(false)),
+            (Some("41"), Some("2"), Ok(false)),
+            (Some("41"), Some("x"), Ok(false)),
+            (Some(""), Some("1"), Ok(false)),
+            (Some("42x"), Some("1"), Ok(false)),
+            (Some("42"), Some("2"), Err(one_only.to_owned())),
+            (Some("42"), Some(""), no_number("\"\"")),
+            (Some("42"), Some("x"), no_number("\"x\"")),
+            (Some("42"), Some("-1"), no_number("\"-1\"")),
+        ] {
+            let found = has_socket(42, pid.map(Into::into), count.map(Into::into));
+            assert_eq!(found, expected, "{pid:?} {count:?}");
+        }
+    }
 }

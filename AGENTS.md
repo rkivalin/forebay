@@ -29,8 +29,9 @@ from them, it says so, and the design holds.
 - `src/main.rs` is the command line, and `src/lib.rs` the library, which
   holds everything else, and the type of the clock.
 - `src/config.rs` reads the configuration file.
-- `src/server.rs` has the listener, the connections of clients and the
-  shutdown. A test starts forebay with its `start`.
+- `src/server.rs` has the listener, on an address or on a socket that systemd
+  hands over, the connections of clients and the shutdown. A test starts
+  forebay with its `start`.
 - `src/route.rs` finds the route of a request.
 - `src/token.rs` reads the token of a purge from its file, and says whether a
   request has it.
@@ -61,8 +62,10 @@ from them, it says so, and the design holds.
   the origin that a test scripts, `client.rs` one connection of a client,
   and `main.rs` starts forebay between the two, with a clock that the test
   moves and a cache directory of its own.
-- `examples/` has what a package of forebay installs: the systemd unit and,
-  for `systemd-sysusers`, the user that it runs as.
+- `examples/` has what a package of forebay installs: the systemd unit
+  `forebay.service`, the unit `forebay.socket`, which holds the address for
+  it where one enables that, and, for `systemd-sysusers`, the user that it
+  runs as.
 - `release/publish.sh` publishes a release, as "Releases" says.
 - `.github/workflows/ci.yml` runs the checks below on GitHub.
 
@@ -165,5 +168,6 @@ its notes and no files. A package is built from the source of the tag.
   for a change that a user notices and the short hashes of its commits in
   parentheses at the end of the line. The last line links to all commits
   since the release before.
-- A package installs the unit disabled, as forebay has no configuration until
-  one is written.
+- A package installs both units disabled, as forebay has no configuration until
+  one is written. An enabled socket unit would start a forebay without one at
+  the first connection.

@@ -19,6 +19,7 @@ mod purge;
 mod range;
 mod revalidation;
 mod shutdown;
+mod socket;
 mod stale;
 mod stale_of_route;
 mod start;
@@ -409,5 +410,5 @@ async fn try_start_with_size(
     .unwrap();
     log::collect();
     let clock = clock.clone();
-    server::start(config, Arc::new(move || clock.now())).await
+    server::start(config, None, Arc::new(move || clock.now())).await
 }

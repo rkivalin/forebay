@@ -53,10 +53,11 @@ fn main() -> ExitCode {
 }
 
 async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
+    let socket = server::socket_of_systemd()?;
     let config = Config::load(&options.config)?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let server = server::start(config, Arc::new(SystemTime::now)).await?;
+    let server = server::start(config, socket, Arc::new(SystemTime::now)).await?;
     tokio::select! {
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
