@@ -1,4 +1,5 @@
-//! The program: its command line, its signals and its log.
+//! The program: its command line, the socket that it is handed, its signals and
+//! its log.
 //!
 //! It is a test binary of its own. For a moment a process that starts has the
 //! files that are open in the test, the lock of a cache directory among them,
@@ -6,8 +7,9 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader},
-    net::{SocketAddr, TcpListener},
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    os::fd::OwnedFd,
     path::Path,
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -41,8 +43,8 @@ struct Running {
 }
 
 impl Running {
-    fn start(file: &Path) -> Self {
-        let mut child = program(file).stderr(Stdio::piped()).spawn().unwrap();
+    fn start(mut program: Command) -> Self {
+        let mut child = program.stderr(Stdio::piped()).spawn().unwrap();
         let stderr = BufReader::new(child.stderr.take().unwrap());
         let (sender, lines) = mpsc::channel();
         thread::spawn(move || {
@@ -87,7 +89,7 @@ fn the_check_says_what_a_start_says_and_opens_nothing() {
     let dir = path("cache");
     let other = path("other.toml");
     fs::write(&other, config("127.0.0.1:0".parse().unwrap(), &dir, ROUTE)).unwrap();
-    let _running = Running::start(&other);
+    let _running = Running::start(program(&other));
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let listen = taken.local_addr().unwrap();
 
@@ -119,6 +121,44 @@ fn the_check_says_what_a_start_says_and_opens_nothing() {
 }
 
 #[test]
+fn the_program_listens_on_the_socket_that_it_is_handed() {
+    let files = TempDir::new().unwrap();
+    let (file, dir) = (
+        files.path().join("forebay.toml"),
+        files.path().join("cache"),
+    );
+    let route = r#"route = [{ path = "/a", upstream = "192.0.2.10:8080" }]"#;
+    let config = format!("cache = {{ dir = {dir:?}, size = \"20MB\" }}\n{route}\n");
+    fs::write(&file, config).unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    // The shell becomes the program, so its number is that of the program. The
+    // socket is the descriptor 3 then, and only that.
+    let mut shell = Command::new("sh");
+    shell
+        .arg("-c")
+        .arg(r#"LISTEN_PID=$$ LISTEN_FDS=1 exec "$0" --config "$1" 3<&0 </dev/null"#)
+        .arg(env!("CARGO_BIN_EXE_forebay"))
+        .arg(&file)
+        .stdin(OwnedFd::from(socket));
+    let _forebay = Running::start(shell);
+
+    let mut client = TcpStream::connect(address).expect("the socket is open");
+    let limit = Some(Duration::from_secs(10));
+    client.set_read_timeout(limit).unwrap();
+    let request = b"GET / HTTP/1.1\r\nHost: www.example.com\r\nConnection: close\r\n\r\n";
+    client.write_all(request).unwrap();
+    let mut response = String::new();
+    let read = client.read_to_string(&mut response);
+    read.expect("forebay answers on the socket");
+    assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
+    assert!(
+        response.ends_with("no route takes this request\n"),
+        "{response}"
+    );
+}
+
+#[test]
 fn a_hangup_has_the_file_read_again_and_the_log_says_how_that_went() {
     let files = TempDir::new().unwrap();
     let (file, dir) = (
@@ -127,7 +167,7 @@ fn a_hangup_has_the_file_read_again_and_the_log_says_how_that_went() {
     );
     let good = config("127.0.0.1:0".parse().unwrap(), &dir, ROUTE);
     fs::write(&file, &good).unwrap();
-    let mut forebay = Running::start(&file);
+    let mut forebay = Running::start(program(&file));
     let name = file.display();
     let took = format!(" INFO forebay: took over {name}");
     let refused = format!(

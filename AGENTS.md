@@ -63,8 +63,9 @@ from them, it says so, and the design holds.
   the origin that a test scripts, `client.rs` one connection of a client,
   and `main.rs` starts forebay between the two, with a clock that the test
   moves and a cache directory of its own.
-- `tests/program.rs` tests what only the program has: its command line, its
-  signals and its log. It is the one test binary that starts processes.
+- `tests/program.rs` tests what only the program has: its command line, the
+  socket that it is handed, its signals and its log. It is the one test binary
+  that starts processes.
 - `examples/` has what a package of forebay installs: the systemd unit
   `forebay.service`, the unit `forebay.socket`, which holds the address for
   it where one enables that, and, for `systemd-sysusers`, the user that it
