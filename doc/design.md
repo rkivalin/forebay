@@ -133,6 +133,11 @@ stale_if_error = "1d"
 late_after = "8s"
 ```
 
+- `listen` is the address that forebay listens on. It is left out where
+  systemd hands forebay a socket (§10), and forebay listens there. A
+  configuration with `listen` where there is such a socket is refused, and
+  so is one without it where there is none: one place says where forebay
+  listens.
 - A route matches on `host`, compared whole, without a port and without
   regard to case, on `path` as a prefix, on `suffix` as an end, or on any
   of them together. `suffix` is one text or a list of them, and the path
@@ -574,6 +579,18 @@ On SIGTERM forebay stops listening, lets the requests in progress finish
 and leaves. A fetch that it cuts leaves a file under `tmp/` for the next
 start to remove.
 
+A forebay that listens on an address of its own takes no connection from
+then until the next one has read the directory (§8). That is as long as
+the requests in progress take, and a client that comes meanwhile is
+refused. A socket of systemd closes the gap. A socket unit holds the
+address, and systemd hands its socket to each forebay that it starts, in
+the way of `sd_listen_fds`. forebay takes one such socket, a TCP socket
+that listens, and does not start with more than one or with one of another
+kind. It stops as it does otherwise, and the socket stays open with
+systemd: a connection that comes between a stop and the next start waits
+there, and the forebay that starts answers it. So a client waits through a
+restart, for as long as the stop and the start take, and is not refused.
+
 ## 11. Tests
 
 - `policy` is tested by tables: a request and a response in, a decision
@@ -603,13 +620,16 @@ start to remove.
 6. **Origins of others.** A route by the end of a path, a lifetime and
    the times to serve stale for the responses that give none, the times
    that a fetch has, and for each address its own name as `Host`.
+7. **Restarts.** A socket that systemd hands over, so that a restart
+   refuses no connection.
 
 After the third the prototype is tried in front of a real origin and
 measured against an established cache. The fourth is what that trial asks
 for first. The fifth is what a client needs that seeks in audio or video,
 or takes up a download where it broke off. The sixth is what files take
 that servers of others hold: such a server gives no lifetime, and is known
-by a name of its own.
+by a name of its own. The seventh is for a front proxy that has no other
+server to go to while forebay is away: every client of it meets a restart.
 
 ## 13. Later
 
@@ -662,8 +682,7 @@ Each says where it would meet the code that the prototype has.
   memory of a key whose response is not stored, so that its requests do
   not wait for one another; `CDN-Cache-Control`; WebSocket; HTTP/2 from
   the front proxy; the PROXY protocol.
-- **Operation**: a changed configuration without a restart; metrics;
-  sockets handed over by systemd, so that an upgrade refuses no connection.
+- **Operation**: a changed configuration without a restart; metrics.
 - **The rules of the front proxy.** The front proxy keeps TLS, HTTP/2 and
   HTTP/3, and what is not HTTP, and sends every HTTP request to forebay as
   its one backend. What it decided moves here: which upstream takes a host
