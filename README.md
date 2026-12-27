@@ -5,7 +5,7 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype and **not ready for use**. It has the seven milestones of
+It is a prototype and **not ready for use**. It has the eight milestones of
 [doc/design.md](doc/design.md):
 
 - It stores the response to a GET where the headers of the origin allow it
@@ -34,6 +34,12 @@ It is a prototype and **not ready for use**. It has the seven milestones of
   are at nine tenths of it: first those past their keep time (§6 of the
   design), then the ones that were used longest ago. A file that is still
   being written does not count, so the disk needs some room above `size`.
+- A route may have an `eviction_order`, a whole number, also one below 0. A
+  route without the key has 0. Of the objects that are not past their keep
+  time, those of the lowest number go first, however lately they were used. So
+  a route with a low number may keep nothing while the others fill the cache.
+  Objects whose key no route takes any more go before all of these from the
+  next start on, also where no route has an `eviction_order`.
 - An upstream may have more than one address, and another answers when the
   first is down.
 - A route may have a `lifetime`, for how long a 200 is fresh that does not say
@@ -98,6 +104,7 @@ suffix = [".tar.zst", ".tar.zst.sig"]
 upstream = ["mirror.example.net:80", "mirror.example.org:80"]
 upstream_host = "address"
 lifetime = "365d"
+eviction_order = -1
 
 [[route]]
 host = "mirror.example.com"
@@ -176,8 +183,9 @@ systemctl reload forebay
 
 The routes and `[purge]` of the new file hold for every request from then on.
 What is in progress ends by the old ones, and a request that joins a fetch
-from before gets its response. Another `listen` or `[cache]` needs a restart:
-forebay refuses a file that has one, and all of it.
+from before gets its response. An object keeps its `eviction_order` until the
+next request for it or the next start. Another `listen` or `[cache]` needs a
+restart: forebay refuses a file that has one, and all of it.
 
 Before the signal the unit checks the file:
 

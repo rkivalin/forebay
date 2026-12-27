@@ -241,7 +241,8 @@ impl<'a> Ranks<'a> {
 /// The objects of an index in the order in which they are to be removed.
 pub struct Queue<'a> {
     /// Has each object at the turn that it has now or an earlier one, but for
-    /// those that have moved up.
+    /// those that have moved up, and for one that a use has given an earlier
+    /// time.
     ranks: BinaryHeap<Reverse<Rank>>,
     now: SystemTime,
     following: Following<'a>,
@@ -250,9 +251,10 @@ pub struct Queue<'a> {
 impl Queue<'_> {
     /// Takes the object that is the next to go, with its id and its size. An
     /// object that was used, stored or replaced since the queue was made has
-    /// the turn that it has now, and one that was removed has none. One that
-    /// was given and is still there may be given again when it was used or
-    /// replaced.
+    /// the turn that it has now, and one that was removed has none. Only one
+    /// that a use has given an earlier time, and no other number, may keep its
+    /// later turn. One that was given and is still there may be given again
+    /// when it was used or replaced.
     pub fn pop(&mut self) -> Option<(u128, u64)> {
         let index = self.following.0;
         let moved_up = index.moved_up().as_mut().map(mem::take);
