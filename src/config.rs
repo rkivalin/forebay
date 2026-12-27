@@ -67,10 +67,22 @@ pub struct Route {
     /// which they are asked. There is at least one, and none is there twice.
     #[serde(deserialize_with = "upstream")]
     pub upstream: Vec<Authority>,
+    #[serde(default, deserialize_with = "upstream_host")]
+    pub upstream_host: UpstreamHost,
     /// How long a 200 is fresh that does not say so itself. `None` leaves such
     /// a response out of the cache.
     #[serde(default, deserialize_with = "lifetime")]
     pub lifetime: Option<Duration>,
+}
+
+/// What the upstream gets as `Host`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum UpstreamHost {
+    /// The host of the request.
+    #[default]
+    Request,
+    /// For each address its own host.
+    Address,
 }
 
 impl Config {
@@ -269,6 +281,17 @@ fn upstream<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Authority>
     Ok(addresses)
 }
 
+fn upstream_host<'de, D: Deserializer<'de>>(deserializer: D) -> Result<UpstreamHost, D::Error> {
+    let host = String::deserialize(deserializer)?;
+    match host.as_str() {
+        "request" => Ok(UpstreamHost::Request),
+        "address" => Ok(UpstreamHost::Address),
+        _ => Err(de::Error::custom(format!(
+            "`upstream_host` is {host:?}: it must be \"request\" or \"address\""
+        ))),
+    }
+}
+
 /// Takes one text or a list of them, which may be empty. It holds what an
 /// error says that it takes.
 struct OneOrList(&'static str);
@@ -350,11 +373,30 @@ upstream = ["192.0.2.10:8080", "192.0.2.20:8080"]
 host = "files.example.com"
 path = "/pub/"
 upstream = "192.0.2.11:8080"
+
+[[route]]
+host = "mirror.example.com"
+suffix = [".tar.zst", ".tar.zst.sig"]
+upstream = ["mirror.example.net:80", "mirror.example.org:80"]
+upstream_host = "address"
+lifetime = "365d"
+
+[[route]]
+host = "mirror.example.com"
+upstream = ["mirror.example.net:80", "mirror.example.org:80"]
+upstream_host = "address"
+lifetime = "0s"
 "#;
 
     #[test]
     fn the_example_of_the_design_is_read() {
         let config: Config = EXAMPLE.parse().unwrap();
+        let mirrors = || {
+            vec![
+                Authority::from_static("mirror.example.net:80"),
+                Authority::from_static("mirror.example.org:80"),
+            ]
+        };
         assert_eq!(
             config,
             Config {
@@ -375,6 +417,7 @@ upstream = "192.0.2.11:8080"
                             Authority::from_static("192.0.2.10:8080"),
                             Authority::from_static("192.0.2.20:8080"),
                         ],
+                        upstream_host: UpstreamHost::Request,
                         lifetime: None,
                     },
                     Route {
@@ -382,7 +425,24 @@ upstream = "192.0.2.11:8080"
                         path: Some("/pub/".to_owned()),
                         suffix: None,
                         upstream: vec![Authority::from_static("192.0.2.11:8080")],
+                        upstream_host: UpstreamHost::Request,
                         lifetime: None,
+                    },
+                    Route {
+                        host: Some("mirror.example.com".to_owned()),
+                        path: None,
+                        suffix: Some(vec![".tar.zst".to_owned(), ".tar.zst.sig".to_owned()]),
+                        upstream: mirrors(),
+                        upstream_host: UpstreamHost::Address,
+                        lifetime: Some(Duration::from_secs(31_536_000)),
+                    },
+                    Route {
+                        host: Some("mirror.example.com".to_owned()),
+                        path: None,
+                        suffix: None,
+                        upstream: mirrors(),
+                        upstream_host: UpstreamHost::Address,
+                        lifetime: Some(Duration::ZERO),
                     },
                 ],
             }
@@ -402,6 +462,7 @@ upstream = "192.0.2.11:8080"
         assert_eq!(config.routes[0].host, None);
         assert_eq!(config.routes[0].path, None);
         assert_eq!(config.routes[0].suffix, None);
+        assert_eq!(config.routes[0].upstream_host, UpstreamHost::Request);
         assert_eq!(config.routes[0].lifetime, None);
     }
 
@@ -477,6 +538,30 @@ upstream = "192.0.2.11:8080"
             ("15", "invalid type: integer `15`, expected a string"),
         ] {
             let error = with_key(&format!("lifetime = {lifetime}"));
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected:?} is not in: {error}");
+        }
+    }
+
+    #[test]
+    fn an_upstream_host_is_that_of_the_request_or_of_the_address() {
+        for (value, expected) in [
+            ("request", UpstreamHost::Request),
+            ("address", UpstreamHost::Address),
+        ] {
+            let config = with_key(&format!("upstream_host = {value:?}")).unwrap();
+            assert_eq!(config.routes[1].upstream_host, expected);
+        }
+        for (value, expected) in [
+            (
+                r#""Address""#,
+                "`upstream_host` is \"Address\": it must be \"request\" or \"address\"",
+            ),
+            (r#""""#, "`upstream_host` is \"\": it must be"),
+            ("true", "invalid type: boolean `true`, expected a string"),
+            ("{ address = {} }", "invalid type: map, expected a string"),
+        ] {
+            let error = with_key(&format!("upstream_host = {value}"));
             let error = error.unwrap_err().to_string();
             assert!(error.contains(expected), "{expected:?} is not in: {error}");
         }

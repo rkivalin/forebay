@@ -22,6 +22,7 @@ mod shutdown;
 mod stale;
 mod start;
 mod timeouts;
+mod upstream_host;
 
 use std::{
     convert::Infallible,

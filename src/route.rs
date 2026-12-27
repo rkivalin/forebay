@@ -39,6 +39,7 @@ mod tests {
     use hyper::http::uri::Authority;
 
     use super::*;
+    use crate::config::UpstreamHost;
 
     fn route(host: Option<&str>, path: Option<&str>, upstream: &'static str) -> Route {
         Route {
@@ -46,6 +47,7 @@ mod tests {
             path: path.map(str::to_owned),
             suffix: None,
             upstream: vec![Authority::from_static(upstream)],
+            upstream_host: UpstreamHost::Request,
             lifetime: None,
         }
     }

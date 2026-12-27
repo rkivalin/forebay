@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use hyper::http::uri::Authority;
+use hyper::{header::HeaderValue, http::uri::Authority};
 use tokio::{
     net::{TcpStream, lookup_host},
     time::{sleep, timeout},
@@ -36,7 +36,15 @@ const FAULTS: [io::ErrorKind; 5] = [
 
 /// The addresses that the requests of a route go to. A clone shares them.
 #[derive(Clone)]
-pub struct Upstream(Arc<[Arc<Address>]>);
+pub struct Upstream(Arc<[Listed]>);
+
+/// An address as the list of a route has it.
+pub struct Listed {
+    pub address: Arc<Address>,
+    /// What the address gets as `Host` where that is to be its own: its name as
+    /// this list writes it, or its IP address, with the port unless that is 80.
+    pub host: HeaderValue,
+}
 
 impl Upstream {
     /// An upstream for each of `lists`, with its addresses in their order. An
@@ -47,7 +55,10 @@ impl Upstream {
             let address = known
                 .entry(authority.clone())
                 .or_insert_with(|| Arc::new(Address::new(authority.clone())));
-            address.clone()
+            Listed {
+                address: address.clone(),
+                host: own_host(authority),
+            }
         };
         lists
             .into_iter()
@@ -57,10 +68,10 @@ impl Upstream {
 
     /// The addresses that are up, in the order in which they are asked. Each is
     /// looked at only when its turn comes.
-    pub fn up(&self) -> impl Iterator<Item = &Arc<Address>> {
+    pub fn up(&self) -> impl Iterator<Item = &Listed> {
         self.0
             .iter()
-            .filter(|address| !address.is_down.load(Ordering::Acquire))
+            .filter(|listed| !listed.address.is_down.load(Ordering::Acquire))
     }
 }
 
@@ -120,6 +131,14 @@ impl Address {
     }
 }
 
+fn own_host(authority: &Authority) -> HeaderValue {
+    let host = match authority.port_u16() {
+        Some(80) => authority.host(),
+        _ => authority.as_str(),
+    };
+    HeaderValue::from_str(host).expect("a host is visible ASCII")
+}
+
 /// What the address did, when a connection did not open with this error, or
 /// `None` when the error does not tell.
 fn fault<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a io::Error> {
@@ -167,6 +186,33 @@ mod tests {
         fn source(&self) -> Option<&(dyn Error + 'static)> {
             Some(&*self.1)
         }
+    }
+
+    #[test]
+    fn the_own_host_of_an_address_has_its_port_unless_that_is_80() {
+        for (address, expected) in [
+            ("mirror.example.net:80", "mirror.example.net"),
+            ("Mirror.example.net:80", "Mirror.example.net"),
+            ("mirror.example.net:8080", "mirror.example.net:8080"),
+            ("mirror.example.net:443", "mirror.example.net:443"),
+            ("192.0.2.10:80", "192.0.2.10"),
+            ("192.0.2.10:8080", "192.0.2.10:8080"),
+            ("[2001:db8::10]:80", "[2001:db8::10]"),
+            ("[2001:db8::10]:8080", "[2001:db8::10]:8080"),
+        ] {
+            assert_eq!(own_host(&Authority::from_static(address)), expected);
+        }
+    }
+
+    #[test]
+    fn an_address_that_two_lists_write_otherwise_is_one_with_a_host_for_each() {
+        let lists = ["mirror.example.net:80", "Mirror.Example.net:80"];
+        let lists = lists.map(|address| [Authority::from_static(address)]);
+        let upstreams = Upstream::for_each(lists.iter().map(|list| &list[..]));
+        let [first, second] = [0, 1].map(|at| upstreams[at].up().next().unwrap());
+        assert!(Arc::ptr_eq(&first.address, &second.address));
+        assert_eq!(first.host, "mirror.example.net");
+        assert_eq!(second.host, "Mirror.Example.net");
     }
 
     #[test]

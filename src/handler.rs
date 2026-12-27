@@ -21,7 +21,7 @@ use tokio::time::Instant;
 
 use crate::{
     Clock,
-    config::Route,
+    config::{Route, UpstreamHost},
     fetch::{
         Answer, Destination, Fetched, Fetcher, NoResponse, NotStored, UpstreamBody, add_date,
         ask_for_no_encoding, has_unknown_coding,
@@ -161,7 +161,12 @@ impl Handler {
         if request.method().as_str() == "PURGE" {
             return self.purge(&host, &request, log).await;
         }
-        let to = Destination::new(&host, self.upstreams[at].clone(), self.routes[at].lifetime);
+        let route = &self.routes[at];
+        let host_for_all = match route.upstream_host {
+            UpstreamHost::Request => Some(host.as_str()),
+            UpstreamHost::Address => None,
+        };
+        let to = Destination::new(host_for_all, self.upstreams[at].clone(), route.lifetime);
         let decision =
             policy::decide_request(request.method(), &host, request.uri(), request.headers());
         let (response, member) = match decision {

@@ -36,7 +36,7 @@ use crate::{
         Times,
     },
     store::{CopyError, Head, Reader, Source, Store, Writer},
-    upstream::{Address, CONNECT_TIMEOUT, Upstream},
+    upstream::{CONNECT_TIMEOUT, Listed, Upstream},
 };
 
 /// How long an upstream has to send the head of its response, from when the
@@ -59,16 +59,18 @@ const CONDITIONS: [HeaderName; 6] = [
 /// Where a request goes, and what its route says of the response.
 #[derive(Clone)]
 pub struct Destination {
-    host: HeaderValue,
+    /// `None` where each address gets its own.
+    host: Option<HeaderValue>,
     upstream: Upstream,
     lifetime: Option<Duration>,
 }
 
 impl Destination {
-    /// `host` is what the upstream gets as `Host`. It has to be visible
-    /// ASCII. `lifetime` is how long a 200 is fresh that does not say so.
-    pub fn new(host: &str, upstream: Upstream, lifetime: Option<Duration>) -> Self {
-        let host = HeaderValue::from_str(host).expect("a host is visible ASCII");
+    /// `host` is what every address of the upstream gets as `Host`, or `None`
+    /// where each gets its own. It has to be visible ASCII. `lifetime` is how
+    /// long a 200 is fresh that does not say so.
+    pub fn new(host: Option<&str>, upstream: Upstream, lifetime: Option<Duration>) -> Self {
+        let host = host.map(|host| HeaderValue::from_str(host).expect("a host is visible ASCII"));
         Self {
             host,
             upstream,
@@ -621,8 +623,8 @@ impl Fetcher {
         revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
         let mut given = Err(NoResponse::NotOpened);
-        for address in to.upstream.up() {
-            let answer = self.send_to_one(&request, to, address, revalidated).await;
+        for listed in to.upstream.up() {
+            let answer = self.send_to_one(&request, to, listed, revalidated).await;
             let goes_on = match &answer {
                 Ok(answer) => policy::is_unavailable(answer.response.status()),
                 Err(why) => matches!(why, NoResponse::NotOpened | NoResponse::NotOpenedInTime),
@@ -644,18 +646,15 @@ impl Fetcher {
         &self,
         request: &Request<()>,
         to: &Destination,
-        address: &Arc<Address>,
+        listed: &Listed,
         revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
         let client = self.client_for(request.method());
         let first = request.clone().map(|()| None);
-        match self
-            .send_with(client, first, to, address, revalidated)
-            .await
-        {
+        match self.send_with(client, first, to, listed, revalidated).await {
             Err(NoResponse::Broken) => {
                 let second = request.clone().map(|()| None);
-                self.send_with(&self.unpooled, second, to, address, revalidated)
+                self.send_with(&self.unpooled, second, to, listed, revalidated)
                     .await
             }
             result => result,
@@ -676,9 +675,9 @@ impl Fetcher {
         if policy::is_repeatable(request.method(), request.headers()) {
             return self.send_repeatable(request.map(|_| ()), to, None).await;
         }
-        let address = to.upstream.up().next().ok_or(NoResponse::NotOpened)?;
+        let listed = to.upstream.up().next().ok_or(NoResponse::NotOpened)?;
         let client = self.client_for(request.method());
-        self.send_with(client, request.map(Some), to, address, None)
+        self.send_with(client, request.map(Some), to, listed, None)
             .await
     }
 
@@ -689,10 +688,14 @@ impl Fetcher {
         client: &Client<HttpConnector, RequestBody>,
         mut request: Request<Option<Incoming>>,
         to: &Destination,
-        address: &Arc<Address>,
+        Listed {
+            address,
+            host: own_host,
+        }: &Listed,
         revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
-        request.headers_mut().insert(header::HOST, to.host.clone());
+        let host = to.host.as_ref().unwrap_or(own_host).clone();
+        request.headers_mut().insert(header::HOST, host);
         *request.uri_mut() = upstream_uri(address.authority(), request.uri());
         *request.version_mut() = Version::HTTP_11;
         let is_chunked = request.headers().contains_key(header::TRANSFER_ENCODING);
@@ -1481,7 +1484,7 @@ mod tests {
         let key = Key::new("www.example.com", "/");
         let address = Authority::from_static("127.0.0.1:1");
         let upstream = Upstream::for_each([&[address][..]]).remove(0);
-        let to = Destination::new("www.example.com", upstream, None);
+        let to = Destination::new(None, upstream, None);
         let join = |object| fetcher.join(&key, object, &Request::new(()), &to);
 
         let times = over_at(now);
