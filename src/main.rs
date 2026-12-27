@@ -1,13 +1,16 @@
 use std::{
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
     time::SystemTime,
 };
 
 use clap::Parser;
-use forebay::{config::Config, server};
+use forebay::{
+    config::Config,
+    server::{self, Server},
+};
 use tokio::{
     runtime::Runtime,
     signal::unix::{SignalKind, signal},
@@ -39,7 +42,7 @@ fn main() -> ExitCode {
         .log_internal_errors(false)
         .init();
     let runtime = Runtime::new().expect("a runtime starts");
-    let result = runtime.block_on(run(options));
+    let result = runtime.block_on(run(&options.config));
     // A name that is still being looked up does not hold up the exit.
     runtime.shutdown_background();
     match result {
@@ -52,18 +55,30 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
+async fn run(path: &Path) -> io::Result<()> {
     let socket = server::socket_of_systemd()?;
-    let config = Config::load(&options.config)?;
+    // Before the file is read, so that no change of it is missed.
+    let mut hangup = signal(SignalKind::hangup())?;
+    let config = Config::load(path).map_err(io::Error::other)?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let server = server::start(config, socket, Arc::new(SystemTime::now)).await?;
-    tokio::select! {
-        _ = terminate.recv() => {}
-        _ = interrupt.recv() => {}
+    loop {
+        tokio::select! {
+            _ = terminate.recv() => break,
+            _ = interrupt.recv() => break,
+            _ = hangup.recv() => reload(&server, path),
+        }
     }
     server.shutdown().await;
     Ok(())
+}
+
+fn reload(server: &Server, path: &Path) {
+    match server.reload(path) {
+        Ok(()) => tracing::info!("took over {}", path.display()),
+        Err(error) => tracing::error!("the configuration stays as it was: {error}"),
+    }
 }
 
 #[cfg(test)]

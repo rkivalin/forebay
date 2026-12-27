@@ -1546,7 +1546,7 @@ mod tests {
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
         let key = Key::new("www.example.com", "/");
         let address = Authority::from_static("127.0.0.1:1");
-        let upstream = Upstream::for_each([&[address][..]]).remove(0);
+        let upstream = Upstream::for_each([&[address][..]], &[]).remove(0);
         let to = Destination::new(None, upstream, RouteTimes::default(), Timeouts::default());
         let join = |object| fetcher.join(&key, object, &Request::new(()), &to);
 

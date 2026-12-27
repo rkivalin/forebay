@@ -7,6 +7,7 @@ use std::{
     io,
     net::{self, SocketAddr},
     os::fd::{FromRawFd, OwnedFd, RawFd},
+    path::Path,
     process,
     sync::{
         Arc,
@@ -24,7 +25,13 @@ use tokio::{
     time::sleep,
 };
 
-use crate::{Clock, config::Config, handler::Handler, store::Store, token::Token};
+use crate::{
+    Clock,
+    config::{Cache, Config},
+    handler::Handler,
+    store::Store,
+    token::Token,
+};
 
 /// How long to leave the listener alone when it gives no connection, such as
 /// when the process has no file descriptor left.
@@ -72,8 +79,23 @@ fn has_socket(own: u32, pid: Option<OsString>, count: Option<OsString>) -> Resul
     }
 }
 
+fn load(path: &Path) -> io::Result<(Config, Option<Token>)> {
+    let config = Config::load(path).map_err(io::Error::other)?;
+    let purge_token = purge_token(&config)?;
+    Ok((config, purge_token))
+}
+
+fn purge_token(config: &Config) -> io::Result<Option<Token>> {
+    let purge = config.purge.as_ref();
+    purge
+        .map(|purge| Token::load(&purge.token_file))
+        .transpose()
+}
+
 /// A forebay that listens.
 pub struct Server {
+    /// What the configuration of the start says of the address and the cache.
+    of_start: (Option<SocketAddr>, Cache),
     address: SocketAddr,
     handler: Arc<Handler>,
     store: Store,
@@ -92,11 +114,9 @@ pub async fn start(
     clock: Clock,
 ) -> io::Result<Server> {
     let place = Place::new(config.listen, socket).map_err(io::Error::other)?;
-    let purge_token = config
-        .purge
-        .map(|purge| Token::load(&purge.token_file))
-        .transpose()?;
+    let purge_token = purge_token(&config)?;
     let now = clock();
+    let of_start = (config.listen, config.cache.clone());
     let cache = config.cache;
     let store = spawn_blocking(move || Store::open(&cache.dir, cache.size, now))
         .await
@@ -112,6 +132,7 @@ pub async fn start(
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(serve(listener, first, handler.clone(), stopped));
     Ok(Server {
+        of_start,
         address,
         handler,
         store,
@@ -200,6 +221,32 @@ impl Server {
     /// configuration asks for port 0.
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Reads the configuration file at `path` and the token of a purge again,
+    /// and answers every request that comes from then on by its routes and by
+    /// that token. What is in progress ends by the route that it began with, and
+    /// a request that joins a fetch from before gets the response of that.
+    ///
+    /// An error says why nothing has changed: forebay cannot use the file or
+    /// the token, or the file has another `listen` or `[cache]` than that of
+    /// the start.
+    pub fn reload(&self, path: &Path) -> io::Result<()> {
+        let (config, purge_token) = load(path)?;
+        let (listen, cache) = &self.of_start;
+        for (key, is_of_start) in [
+            ("listen", config.listen == *listen),
+            ("[cache]", config.cache == *cache),
+        ] {
+            if !is_of_start {
+                return Err(io::Error::other(format!(
+                    "{}: `{key}` is not that of the start, and only a restart changes it",
+                    path.display()
+                )));
+            }
+        }
+        self.handler.change(config.routes, purge_token);
+        Ok(())
     }
 
     /// How many fetches run. One runs until its object is in the store, or

@@ -30,8 +30,9 @@ from them, it says so, and the design holds.
   holds everything else, and the type of the clock.
 - `src/config.rs` reads the configuration file.
 - `src/server.rs` has the listener, on an address or on a socket that systemd
-  hands over, the connections of clients and the shutdown. A test starts
-  forebay with its `start`.
+  hands over, the connections of clients and the shutdown. It reads the
+  configuration of a forebay that runs again. A test starts forebay with its
+  `start`.
 - `src/route.rs` finds the route of a request.
 - `src/token.rs` reads the token of a purge from its file, and says whether a
   request has it.
@@ -57,11 +58,13 @@ from them, it says so, and the design holds.
 - `src/handler.rs` answers one request: from an object, fresh or stale, from
   a fetch, with a pass or with a refusal, gives the part of a body that it asks
   for, adds `Cache-Status` and logs it. It has a purge carried out for one who
-  has the token.
+  has the token. It holds the routes and the token, which a reload replaces.
 - `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is
   the origin that a test scripts, `client.rs` one connection of a client,
   and `main.rs` starts forebay between the two, with a clock that the test
   moves and a cache directory of its own.
+- `tests/program.rs` tests what only the program has: its command line, its
+  signals and its log. It is the one test binary that starts processes.
 - `examples/` has what a package of forebay installs: the systemd unit
   `forebay.service`, the unit `forebay.socket`, which holds the address for
   it where one enables that, and, for `systemd-sysusers`, the user that it

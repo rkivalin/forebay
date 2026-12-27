@@ -6,13 +6,14 @@ use std::{
     io,
     net::Ipv6Addr,
     pin::Pin,
+    sync::{PoisonError, RwLock},
     task::{Context, Poll, ready},
     time::SystemTime,
 };
 
 use http_body_util::Full;
 use hyper::{
-    Method, Request, Response, StatusCode,
+    HeaderMap, Method, Request, Response, StatusCode, Uri,
     body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint},
     header::{self, HeaderValue},
     http::uri::Authority,
@@ -102,13 +103,59 @@ pub struct Body {
     log: LogLine,
 }
 
-/// Answers requests.
-pub struct Handler {
+/// What the configuration says of a request.
+struct Rules {
     routes: Vec<Route>,
     /// That of each route, in the order of the routes.
     upstreams: Vec<Upstream>,
     /// Without it nothing can be purged.
     purge_token: Option<Token>,
+}
+
+impl Rules {
+    /// An address that `known` has too is that one.
+    fn new(routes: Vec<Route>, purge_token: Option<Token>, known: &[Upstream]) -> Self {
+        let lists = routes.iter().map(|route| &route.upstream[..]);
+        Self {
+            upstreams: Upstream::for_each(lists, known),
+            routes,
+            purge_token,
+        }
+    }
+
+    /// Where a request for `host` and `uri` goes, or `None` when no route takes
+    /// it.
+    fn destination(&self, host: &str, uri: &Uri) -> Option<Destination> {
+        let at = route::find(&self.routes, host, uri)?;
+        let route = &self.routes[at];
+        let host_for_all = match route.upstream_host {
+            UpstreamHost::Request => Some(host),
+            UpstreamHost::Address => None,
+        };
+        let times = RouteTimes {
+            lifetime: route.lifetime,
+            stale_while_revalidate: route.stale_while_revalidate,
+            stale_if_error: route.stale_if_error,
+        };
+        let timeouts = Timeouts {
+            head: route.head_timeout,
+            body: route.body_timeout,
+            late_after: route.late_after,
+        };
+        let upstream = self.upstreams[at].clone();
+        Some(Destination::new(host_for_all, upstream, times, timeouts))
+    }
+
+    /// Whether a request with these headers may purge.
+    fn check_purge(&self, headers: &HeaderMap) -> Result<(), OwnResponse> {
+        let token = self.purge_token.as_ref().ok_or(NO_PURGE)?;
+        token.is_in(headers).then_some(()).ok_or(WRONG_TOKEN)
+    }
+}
+
+/// Answers requests.
+pub struct Handler {
+    rules: RwLock<Rules>,
     store: Store,
     clock: Clock,
     fetcher: Fetcher,
@@ -117,13 +164,20 @@ pub struct Handler {
 impl Handler {
     pub fn new(routes: Vec<Route>, purge_token: Option<Token>, store: Store, clock: Clock) -> Self {
         Self {
-            upstreams: Upstream::for_each(routes.iter().map(|route| &route.upstream[..])),
-            routes,
-            purge_token,
+            rules: RwLock::new(Rules::new(routes, purge_token, &[])),
             fetcher: Fetcher::new(store.clone(), clock.clone()),
             store,
             clock,
         }
+    }
+
+    /// Answers every request that comes from here on by these routes and this
+    /// token. What is in progress ends by the route that it began with, and a
+    /// request that joins a fetch from before gets the response of that. An
+    /// address that was there before keeps what is known of it.
+    pub fn change(&self, routes: Vec<Route>, purge_token: Option<Token>) {
+        let mut rules = self.rules.write().unwrap_or_else(PoisonError::into_inner);
+        *rules = Rules::new(routes, purge_token, &rules.upstreams);
     }
 
     pub fn running_fetches(&self) -> usize {
@@ -157,26 +211,18 @@ impl Handler {
         log: &mut LogLine,
     ) -> Result<Response<Content>, OwnResponse> {
         let host = host(&request)?.to_owned();
-        let at = route::find(&self.routes, &host, request.uri()).ok_or(NO_ROUTE)?;
-        if request.method().as_str() == "PURGE" {
-            return self.purge(&host, &request, log).await;
+        let is_purge = request.method().as_str() == "PURGE";
+        let to = {
+            let rules = self.rules.read().unwrap_or_else(PoisonError::into_inner);
+            let to = rules.destination(&host, request.uri()).ok_or(NO_ROUTE)?;
+            if is_purge {
+                rules.check_purge(request.headers())?;
+            }
+            to
+        };
+        if is_purge {
+            return self.purge(&host, request.uri(), log).await;
         }
-        let route = &self.routes[at];
-        let host_for_all = match route.upstream_host {
-            UpstreamHost::Request => Some(host.as_str()),
-            UpstreamHost::Address => None,
-        };
-        let times = RouteTimes {
-            lifetime: route.lifetime,
-            stale_while_revalidate: route.stale_while_revalidate,
-            stale_if_error: route.stale_if_error,
-        };
-        let timeouts = Timeouts {
-            head: route.head_timeout,
-            body: route.body_timeout,
-            late_after: route.late_after,
-        };
-        let to = Destination::new(host_for_all, self.upstreams[at].clone(), times, timeouts);
         let decision =
             policy::decide_request(request.method(), &host, request.uri(), request.headers());
         let (response, member) = match decision {
@@ -191,19 +237,15 @@ impl Handler {
         Ok(with_cache_status(response, member))
     }
 
-    /// Purges the object that a GET for the same `host`, path and query is
-    /// answered from, if the request has the token.
+    /// Purges the object that a GET for `host` and the path and the query of
+    /// `uri` is answered from.
     async fn purge(
         &self,
         host: &str,
-        request: &Request<Incoming>,
+        uri: &Uri,
         log: &mut LogLine,
     ) -> Result<Response<Content>, OwnResponse> {
-        let token = self.purge_token.as_ref().ok_or(NO_PURGE)?;
-        if !token.is_in(request.headers()) {
-            return Err(WRONG_TOKEN);
-        }
-        let key = Key::of_request(host, request.uri());
+        let key = Key::of_request(host, uri);
         self.fetcher.purge(&key).await.map_err(|_| NOT_PURGED)?;
         log.cache = Some("purged");
         let mut response = Response::new(Content::Own(Full::default()));

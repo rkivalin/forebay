@@ -17,6 +17,7 @@ mod origin;
 mod pass;
 mod purge;
 mod range;
+mod reload;
 mod revalidation;
 mod shutdown;
 mod socket;
@@ -50,7 +51,7 @@ use hyper::{
     body::{Bytes, Incoming},
     header::{AUTHORIZATION, CACHE_CONTROL, HOST, HeaderName},
 };
-use tempfile::TempDir;
+use tempfile::{NamedTempFile, TempDir};
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
     sync::oneshot,
@@ -334,6 +335,21 @@ impl Forebay {
         start_in(self.dir, self.clock, routes).await
     }
 
+    /// Has it read a file again that has `routes` and is that of the start
+    /// otherwise.
+    fn reload(&self, routes: &str) {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let config = config(listen, self.dir.path(), "20MB", routes);
+        self.reload_file(&config).unwrap();
+    }
+
+    /// Has it read a file again that holds `text`.
+    fn reload_file(&self, text: &str) -> io::Result<()> {
+        let file = NamedTempFile::new().unwrap();
+        fs::write(&file, text).unwrap();
+        self.server.reload(file.path())
+    }
+
     /// Returns when forebay has looked at every request that was sent before.
     async fn has_seen_all(&self) {
         // It takes them in their order, and answers this one by itself.
@@ -383,6 +399,17 @@ async fn start_in(dir: TempDir, clock: TestClock, routes: &str) -> Forebay {
     Forebay { server, clock, dir }
 }
 
+/// The text of a configuration.
+fn config(listen: SocketAddr, dir: &Path, size: &str, routes: &str) -> String {
+    format!(
+        r#"
+        listen = "{listen}"
+        cache = {{ dir = {dir:?}, size = "{size}" }}
+        {routes}
+        "#
+    )
+}
+
 async fn try_start(
     listen: SocketAddr,
     dir: &Path,
@@ -399,15 +426,7 @@ async fn try_start_with_size(
     size: &str,
     routes: &str,
 ) -> io::Result<Server> {
-    let config: Config = format!(
-        r#"
-        listen = "{listen}"
-        cache = {{ dir = {dir:?}, size = "{size}" }}
-        {routes}
-        "#
-    )
-    .parse()
-    .unwrap();
+    let config: Config = config(listen, dir, size, routes).parse().unwrap();
     log::collect();
     let clock = clock.clone();
     server::start(config, None, Arc::new(move || clock.now())).await

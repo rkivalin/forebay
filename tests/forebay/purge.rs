@@ -38,7 +38,7 @@ async fn start_with_token(upstream: SocketAddr) -> Forebay {
 
 /// A PURGE for `uri` at `www.example.com` with these lines of
 /// `Authorization`.
-fn purge_with(uri: &str, lines: &[&'static str]) -> Request<Body> {
+pub fn purge_with(uri: &str, lines: &[&'static str]) -> Request<Body> {
     let mut request = get(uri);
     *request.method_mut() = Method::from_bytes(b"PURGE").unwrap();
     for line in lines {

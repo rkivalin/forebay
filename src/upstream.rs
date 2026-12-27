@@ -48,9 +48,17 @@ pub struct Listed {
 
 impl Upstream {
     /// An upstream for each of `lists`, with its addresses in their order. An
-    /// address is the same one in each list that names it. All are up.
-    pub fn for_each<'a>(lists: impl IntoIterator<Item = &'a [Authority]>) -> Vec<Self> {
-        let mut known = HashMap::new();
+    /// address is the same one in each list that names it, and the one that
+    /// `known` has, if one of those does. Any other is up.
+    pub fn for_each<'a>(
+        lists: impl IntoIterator<Item = &'a [Authority]>,
+        known: &[Self],
+    ) -> Vec<Self> {
+        let mut known: HashMap<_, _> = known
+            .iter()
+            .flat_map(|upstream| upstream.0.iter())
+            .map(|listed| (listed.address.authority.clone(), listed.address.clone()))
+            .collect();
         let mut address = |authority: &Authority| {
             let address = known
                 .entry(authority.clone())
@@ -208,7 +216,7 @@ mod tests {
     fn an_address_that_two_lists_write_otherwise_is_one_with_a_host_for_each() {
         let lists = ["mirror.example.net:80", "Mirror.Example.net:80"];
         let lists = lists.map(|address| [Authority::from_static(address)]);
-        let upstreams = Upstream::for_each(lists.iter().map(|list| &list[..]));
+        let upstreams = Upstream::for_each(lists.iter().map(|list| &list[..]), &[]);
         let [first, second] = [0, 1].map(|at| upstreams[at].up().next().unwrap());
         assert!(Arc::ptr_eq(&first.address, &second.address));
         assert_eq!(first.host, "mirror.example.net");
