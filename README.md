@@ -5,7 +5,7 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype and **not ready for use**. It has the five milestones of
+It is a prototype and **not ready for use**. It has the six milestones of
 [doc/design.md](doc/design.md):
 
 - It stores the response to a GET where the headers of the origin allow it
@@ -35,6 +35,15 @@ It is a prototype and **not ready for use**. It has the five milestones of
   being written does not count, so the disk needs some room above `size`.
 - An upstream may have more than one address, and another answers when the
   first is down.
+- A route may have a `lifetime`, for how long a 200 is fresh that does not say
+  so itself. With `"0s"` such a response is stored if it has an `ETag` or a
+  `Last-Modified`, and every request for it asks the origin whether it still
+  stands. A changed `lifetime` holds for what is stored or refreshed after it.
+- A route may take only the paths that end with a `suffix`, so that the files
+  of a host that never change have another `lifetime` than the rest.
+- With `upstream_host = "address"` each address of an upstream gets its own
+  host as `Host`, with the port unless that is 80, and not that of the
+  request. It is for servers of others, each known by a name of its own.
 - A `PURGE` with a token removes an object ([below](#purge)).
 - A `Cache-Status` header (RFC 9211) in each response of an origin and a
   field in the log say what the cache did.
@@ -65,6 +74,19 @@ upstream = ["192.0.2.10:8080", "192.0.2.20:8080"]
 host = "files.example.com"
 path = "/pub/"
 upstream = "192.0.2.11:8080"
+
+[[route]]
+host = "mirror.example.com"
+suffix = [".tar.zst", ".tar.zst.sig"]
+upstream = ["mirror.example.net:80", "mirror.example.org:80"]
+upstream_host = "address"
+lifetime = "365d"
+
+[[route]]
+host = "mirror.example.com"
+upstream = ["mirror.example.net:80", "mirror.example.org:80"]
+upstream_host = "address"
+lifetime = "0s"
 ```
 
 forebay makes the directory if there is none, and writes a file
