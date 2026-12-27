@@ -1530,13 +1530,16 @@ mod tests {
             assert_eq!(reader.written(), written);
             assert_waits(&mut reader).await;
         }
-        for (text, expected) in [("wo", "wo"), ("three", "th")] {
+        for text in ["wo", "th"] {
             let (got, written) = tokio::join!(part(&mut reader), writer.write(text.into()));
             written.unwrap();
-            assert_eq!(got.unwrap(), expected);
+            assert_eq!(got.unwrap(), text);
         }
+        // It waits for nothing after the part, and what becomes of the writer
+        // does not matter.
+        assert_eq!(part(&mut reader).await, None);
+        writer.write("ree".into()).await.unwrap();
         assert_eq!(reader.written(), 11);
-        // The writer goes on, and what becomes of it does not matter.
         assert_eq!(part(&mut reader).await, None);
         assert_eq!(reader.body_length(), None);
         let source = writer.source();
