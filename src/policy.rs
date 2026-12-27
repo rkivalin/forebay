@@ -87,6 +87,10 @@ const KEEP_FOR_REVALIDATION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// served in place of an error.
 const PAUSE_AFTER_FAILURE: Duration = Duration::from_secs(10);
 
+/// How far beyond what a file has a part of its body may begin for a client to
+/// wait for it there: 8 MB.
+const NEAR: u64 = 8_000_000;
+
 /// What a request must share with an object to be answered by it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key(String);
@@ -577,6 +581,155 @@ pub fn not_modified_headers(object: &HeaderMap) -> HeaderMap {
     headers
 }
 
+/// The part of a body that a request asks for, before the length of the body is
+/// known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskedPart {
+    /// It begins at the byte `first`, and ends with the byte `last`, or with
+    /// the body.
+    From { first: u64, last: Option<u64> },
+    /// So many bytes at the end of the body.
+    End(u64),
+}
+
+impl AskedPart {
+    /// Whether it is known without the length of the body to begin near its
+    /// start, as [`is_near`] has it for a file that has nothing yet.
+    pub fn is_near_the_start(self) -> bool {
+        matches!(self, Self::From { first, .. } if is_near(first, 0))
+    }
+}
+
+/// A part of a body, which has at least one byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    /// The position of its first byte.
+    pub first: u64,
+    /// The position of its last byte, which the body has.
+    pub last: u64,
+}
+
+impl Part {
+    /// How many bytes it has.
+    pub fn length(self) -> u64 {
+        self.last - self.first + 1
+    }
+}
+
+/// How much of a body answers a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartDecision {
+    /// All of it.
+    Whole,
+    /// This part of it, with a 206. `length` is that of the whole body.
+    Part { part: Part, length: u64 },
+    /// Nothing, with a 416: no byte of the body is in the part that the
+    /// request asks for. `length` is that of the whole body.
+    Outside { length: u64 },
+}
+
+/// The part of the body that a request asks for with `Range`, or `None` when
+/// it gets the whole: it is not a GET, or its `Range` is not one range of
+/// bytes.
+pub fn asked_part(method: &Method, headers: &HeaderMap) -> Option<AskedPart> {
+    if method != Method::GET {
+        return None;
+    }
+    let range = only_line(headers, header::RANGE)?;
+    let equals = range.iter().position(|&b| b == b'=')?;
+    let (unit, range) = (&range[..equals], &range[equals + 1..]);
+    if !unit.eq_ignore_ascii_case(b"bytes") {
+        return None;
+    }
+    let dash = range.iter().position(|&b| b == b'-')?;
+    match (&range[..dash], &range[dash + 1..]) {
+        (b"", count) => Some(AskedPart::End(number(count)?)),
+        (first, b"") => Some(AskedPart::From {
+            first: number(first)?,
+            last: None,
+        }),
+        (first, last) => {
+            let (first, last) = (number(first)?, number(last)?);
+            (first <= last).then_some(AskedPart::From {
+                first,
+                last: Some(last),
+            })
+        }
+    }
+}
+
+/// Says how much of the body of a response answers a request. Only a 200 is
+/// given in parts. `status` and `response` are the status and the headers of
+/// the response, and `length` is the length of its body, or `None` when it is
+/// not known.
+///
+/// It doesn't look at the conditions that [`is_not_modified`] is for, which go
+/// before it.
+pub fn decide_part(
+    method: &Method,
+    request: &HeaderMap,
+    status: StatusCode,
+    response: &HeaderMap,
+    length: Option<u64>,
+) -> PartDecision {
+    let asked = asked_part(method, request)
+        .filter(|_| status == StatusCode::OK && if_range_holds(request, response));
+    let (Some(asked), Some(length @ 1..)) = (asked, length) else {
+        return PartDecision::Whole;
+    };
+    let end = length - 1;
+    let (first, last) = match asked {
+        AskedPart::From { first, last } => (first, last.map_or(end, |last| last.min(end))),
+        AskedPart::End(count) => (length.saturating_sub(count), end),
+    };
+    if first > end {
+        return PartDecision::Outside { length };
+    }
+    let part = Part { first, last };
+    PartDecision::Part { part, length }
+}
+
+/// Whether a client waits for a part of a body that begins at the byte `first`
+/// where a file has the first `written` bytes. Otherwise the upstream is asked
+/// for the part.
+pub fn is_near(first: u64, written: u64) -> bool {
+    first <= written.saturating_add(NEAR)
+}
+
+/// Whether the part that a request asks for is one of the response with these
+/// headers, by the `If-Range` of the request. It is without one.
+fn if_range_holds(request: &HeaderMap, response: &HeaderMap) -> bool {
+    if !request.contains_key(header::IF_RANGE) {
+        return true;
+    }
+    let Some(validator) = only_line(request, header::IF_RANGE) else {
+        return false;
+    };
+    if is_strong_tag(validator) {
+        return response
+            .get(header::ETAG)
+            .is_some_and(|etag| etag == validator);
+    }
+    let (Some(asked), Some(modified), Some(date)) = (
+        http_date(request, header::IF_RANGE),
+        http_date(response, header::LAST_MODIFIED),
+        http_date(response, header::DATE),
+    ) else {
+        return false;
+    };
+    asked == modified && since(modified, date) >= Duration::from_secs(1)
+}
+
+/// The value of a header that has one line, or `None` when it has none or
+/// more.
+fn only_line(headers: &HeaderMap, name: HeaderName) -> Option<&[u8]> {
+    let mut lines = headers.get_all(name).iter();
+    match (lines.next(), lines.next()) {
+        (Some(line), None) => Some(line.as_bytes()),
+        _ => None,
+    }
+}
+
 /// The entity tags of a header that is a list of them, from all its lines. A
 /// comma in quotes ends none.
 fn entity_tags(headers: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &[u8]> {
@@ -597,6 +750,14 @@ fn entity_tags(headers: &HeaderMap, name: HeaderName) -> impl Iterator<Item = &[
 /// What the weak comparison of RFC 9110 §8.8.3.2 compares of an entity tag.
 fn without_weakness(tag: &[u8]) -> &[u8] {
     tag.strip_prefix(b"W/").unwrap_or(tag)
+}
+
+/// Whether `value` is one entity tag that is not weak.
+fn is_strong_tag(value: &[u8]) -> bool {
+    let quoted = value
+        .strip_prefix(b"\"")
+        .and_then(|value| value.strip_suffix(b"\""));
+    quoted.is_some_and(|tag| !tag.contains(&b'"'))
 }
 
 /// Whether an entity tag is weak.
@@ -802,6 +963,19 @@ fn seconds(digits: &[u8]) -> Duration {
         (number * 10 + u64::from(digit - b'0')).min(MAX_SECONDS)
     });
     Duration::from_secs(number)
+}
+
+/// The number that `digits` is, or `None` when it is empty or has anything but
+/// digits. One that is too large counts as the largest.
+fn number(digits: &[u8]) -> Option<u64> {
+    let is_number = !digits.is_empty() && digits.iter().all(u8::is_ascii_digit);
+    is_number.then(|| {
+        digits.iter().fold(0, |number: u64, digit| {
+            number
+                .saturating_mul(10)
+                .saturating_add(u64::from(digit - b'0'))
+        })
+    })
 }
 
 /// The date that a header holds, in any case, or `None` when it holds none.
@@ -1787,6 +1961,252 @@ mod tests {
         let object = headers(&[&kept[..], &others].concat());
         assert_eq!(not_modified_headers(&object), headers(&kept));
         assert_eq!(not_modified_headers(&headers(&others)), HeaderMap::new());
+    }
+
+    #[test]
+    fn a_get_with_one_range_of_bytes_asks_for_a_part() {
+        const MOST: u64 = u64::MAX;
+        let from = |first, last| Some(AskedPart::From { first, last });
+        let end = |count| Some(AskedPart::End(count));
+        let cases: &[(&[&str], Option<AskedPart>)] = &[
+            (&[], None),
+            (&["range: bytes=0-4"], from(0, Some(4))),
+            (&["range: bytes=4-4"], from(4, Some(4))),
+            (&["range: bytes=007-010"], from(7, Some(10))),
+            (&["range: bytes=5-"], from(5, None)),
+            (&["range: bytes=-5"], end(5)),
+            (&["range: bytes=-0"], end(0)),
+            (&["range: BYTES=0-4"], from(0, Some(4))),
+            (
+                &["range: bytes=0-18446744073709551615"],
+                from(0, Some(MOST)),
+            ),
+            (
+                &["range: bytes=18446744073709551616-99999999999999999999999"],
+                from(MOST, Some(MOST)),
+            ),
+            (&["range: bytes=18446744073709551616-"], from(MOST, None)),
+            (&["range: bytes=-18446744073709551616"], end(MOST)),
+            (&["range:"], None),
+            (&["range: bytes"], None),
+            (&["range: bytes="], None),
+            (&["range: bytes=-"], None),
+            (&["range: bytes=5"], None),
+            (&["range: bytes=5-4"], None),
+            (&["range: bytes=0-4,6-7"], None),
+            (&["range: bytes=0-4, -1"], None),
+            (&["range: bytes=0-4,"], None),
+            (&["range: bytes=,0-4"], None),
+            (&["range: bytes=0-4", "range: bytes=0-4"], None),
+            (&["range: bytes=0-4", "range:"], None),
+            (&["range: lines=0-4"], None),
+            (&["range: =0-4"], None),
+            (&["range: 0-4"], None),
+            (&["range: bytes= 0-4"], None),
+            (&["range: bytes =0-4"], None),
+            (&["range: bytes=0 -4"], None),
+            (&["range: bytes=0- 4"], None),
+            (&["range: bytes=--4"], None),
+            (&["range: bytes=0-4-5"], None),
+            (&["range: bytes=+0-4"], None),
+            (&["range: bytes=0x0-4"], None),
+            (&["range: bytes=a-"], None),
+            (&["range: bytes=0-é"], None),
+        ];
+        for &(lines, expected) in cases {
+            let found = asked_part(&Method::GET, &headers(lines));
+            assert_eq!(found, expected, "{lines:?}");
+            for method in [Method::HEAD, Method::POST] {
+                let found = asked_part(&method, &headers(lines));
+                assert_eq!(found, None, "{method} {lines:?}");
+            }
+        }
+    }
+
+    /// How much of a body of `length` answers a GET with this `Range`.
+    fn part_of(range: &'static str, length: Option<u64>) -> PartDecision {
+        let request = HeaderMap::from_iter([(header::RANGE, HeaderValue::from_static(range))]);
+        let response = HeaderMap::new();
+        decide_part(&Method::GET, &request, StatusCode::OK, &response, length)
+    }
+
+    #[test]
+    fn the_length_of_the_body_says_which_part_of_it_is_asked_for() {
+        const MOST: u64 = u64::MAX;
+        for (range, length, first, last) in [
+            ("bytes=0-4", 9, 0, 4),
+            ("bytes=0-0", 1, 0, 0),
+            ("bytes=2-8", 9, 2, 8),
+            ("bytes=2-9", 9, 2, 8),
+            ("bytes=8-100", 9, 8, 8),
+            ("bytes=0-18446744073709551616", 9, 0, 8),
+            ("bytes=0-", 9, 0, 8),
+            ("bytes=8-", 9, 8, 8),
+            ("bytes=-1", 9, 8, 8),
+            ("bytes=-9", 9, 0, 8),
+            ("bytes=-10", 9, 0, 8),
+            ("bytes=-18446744073709551616", 9, 0, 8),
+            ("bytes=0-", MOST, 0, MOST - 1),
+        ] {
+            let part = Part { first, last };
+            let expected = PartDecision::Part { part, length };
+            assert_eq!(part_of(range, Some(length)), expected, "{range} {length}");
+            assert_eq!(part.length(), last - first + 1);
+        }
+        for (range, length) in [
+            ("bytes=9-", 9),
+            ("bytes=9-9", 9),
+            ("bytes=10-20", 9),
+            ("bytes=-0", 9),
+            ("bytes=18446744073709551616-", 9),
+            ("bytes=18446744073709551616-", MOST),
+        ] {
+            let expected = PartDecision::Outside { length };
+            assert_eq!(part_of(range, Some(length)), expected, "{range} {length}");
+        }
+        for (range, length) in [
+            // An empty body has no part and is not outside of one either.
+            ("bytes=0-", Some(0)),
+            ("bytes=5-", Some(0)),
+            ("bytes=-0", Some(0)),
+            ("bytes=-5", Some(0)),
+            ("bytes=0-4", None),
+            ("bytes=-0", None),
+            ("bytes=0-1,3-4", Some(9)),
+            ("lines=0-4", Some(9)),
+        ] {
+            let found = part_of(range, length);
+            assert_eq!(found, PartDecision::Whole, "{range} {length:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_get_that_is_answered_with_a_200_gets_a_part() {
+        let request = headers(&["range: bytes=0-4"]);
+        let none = HeaderMap::new();
+        let decide = |method, status| {
+            let status = StatusCode::from_u16(status).unwrap();
+            decide_part(&method, &request, status, &none, Some(9))
+        };
+        assert_ne!(decide(Method::GET, 200), PartDecision::Whole);
+        assert_eq!(decide(Method::HEAD, 200), PartDecision::Whole);
+        for status in [203, 206, 301, 308, 404, 410, 500] {
+            let found = decide(Method::GET, status);
+            assert_eq!(found, PartDecision::Whole, "{status}");
+        }
+    }
+
+    #[test]
+    fn an_if_range_has_the_validator_of_the_response_by_the_strong_comparison() {
+        let modified = "last-modified: Tue, 14 Nov 2023 22:13:20 GMT";
+        let same = "date: Tue, 14 Nov 2023 22:13:20 GMT";
+        let later = "date: Tue, 14 Nov 2023 22:13:21 GMT";
+        let earlier = "date: Tue, 14 Nov 2023 22:13:19 GMT";
+        let if_modified = "if-range: Tue, 14 Nov 2023 22:13:20 GMT";
+        let strong: &[&str] = &["etag: \"a\"", modified, later];
+        let cases: &[(&[&str], &[&str], bool)] = &[
+            (strong, &[], true),
+            (&[], &[], true),
+            (strong, &["if-range: \"a\""], true),
+            (strong, &["if-range: \"b\""], false),
+            (strong, &["if-range: \"A\""], false),
+            (strong, &["if-range: W/\"a\""], false),
+            (strong, &["if-range: a"], false),
+            (strong, &["if-range:"], false),
+            (strong, &["if-range: *"], false),
+            (strong, &["if-range: \"a\", \"b\""], false),
+            (strong, &["if-range: \"a\"", "if-range: \"a\""], false),
+            (strong, &["if-range: \"a\"", if_modified], false),
+            (&["etag: W/\"a\""], &["if-range: \"a\""], false),
+            (&["etag: W/\"a\""], &["if-range: W/\"a\""], false),
+            (&["etag: a"], &["if-range: a"], false),
+            (&["etag: \""], &["if-range: \""], false),
+            (&["etag: \"\""], &["if-range: \"\""], true),
+            (&["etag: \"a\", \"b\""], &["if-range: \"a\", \"b\""], false),
+            (&[], &["if-range: \"a\""], false),
+            (&[modified, later], &["if-range: \"a\""], false),
+            (strong, &[if_modified], true),
+            (&[modified, later], &[if_modified], true),
+            (
+                &[modified, later],
+                &["if-range: Tuesday, 14-Nov-23 22:13:20 GMT"],
+                true,
+            ),
+            (&[modified, same], &[if_modified], false),
+            (&[modified, earlier], &[if_modified], false),
+            (&[modified], &[if_modified], false),
+            (&[modified, "date: x"], &[if_modified], false),
+            (&[later], &[if_modified], false),
+            (&["last-modified: x", later], &["if-range: x"], false),
+            (&[later], &["if-range: x"], false),
+            (
+                &[modified, later],
+                &["if-range: Tue, 14 Nov 2023 22:13:19 GMT"],
+                false,
+            ),
+            (
+                &[modified, "date: Tue, 14 Nov 2023 22:13:30 GMT"],
+                &["if-range: Tue, 14 Nov 2023 22:13:21 GMT"],
+                false,
+            ),
+            (&[modified, later], &[if_modified, if_modified], false),
+        ];
+        for &(response, condition, holds) in cases {
+            let request = [&["range: bytes=0-4"], condition].concat();
+            let found = decide_part(
+                &Method::GET,
+                &headers(&request),
+                StatusCode::OK,
+                &headers(response),
+                Some(9),
+            );
+            let is_part = found != PartDecision::Whole;
+            assert_eq!(is_part, holds, "{response:?} {condition:?}");
+            // It goes before the 416.
+            let request = [&["range: bytes=9-"], condition].concat();
+            let found = decide_part(
+                &Method::GET,
+                &headers(&request),
+                StatusCode::OK,
+                &headers(response),
+                Some(9),
+            );
+            let is_outside = found == PartDecision::Outside { length: 9 };
+            assert_eq!(is_outside, holds, "{response:?} {condition:?}");
+        }
+    }
+
+    #[test]
+    fn a_part_is_near_when_it_begins_within_8_mb_of_what_is_written() {
+        const MOST: u64 = u64::MAX;
+        for (first, written, expected) in [
+            (0, 0, true),
+            (8_000_000, 0, true),
+            (8_000_001, 0, false),
+            (0, 100, true),
+            (8_000_100, 100, true),
+            (8_000_101, 100, false),
+            (MOST, 0, false),
+            (MOST, MOST - 8_000_000, true),
+            (MOST, MOST - 8_000_001, false),
+            (MOST, MOST, true),
+        ] {
+            assert_eq!(is_near(first, written), expected, "{first} {written}");
+        }
+        for (range, expected) in [
+            ("bytes=0-", true),
+            ("bytes=8000000-", true),
+            ("bytes=8000000-8000004", true),
+            ("bytes=0-9000000", true),
+            ("bytes=8000001-", false),
+            ("bytes=8000001-8000004", false),
+            ("bytes=-1", false),
+            ("bytes=-0", false),
+        ] {
+            let request = HeaderMap::from_iter([(header::RANGE, HeaderValue::from_static(range))]);
+            let asked = asked_part(&Method::GET, &request).unwrap();
+            assert_eq!(asked.is_near_the_start(), expected, "{range}");
+        }
     }
 
     #[test]
