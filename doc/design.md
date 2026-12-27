@@ -19,7 +19,8 @@ Everything else is, and a change to it is made here first.
   upgrade that keeps the format of its files.
 - The origin's headers decide what is stored and for how long, by RFC 9111
   and RFC 5861. A configuration that names a listener, a directory with
-  its size and an upstream is complete.
+  its size and an upstream is complete. A route may give a lifetime only
+  where the origin gives none.
 - A client does not wait for the origin where the headers allow a stored
   response, a stale one included, and an origin that fails does not take
   away what the cache may still serve.
@@ -37,8 +38,8 @@ reaches.
   has one **address** or several: servers that give the same answers.
 - An **object** is a stored response. Its **key** is what a request must
   share with it to be answered by it.
-- An object is **fresh** until a time that its headers give, and **stale**
-  after it.
+- An object is **fresh** until a time that its headers give, or its route
+  where they give none, and **stale** after it.
 - A **validator** is the `ETag` or `Last-Modified` of an object. A
   **revalidation** asks the upstream whether the object still stands, and
   a 304 says that it does.
@@ -84,7 +85,8 @@ stored, when it was born and the four times of §6. The rest say what an
 object is at a given time, whether a client's conditions match it, which
 part of it a request asks for and whether a file is near enough to that
 part, and what a response means to a fetch. A setting or a script changes
-a decision and never the code that acts on it.
+a decision and never the code that acts on it. The first such setting is
+the `lifetime` of a route (§4), which the decision on a response takes.
 
 The time comes from a clock that is handed in. A test moves it by a month
 without waiting.
@@ -113,12 +115,28 @@ upstream = ["192.0.2.10:8080", "192.0.2.20:8080"]
 host = "files.example.com"
 path = "/pub/"
 upstream = "192.0.2.11:8080"
+
+[[route]]
+host = "mirror.example.com"
+suffix = [".tar.zst", ".tar.zst.sig"]
+upstream = ["mirror.example.net:80", "mirror.example.org:80"]
+upstream_host = "address"
+lifetime = "365d"
+
+[[route]]
+host = "mirror.example.com"
+upstream = ["mirror.example.net:80", "mirror.example.org:80"]
+upstream_host = "address"
+lifetime = "0s"
 ```
 
 - A route matches on `host`, compared whole, without a port and without
-  regard to case, on `path` as a prefix, or on both. A route with neither
-  takes every request. The first route in the file that matches takes the
-  request, and a request that no route takes gets a 404.
+  regard to case, on `path` as a prefix, on `suffix` as an end, or on any
+  of them together. `suffix` is one text or a list of them, and the path
+  must end with one. `path` and `suffix` are compared with the path as it
+  came, with regard to case and without the query. A route with none of
+  the three takes every request. The first route in the file that matches
+  takes the request, and a request that no route takes gets a 404.
 - An upstream is one address or a list of them. An address is a name or
   an IP address with a port, spoken to in plain HTTP/1.1 over connections
   that are kept and reused. A name is resolved when a connection is made. A
@@ -127,6 +145,19 @@ upstream = "192.0.2.11:8080"
 - A request goes to the first address of the list that is up, and §7 says
   when it goes on to the next one and when an address is down. An empty
   list is refused, and so is one that names an address twice.
+- The upstream gets the host of the request as `Host`. With
+  `upstream_host = "address"` each address gets its own instead: its name
+  as the route writes it, or its IP address, with the port unless that is
+  80. It is for addresses that are servers of others, each known by a name
+  of its own. The default is `"request"`. The key (§5) has the host of the
+  request in both cases, so an object is the same one whichever address
+  gave it.
+- `lifetime` is how long a 200 of the route is fresh when it does not say
+  so itself (§6): a whole number of seconds, minutes, hours or days, as in
+  `"90s"`, `"15m"`, `"12h"` and `"365d"`. With `"0s"` such a response is
+  stored only if it has a validator, and every request for it has the
+  upstream asked whether it still stands. Without `lifetime` it is not
+  stored.
 - A connection to the upstream has 5 seconds to open, the head of a
   response 60 seconds to arrive, counted from when the body of the
   request last moved, and a body may stand still for 60 seconds. These
@@ -152,7 +183,8 @@ upstream = "192.0.2.11:8080"
    a path nor a URI, and when it does not name its host: it has no
    `Host`, in HTTP/1.0 too, more than one, or one that is not a host
    with an optional port. Where the target is a URI, its host is the
-   host of the request, and the upstream gets it as `Host`.
+   host of the request, and the upstream gets it as `Host`, unless the
+   route gives each address its own (§4).
 2. The route is found.
 3. A `PURGE` is handled by §9.
 4. The request is passed when its method is not GET or HEAD, when it has
@@ -230,9 +262,10 @@ and forebay answers no 412 of its own.
 In both directions forebay removes the headers of the connection:
 `Connection` and what it names, `Keep-Alive`, `TE`, `Trailer`,
 `Transfer-Encoding`, `Upgrade`, `Proxy-Connection`, `Proxy-Authenticate`
-and `Proxy-Authorization`. So it carries no WebSocket. `Host` stays,
-whatever `Connection` names. Every other header of the front proxy goes
-to the upstream as it came, `X-Forwarded-For` among them.
+and `Proxy-Authorization`. So it carries no WebSocket. A `Host` stays,
+whatever `Connection` names: the one that step 1 says. Every other header
+of the front proxy goes to the upstream as it came, `X-Forwarded-For`
+among them.
 
 A request whose `Connection` names a header that it has, other than
 `Host` and those of the list above, loses that header on its way. The
@@ -264,8 +297,9 @@ A response is stored when all of this holds:
 - It has no `Content-Encoding`, and no `Vary` other than
   `Accept-Encoding`.
 - It says how long it is fresh, with `s-maxage`, `max-age` or `Expires`,
-  or it says `no-cache`. A response that says none of these is not stored:
-  forebay does not guess a lifetime.
+  or it says `no-cache`, or it is a 200 and its route has a `lifetime`
+  (§4). A response that says none of these and gets none from its route is
+  not stored: forebay does not guess a lifetime.
 - It could be used again: its keep time, below, is after the time when
   its head arrived. That is, it is fresh for some time, or may be served
   stale for some time, or has a validator and is not more than 7 days
@@ -280,7 +314,7 @@ since then. It has four more times:
 
 | Time | Until then | From |
 | --- | --- | --- |
-| fresh | it is served as it is | born + `s-maxage`, else `max-age`, else `Expires` − `Date`; born itself with `no-cache` |
+| fresh | it is served as it is | born + `s-maxage`, else `max-age`, else `Expires` − `Date`, else the `lifetime` of the route; born itself with `no-cache` |
 | while-revalidate | it is served stale, and revalidated in the background | fresh + `stale-while-revalidate` |
 | if-error | it is served stale when a fetch fails | fresh + `stale-if-error` |
 | keep | its file stays, so that it can be revalidated | the later of the two before, plus 7 days if it has a validator |
@@ -292,6 +326,16 @@ on each other, and neither is before the fresh time.
 stale response, so with any of them the two middle times are the fresh
 time. Without `stale-while-revalidate` or `stale-if-error` there is no
 such span either: forebay serves stale only where the origin said so.
+
+The `lifetime` of a route fills in and sets nothing aside. A 200 that says
+nothing of how long it is fresh counts as one with a `max-age` of that
+length, and every other line of the list above holds for it. A response
+that does say is believed, whatever the route has. A 301, 308, 404 or 410
+gets nothing from the route: a server that lags behind the others answers
+404 for what they have, and that must not stand for as long as the file
+would. The object has the headers of the response and no `Cache-Control`
+that the origin did not send: what a route says is for forebay, not for
+the client.
 
 ## 7. The fetch
 
@@ -307,7 +351,8 @@ When the head of the response has arrived, the fetch is one of these:
   object, in place of the one before.
 - **Refreshed.** A 304 answered a revalidation. Its headers are laid over
   the object's own, except those that describe the stored body, such as
-  `Content-Length`, and the result is judged by §6 as a response is. If it
+  `Content-Length`, and the result is judged by §6 as a response is, with
+  the `lifetime` of its route. If it
   may be stored, the object is written again with it and with new times,
   the body copied from the old file, and everyone who waits reads the new
   file as it is written. If it may not, the object is removed and
@@ -501,11 +546,16 @@ start to remove.
    next address after a failure, and the addresses that are down.
 5. **Range.** A part of a body from the file, the pass for a part that
    the file is far from, and a part of a response that is not stored.
+6. **Origins of others.** A route by the end of a path, a lifetime for
+   the responses that give none, and for each address its own name as
+   `Host`.
 
 After the third the prototype is tried in front of a real origin and
 measured against an established cache. The fourth is what that trial asks
 for first. The fifth is what a client needs that seeks in audio or video,
-or takes up a download where it broke off.
+or takes up a download where it broke off. The sixth is what files take
+that servers of others hold: such a server gives no lifetime, and is known
+by a name of its own.
 
 ## 13. Later
 
@@ -515,9 +565,9 @@ Each says where it would meet the code that the prototype has.
 - **The addresses of an upstream otherwise.** Probes with a path and a
   status, which find an address that answers with errors before a request
   does; the addresses in turn, or by weight; a pass with a body that goes
-  on to the next address when nothing of it was written; a `Host` for
-  each address. `fetch` asks an upstream for an address, and all of this
-  is behind that call.
+  on to the next address when nothing of it was written; a `Host` that is
+  written out for each address. `fetch` asks an upstream for an address,
+  and all of this is behind that call.
 - **The upstream otherwise**: TLS, a `Host` of its own, timeouts as
   settings, more tries of a fetch.
 - **Compression by the origin.** forebay sends the upstream one of a few
@@ -531,9 +581,9 @@ Each says where it would meet the code that the prototype has.
   purged with their object. Until then the front proxy compresses.
 - **Settings of a route** that change a decision of `policy`: a key
   without the query, or without some of its parameters; a floor, a cap or
-  a fixed value for each of the four times; a lifetime for responses that
-  give none, by path; headers to drop; a page for an error; the largest
-  object to store.
+  a fixed value for each of the four times, also against what the origin
+  says; a lifetime for a status other than 200; headers to drop; a page
+  for an error; the largest object to store.
 - **A script**, in Rhai, for what settings cannot say. A route names a
   function for a decision of §3. The function gets the request, the
   response where there is one and the decision that the rules took, and
