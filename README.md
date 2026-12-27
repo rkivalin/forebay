@@ -17,9 +17,9 @@ It is a prototype and **not ready for use**. It has the six milestones of
   `ETag` or a `Last-Modified`, and keeps the body when the answer is a 304.
 - With `stale-while-revalidate` a client gets a stale object at once while
   forebay asks the origin, and with `stale-if-error` it gets one when the
-  origin fails or has not answered after 15 seconds. After a failure forebay
-  does not ask for that object again for 10 seconds, as long as it may be
-  served stale.
+  origin fails or has not answered after 15 seconds, in place of which a route
+  may have a `late_after` of its own. After a failure forebay does not ask for
+  that object again for 10 seconds, as long as it may be served stale.
 - A client that has the object already, by its `If-None-Match` or
   `If-Modified-Since`, gets a 304.
 - A client that asks for one part of a 200, with `Range`, gets it from the
@@ -50,6 +50,12 @@ It is a prototype and **not ready for use**. It has the six milestones of
 - A change of these three holds for what is stored or refreshed after it. Give
   them only to a route whose responses are the same for everyone: a page made
   for the `Cookie` of one reader can be stored and served to the next.
+- A route may have a `head_timeout` of more than 5 seconds, for how long the
+  head of a response has to arrive, and a `body_timeout`, for how long a body
+  may stand still. Each is 60 seconds otherwise, and holds for every request of
+  the route, also one that forebay only passes on. The time of the head counts
+  from when the request began or its body last moved, so looking up a name and
+  opening the connection are in it.
 - A route may take only the paths that end with a `suffix`, so that the files
   of a host that never change have another `lifetime` than the rest.
 - With `upstream_host = "address"` each address of an upstream gets its own
@@ -99,6 +105,7 @@ upstream = ["mirror.example.net:80", "mirror.example.org:80"]
 upstream_host = "address"
 lifetime = "0s"
 stale_if_error = "1d"
+late_after = "8s"
 ```
 
 forebay makes the directory if there is none, and writes a file
