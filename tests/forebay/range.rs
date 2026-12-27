@@ -763,6 +763,7 @@ async fn a_response_that_is_not_stored_gives_the_part_to_the_request_that_starte
         answer_pass(&mut origin, "bytes=5-6").await;
         let first = waiting.remove(0).await.unwrap();
         let mut expected = headers(NOT_STORED);
+        expected.remove("accept-ranges");
         expected.extend(headers(&[
             ("content-range", content_range),
             ("content-length", length),

@@ -787,7 +787,8 @@ fn from_upstream(
 }
 
 /// A response of the upstream that is not stored, with as much of its body as
-/// answers the request.
+/// answers the request. A 206 has no `Accept-Ranges`: that of the origin may say
+/// that it gives none.
 fn upstream_response(
     mut response: Response<UpstreamBody>,
     decision: PartDecision,
@@ -797,6 +798,7 @@ fn upstream_response(
         PartDecision::Whole => response.map(Content::Upstream),
         PartDecision::Part { part, length } => {
             set_part(&mut response, part, length);
+            response.headers_mut().remove(header::ACCEPT_RANGES);
             response.map(|body| Content::UpstreamPart(UpstreamPart::new(body, part)))
         }
         PartDecision::Outside { length } => outside_response(length, now),
