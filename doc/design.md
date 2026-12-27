@@ -19,8 +19,8 @@ Everything else is, and a change to it is made here first.
   upgrade that keeps the format of its files.
 - The origin's headers decide what is stored and for how long, by RFC 9111
   and RFC 5861. A configuration that names a listener, a directory with
-  its size and an upstream is complete. A route may give a lifetime only
-  where the origin gives none.
+  its size and an upstream is complete. A route may give a lifetime, and a
+  time to serve stale, only where the origin gives none.
 - A client does not wait for the origin where the headers allow a stored
   response, a stale one included, and an origin that fails does not take
   away what the cache may still serve.
@@ -85,8 +85,9 @@ stored, when it was born and the four times of §6. The rest say what an
 object is at a given time, whether a client's conditions match it, which
 part of it a request asks for and whether a file is near enough to that
 part, and what a response means to a fetch. A setting or a script changes
-a decision and never the code that acts on it. The first such setting is
-the `lifetime` of a route (§4), which the decision on a response takes.
+a decision and never the code that acts on it. The first such settings
+are the `lifetime` of a route and its two times to serve stale (§4), which
+the decision on a response takes.
 
 The time comes from a clock that is handed in. A test moves it by a month
 without waiting.
@@ -155,9 +156,14 @@ lifetime = "0s"
 - `lifetime` is how long a 200 of the route is fresh when it does not say
   so itself (§6): a whole number of seconds, minutes, hours or days, as in
   `"90s"`, `"15m"`, `"12h"` and `"365d"`. With `"0s"` such a response is
-  stored only if it has a validator, and every request for it has the
-  upstream asked whether it still stands. Without `lifetime` it is not
-  stored.
+  stale at once. It is stored only if it has a validator or may be served
+  stale, and unless it is served stale a request for it has the upstream
+  asked: whether it still stands, or for all of it again where it has no
+  validator. Without `lifetime` it is not stored.
+- `stale_while_revalidate` and `stale_if_error` are for how long a
+  response of the route may be served stale, as by the directive of that
+  name, when its `Cache-Control` has none (§6). They are written as
+  `lifetime` is.
 - A connection to the upstream has 5 seconds to open, the head of a
   response 60 seconds to arrive, counted from when the body of the
   request last moved, and a body may stand still for 60 seconds. A fetch
@@ -315,8 +321,8 @@ since then. It has four more times:
 | Time | Until then | From |
 | --- | --- | --- |
 | fresh | it is served as it is | born + `s-maxage`, else `max-age`, else `Expires` − `Date`, else the `lifetime` of the route; born itself with `no-cache` |
-| while-revalidate | it is served stale, and revalidated in the background | fresh + `stale-while-revalidate` |
-| if-error | it is served stale when a fetch fails or is late (§7) | fresh + `stale-if-error` |
+| while-revalidate | it is served stale, and revalidated in the background | fresh + `stale-while-revalidate`, else the `stale_while_revalidate` of the route |
+| if-error | it is served stale when a fetch fails or is late (§7) | fresh + `stale-if-error`, else the `stale_if_error` of the route |
 | keep | its file stays, so that it can be revalidated | the later of the two before, plus 7 days if it has a validator |
 
 A lifetime below zero counts as zero. The two middle times do not depend
@@ -324,8 +330,9 @@ on each other, and neither is before the fresh time.
 
 `must-revalidate`, `proxy-revalidate`, `s-maxage` and `no-cache` forbid a
 stale response, so with any of them the two middle times are the fresh
-time. Without `stale-while-revalidate` or `stale-if-error` there is no
-such span either: forebay serves stale only where the origin said so.
+time. Without `stale-while-revalidate` or `stale-if-error`, from the
+response or else from its route, there is no such span either: forebay
+serves stale only where the origin or the route said so.
 
 The `lifetime` of a route fills in and sets nothing aside. A 200 that says
 nothing of how long it is fresh counts as one with a `max-age` of that
@@ -337,10 +344,22 @@ would. The object has the headers of the response and no `Cache-Control`
 that the origin did not send: what a route says is for forebay, not for
 the client.
 
-So a `lifetime` is for a route whose responses are the same for everyone
-who asks. A request with a `Cookie` is looked up like any other, and the
-key has no cookie: a page that an origin makes for one reader would be
-stored, unless a line of the list above keeps it out, and the next reader
+The `stale_while_revalidate` and the `stale_if_error` of a route fill in
+likewise, each for itself. A response that is stored and whose
+`Cache-Control` has no `stale-while-revalidate` counts as one with that
+directive and the length that the route gives, and so for
+`stale-if-error`. That holds for every status that is stored, but not
+where one of the four directives is there that forbid a stale response. A
+response that has the directive is believed, also when its length is zero.
+A time from the route counts in the list above as one from the response
+does. So a response that is stale as it arrives and has no validator,
+which could not be used again otherwise, is stored for as long as its
+route lets it be served stale.
+
+So a route with one of these settings is for responses that are the same for
+everyone who asks. A request with a `Cookie` is looked up like any other,
+and the key has no cookie: a page that an origin makes for one reader would
+be stored, unless a line of the list above keeps it out, and the next reader
 could get it.
 
 ## 7. The fetch
@@ -358,11 +377,11 @@ When the head of the response has arrived, the fetch is one of these:
 - **Refreshed.** A 304 answered a revalidation. Its headers are laid over
   the object's own, except those that describe the stored body, such as
   `Content-Length`, and the result is judged by §6 as a response is, with
-  the `lifetime` of its route. If it
-  may be stored, the object is written again with it and with new times,
-  the body copied from the old file, and everyone who waits reads the new
-  file as it is written. If it may not, the object is removed and
-  everyone who waits asks the upstream itself, as a pass.
+  the settings of its route. If it may be stored, the object is written
+  again with it and with new times, the body copied from the old file, and
+  everyone who waits reads the new file as it is written. If it may not,
+  the object is removed and everyone who waits asks the upstream itself,
+  as a pass.
 - **Not stored.** The response may not be stored. It goes, as it comes, to
   the request that started the fetch, if that one still waits. Every other
   request that waits asks the upstream itself, as a pass. The object that
@@ -565,9 +584,9 @@ start to remove.
    next address after a failure, and the addresses that are down.
 5. **Range.** A part of a body from the file, the pass for a part that
    the file is far from, and a part of a response that is not stored.
-6. **Origins of others.** A route by the end of a path, a lifetime for
-   the responses that give none, and for each address its own name as
-   `Host`.
+6. **Origins of others.** A route by the end of a path, a lifetime and
+   the times to serve stale for the responses that give none, and for
+   each address its own name as `Host`.
 
 After the third the prototype is tried in front of a real origin and
 measured against an established cache. The fourth is what that trial asks
