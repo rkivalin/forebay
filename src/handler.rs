@@ -91,6 +91,7 @@ const LATE_RESPONSE: OwnResponse = (
 /// Where the body of a response comes from.
 enum Content {
     Upstream(UpstreamBody),
+    UpstreamPart(UpstreamPart),
     Object(ObjectBody),
     Own(Full<Bytes>),
 }
@@ -307,13 +308,28 @@ impl Handler {
                 detail,
                 from,
             }) => {
+                let decision = policy::decide_part(
+                    request.method(),
+                    request.headers(),
+                    response.status(),
+                    response.headers(),
+                    response.body().size_hint().exact(),
+                );
+                if let PartDecision::Part { part, .. } = decision
+                    && !policy::is_near(part.first, 0)
+                {
+                    drop(response);
+                    return self.pass_after_a_fetch(request, to, fwd, log).await;
+                }
                 log.upstream = Some(from);
-                return Ok(from_upstream(response, fwd, detail));
+                let member = Member {
+                    detail,
+                    ..Member::forwarded(fwd, response.status())
+                };
+                return Ok((upstream_response(response, decision, now), member));
             }
             Fetched::Nothing => {
-                let answer = self.pass_looked_up(request, to, log).await?;
-                let detail = answer.detail();
-                return Ok(from_upstream(answer.response, fwd, detail));
+                return self.pass_after_a_fetch(request, to, fwd, log).await;
             }
         };
         Ok((object_response(&request, reader, now), member))
@@ -340,6 +356,20 @@ impl Handler {
         let times = reader.head().times;
         let decision = policy::decide_object(&ObjectState { times, ..state }, now);
         (decision != ObjectDecision::NeedsFetch).then_some((reader, decision))
+    }
+
+    /// Passes a request that a fetch gave nothing to. `fwd` is why there was
+    /// one.
+    async fn pass_after_a_fetch(
+        &self,
+        request: Request<Incoming>,
+        to: &Destination,
+        fwd: &'static str,
+        log: &mut LogLine,
+    ) -> Result<(Response<Content>, Member), OwnResponse> {
+        let answer = self.pass_looked_up(request, to, log).await?;
+        let detail = answer.detail();
+        Ok(from_upstream(answer.response, fwd, detail))
     }
 
     /// Passes a request that was looked up. A GET with a `Range` asks for no
@@ -426,6 +456,68 @@ impl HttpBody for ObjectBody {
     }
 }
 
+/// A part of the body of a response from an upstream. It reads what comes before
+/// the part and drops it. Once the part has ended it reads no more, which closes
+/// the connection unless the rest of the body has arrived already.
+struct UpstreamPart {
+    /// `None` when the part has ended.
+    body: Option<UpstreamBody>,
+    /// How many bytes come before the part.
+    before: u64,
+    /// How many bytes of the part are left.
+    left: u64,
+}
+
+impl UpstreamPart {
+    fn new(body: UpstreamBody, part: Part) -> Self {
+        Self {
+            body: Some(body),
+            before: part.first,
+            left: part.length(),
+        }
+    }
+}
+
+impl HttpBody for UpstreamPart {
+    type Data = Bytes;
+    type Error = Box<dyn Error + Send + Sync>;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        loop {
+            let Some(body) = &mut self.body else {
+                return Poll::Ready(None);
+            };
+            let mut data = match ready!(Pin::new(body).poll_frame(cx)) {
+                Some(Ok(frame)) => frame.into_data().unwrap_or_default(),
+                end => return Poll::Ready(end),
+            };
+            let dropped = self.before.min(data.len() as u64);
+            self.before -= dropped;
+            data = data.split_off(dropped as usize);
+            data.truncate(self.left.min(data.len() as u64) as usize);
+            if data.is_empty() {
+                continue;
+            }
+            self.left -= data.len() as u64;
+            if self.left == 0 {
+                self.body = None;
+            }
+            return Poll::Ready(Some(Ok(Frame::data(data))));
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.left)
+    }
+}
+
 impl HttpBody for Content {
     type Data = Bytes;
     type Error = Box<dyn Error + Send + Sync>;
@@ -436,6 +528,7 @@ impl HttpBody for Content {
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         match self.get_mut() {
             Self::Upstream(body) => Pin::new(body).poll_frame(cx),
+            Self::UpstreamPart(body) => Pin::new(body).poll_frame(cx),
             Self::Object(body) => Pin::new(body).poll_frame(cx).map_err(Into::into),
             Self::Own(body) => Pin::new(body).poll_frame(cx).map_err(Into::into),
         }
@@ -444,6 +537,7 @@ impl HttpBody for Content {
     fn is_end_stream(&self) -> bool {
         match self {
             Self::Upstream(body) => body.is_end_stream(),
+            Self::UpstreamPart(body) => body.is_end_stream(),
             Self::Object(body) => body.is_end_stream(),
             Self::Own(body) => body.is_end_stream(),
         }
@@ -452,6 +546,7 @@ impl HttpBody for Content {
     fn size_hint(&self) -> SizeHint {
         match self {
             Self::Upstream(body) => body.size_hint(),
+            Self::UpstreamPart(body) => body.size_hint(),
             Self::Object(body) => body.size_hint(),
             Self::Own(body) => body.size_hint(),
         }
@@ -689,6 +784,23 @@ fn from_upstream(
         ..Member::forwarded(fwd, response.status())
     };
     (response.map(Content::Upstream), member)
+}
+
+/// A response of the upstream that is not stored, with as much of its body as
+/// answers the request.
+fn upstream_response(
+    mut response: Response<UpstreamBody>,
+    decision: PartDecision,
+    now: SystemTime,
+) -> Response<Content> {
+    match decision {
+        PartDecision::Whole => response.map(Content::Upstream),
+        PartDecision::Part { part, length } => {
+            set_part(&mut response, part, length);
+            response.map(|body| Content::UpstreamPart(UpstreamPart::new(body, part)))
+        }
+        PartDecision::Outside { length } => outside_response(length, now),
+    }
 }
 
 /// The response that an object is at `now` to a request: the whole object or a

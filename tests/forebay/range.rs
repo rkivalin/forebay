@@ -11,7 +11,7 @@ use crate::{
     Body, Forebay, TestClock, cache_status,
     client::{self, Client, part, status_and_text},
     exchange, fresh, get, head, headers, in_parts, log, object_files,
-    origin::Origin,
+    origin::{Exchange, Origin, RawOrigin},
     route_to, send_all, start_for, store, try_start_with_size, whole,
 };
 
@@ -135,7 +135,7 @@ async fn check_pass(response: Response<Incoming>, member: &str) {
 }
 
 /// The request that the origin gets for a fetch, which asks for no part.
-async fn fetch(origin: &mut Origin) -> crate::origin::Exchange {
+async fn fetch(origin: &mut Origin) -> Exchange {
     let exchange = origin.request().await;
     let headers = &exchange.request.headers;
     assert!(!headers.contains_key("range"));
@@ -720,6 +720,211 @@ async fn a_request_that_waited_for_nothing_asks_the_origin_for_its_range() {
         check_pass(response.await.unwrap(), member).await;
     }
     origin.got_nothing();
+}
+
+/// The headers of a response that is not stored.
+const NOT_STORED: &Lines = &[
+    ("accept-ranges", "none"),
+    ("cache-control", "no-store"),
+    ("date", DATE),
+    ("etag", "\"a\""),
+    ("last-modified", MODIFIED),
+    ("x-a", "1"),
+    ("x-a", "2"),
+];
+
+const NOT_STORED_MEMBER: &str = "forebay; fwd=uri-miss; fwd-status=200; detail=no-store";
+
+#[tokio::test]
+async fn a_response_that_is_not_stored_gives_the_part_to_the_request_that_started_the_fetch() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let logged = log::lines().len();
+    let parts = [
+        ("bytes=0-3", "bytes 0-3/9", "4", "some"),
+        ("bytes=5-100", "bytes 5-8/9", "4", "text"),
+        ("bytes=6-6", "bytes 6-6/9", "1", "e"),
+        ("bytes=0-", "bytes 0-8/9", "9", "some text"),
+    ];
+    for (range, content_range, length, text) in parts {
+        // The second waits for the fetch of the first.
+        let mut waiting = send_all(&forebay, [ranged(range), ranged("bytes=5-6")]).await;
+        let exchange = fetch(&mut origin).await;
+        exchange.answer(response(StatusCode::OK, NOT_STORED, whole("some text")));
+        answer_pass(&mut origin, "bytes=5-6").await;
+        let first = waiting.remove(0).await.unwrap();
+        let mut expected = headers(NOT_STORED);
+        expected.extend(headers(&[
+            ("content-range", content_range),
+            ("content-length", length),
+            ("cache-status", NOT_STORED_MEMBER),
+        ]));
+        assert_eq!(*first.headers(), expected, "{range}");
+        let expected = (StatusCode::PARTIAL_CONTENT, text.to_owned());
+        assert_eq!(status_and_text(first).await, expected, "{range}");
+        let member = "forebay; fwd=uri-miss; fwd-status=206; detail=status";
+        check_pass(waiting.remove(0).await.unwrap(), member).await;
+    }
+    for range in ["bytes=9-", "bytes=100-200"] {
+        let answer = response(StatusCode::OK, NOT_STORED, whole("some text"));
+        let mut client = Client::connect(forebay.address()).await;
+        let response = exchange(&mut client, &mut origin, ranged(range), answer).await;
+        let expected = headers(&[
+            ("content-range", "bytes */9"),
+            ("content-length", "0"),
+            ("date", "Tue, 01 Dec 2026 10:00:00 GMT"),
+            ("cache-status", NOT_STORED_MEMBER),
+        ]);
+        assert_eq!(*response.headers(), expected, "{range}");
+        let expected = (StatusCode::RANGE_NOT_SATISFIABLE, String::new());
+        assert_eq!(status_and_text(response).await, expected, "{range}");
+    }
+    origin.got_nothing();
+    assert!(object_files(forebay.dir.path()).is_empty());
+
+    forebay.shutdown().await;
+    let lines = requests_logged_after(logged);
+    let expected = parts
+        .map(|(.., length, _)| format!(r#"status=206 cache="miss" bytes={length} "#))
+        .into_iter()
+        .chain([r#"status=416 cache="miss" bytes=0 "#.to_owned()]);
+    for expected in expected {
+        let found = lines.iter().any(|line| line.contains(&expected));
+        assert!(found, "{expected} is not in {lines:#?}");
+    }
+}
+
+#[tokio::test]
+async fn a_response_that_is_not_stored_goes_as_it_comes_where_no_part_of_it_is_asked_for() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let (ok, missing) = (StatusCode::OK, StatusCode::NOT_FOUND);
+    let failed = StatusCode::SERVICE_UNAVAILABLE;
+    let none = ("x-a", "1");
+    for (range, more, status, text, has_length) in [
+        ("bytes=0-3", none, ok, "some text", false),
+        ("bytes=9-", none, ok, "some text", false),
+        ("bytes=0-3", none, ok, "", true),
+        ("bytes=0-3", none, missing, "some text", true),
+        ("bytes=9-", none, failed, "some text", true),
+        ("bytes=0-1,3-4", none, ok, "some text", true),
+        ("bytes=0-3", ("if-range", "\"b\""), ok, "some text", true),
+        ("bytes=9-", ("if-range", "\"b\""), ok, "some text", true),
+        ("bytes=0-3", ("if-range", DATE), ok, "some text", true),
+    ] {
+        let mut request = ranged(range);
+        request.headers_mut().extend(headers(&[more]));
+        let mut client = Client::connect(forebay.address()).await;
+        let (response, ()) = tokio::join!(client.send(request), async {
+            let exchange = fetch(&mut origin).await;
+            if has_length {
+                return exchange.answer(response(status, NOT_STORED, whole(text)));
+            }
+            let head = response(status, NOT_STORED, whole("")).map(|_| ());
+            let mut body = exchange.answer_in_parts(head);
+            body.send_data(text.into()).await.unwrap();
+        });
+        let about = format!("{range} {more:?} {status} {text}");
+        assert_eq!(response.headers()["accept-ranges"], "none", "{about}");
+        assert!(!response.headers().contains_key("content-range"), "{about}");
+        let expected = (status, text.to_owned());
+        assert_eq!(status_and_text(response).await, expected, "{about}");
+    }
+
+    // An `If-Range` that holds, and a condition that is not judged.
+    for more in [
+        ("if-range", "\"a\""),
+        ("if-range", MODIFIED),
+        ("if-none-match", "\"a\""),
+    ] {
+        let mut request = ranged("bytes=0-3");
+        request.headers_mut().extend(headers(&[more]));
+        let mut client = Client::connect(forebay.address()).await;
+        let answer = response(ok, NOT_STORED, whole("some text"));
+        let response = exchange(&mut client, &mut origin, request, answer).await;
+        let expected = (StatusCode::PARTIAL_CONTENT, "some".to_owned());
+        assert_eq!(status_and_text(response).await, expected, "{more:?}");
+    }
+    origin.got_nothing();
+}
+
+#[tokio::test]
+async fn forebay_drops_no_more_than_8_mb_of_a_response_before_a_part() {
+    let mut origin = Origin::start().await;
+    let forebay = start_large(&origin).await;
+    let no_store = [("cache-control", "no-store")];
+    let near = range(LAST_NEAR, LAST_NEAR + 100_000);
+    let mut client = Client::connect(forebay.address()).await;
+    let part = exchange(&mut client, &mut origin, ranged(&near), large(&no_store)).await;
+    assert_eq!(cache_status(&part), NOT_STORED_MEMBER);
+    check_part_of_large(part, LAST_NEAR, LAST_NEAR + 100_000).await;
+
+    // Where an object is stale, one that may be far starts a fetch too.
+    store(&forebay, &mut origin, fresh("some text")).await;
+    forebay.clock.advance(60);
+    let answer = response(StatusCode::OK, &no_store, whole("some text"));
+    let response = exchange(&mut client, &mut origin, ranged("bytes=-4"), answer).await;
+    let member = "forebay; fwd=stale; fwd-status=200; detail=no-store";
+    assert_eq!(cache_status(&response), member);
+    let expected = (StatusCode::PARTIAL_CONTENT, "text".to_owned());
+    assert_eq!(status_and_text(response).await, expected);
+
+    for far in [&range(LAST_NEAR + 1, LAST_NEAR + 5), "bytes=-5"] {
+        store(&forebay, &mut origin, fresh("some text")).await;
+        forebay.clock.advance(60);
+        let logged = log::lines().len();
+        let mut waiting = send_all(&forebay, [ranged(far)]).await;
+        fetch(&mut origin).await.answer(large(&no_store));
+        answer_pass(&mut origin, far).await;
+        let response = waiting.remove(0).await.unwrap();
+        let member = "forebay; fwd=stale; fwd-status=206; detail=status";
+        check_pass(response, member).await;
+        origin.got_nothing();
+        assert!(object_files(forebay.dir.path()).is_empty());
+        forebay.has_seen_all().await;
+        let lines = requests_logged_after(logged);
+        let is_miss = |line: &String| line.contains(r#"status=206 cache="miss" bytes=6 "#);
+        assert!(lines.iter().any(is_miss), "{lines:#?}");
+    }
+}
+
+#[tokio::test]
+async fn the_connection_to_the_origin_is_closed_where_the_rest_of_a_body_is_not_read() {
+    let mut origin = RawOrigin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let head = "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n";
+    let mut client = Client::connect(forebay.address()).await;
+    let (response, exchange) = tokio::join!(client.send(ranged("bytes=5-7")), async {
+        let exchange = origin.request().await;
+        exchange.send(head).await;
+        exchange
+    });
+    // The head is there before the part is.
+    assert_eq!(response.headers()["content-range"], "bytes 5-7/100");
+    exchange.send("som").await;
+    exchange.send("e te").await;
+    exchange.send("xt and more").await;
+    let expected = (StatusCode::PARTIAL_CONTENT, "tex".to_owned());
+    assert_eq!(status_and_text(response).await, expected);
+    exchange.closed().await;
+
+    let (response, exchange) = tokio::join!(client.send(ranged("bytes=100-")), async {
+        let exchange = origin.request().await;
+        exchange.send(head).await;
+        exchange
+    });
+    assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    status_and_text(response).await;
+    exchange.closed().await;
+
+    let (response, ()) = tokio::join!(client.send(ranged("bytes=5-7")), async {
+        let exchange = origin.request().await;
+        exchange.send(head).await;
+        exchange.send("some").await;
+        exchange.close().await;
+    });
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(client::body(response).await.is_err());
 }
 
 #[tokio::test]
