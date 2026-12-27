@@ -107,6 +107,22 @@ curl -i -H 'Host: www.example.com' http://127.0.0.1:6081/
 It logs a line for each request on standard error. SIGTERM or Ctrl-C
 stops it once the requests in progress have finished.
 
+## Run it as a service
+
+[examples/](examples) has the two files that run forebay under systemd:
+`forebay.service` is the unit, and `forebay.sysusers`, installed as
+`/usr/lib/sysusers.d/forebay.conf`, describes the user and the group
+`forebay` that it runs as. The unit expects
+
+- the binary at `/usr/bin/forebay`,
+- the configuration at `/etc/forebay/forebay.toml`, which `forebay` may
+  read,
+- the cache in `/var/cache/forebay`, which systemd makes. A comment in the
+  unit says what a cache elsewhere needs.
+
+A token file for the [purge](#purge) has to be readable by the group
+`forebay`: owned by `root:forebay`, with the mode 0640.
+
 ## Purge
 
 forebay removes an object when it is asked to with a token. The token is in a

@@ -1,0 +1,49 @@
+[Unit]
+Description=forebay caching reverse proxy
+Documentation=https://github.com/rkivalin/forebay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=forebay
+Group=forebay
+ExecStart=/usr/bin/forebay --config /etc/forebay/forebay.toml
+Restart=on-failure
+# A request that never ends would otherwise hold a stop for 90 seconds.
+TimeoutStopSec=10
+LimitNOFILE=131072
+
+# The directory of the cache, which the configuration names as `dir`.
+# systemd makes it for the user forebay. A cache elsewhere needs a directory
+# that exists and belongs to forebay, and a drop-in (systemctl edit forebay)
+# that lets forebay write there:
+#
+#     [Service]
+#     ReadWritePaths=/srv/forebay
+CacheDirectory=forebay
+CacheDirectoryMode=0750
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

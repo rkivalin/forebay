@@ -61,6 +61,8 @@ from them, it says so, and the design holds.
   the origin that a test scripts, `client.rs` one connection of a client,
   and `main.rs` starts forebay between the two, with a clock that the test
   moves and a cache directory of its own.
+- `examples/` has what a package of forebay installs: the systemd unit and,
+  for `systemd-sysusers`, the user that it runs as.
 - `.github/workflows/ci.yml` runs the checks below on GitHub.
 
 ## Build and test
