@@ -186,14 +186,16 @@ when no byte of the body is in the part. A 304 goes before both. In four
 cases the client gets the whole response instead, as RFC 9110 allows:
 
 - The `Range` is anything else, such as several ranges or another unit.
-- The length of the body is not known: the object is still being written,
-  and its response had no `Content-Length`.
+- The length of the body is not known: the object is still being written
+  from a response that had no `Content-Length`.
 - The body is empty.
 - The request has an `If-Range` that is neither the `ETag` of the object,
   which must not be weak, nor its `Last-Modified`, which must be at least
   a second before its `Date`.
 
-A response from an object that is a 200 has `Accept-Ranges: bytes`.
+The whole of an object that is a 200 and a part of it are sent with
+`Accept-Ranges: bytes`, to a HEAD too. No other response from an object
+has an `Accept-Ranges`.
 
 A part is read from the file of the object, where it waits for the bytes
 that are not written yet. It is read there when it begins no more than
@@ -324,9 +326,10 @@ When the head of the response has arrived, the fetch is one of these:
 A response that is not stored answers the `Range` of the request that
 started the fetch as an object does (§5), where it is a 200 with a
 `Content-Length`: with a 206, with a 416 or whole. For a 206 forebay
-drops the bytes before the part as they arrive, and closes the connection
-to the upstream after the part. It drops no more than 8 MB: for a part
-that begins later, the response is dropped and the request is passed.
+drops the bytes before the part as they arrive and reads none after it,
+which closes the connection to the upstream unless the rest has arrived
+already. It drops no more than 8 MB: for a part that begins later, the
+response is dropped and the request is passed.
 
 A fetch that fails after the body began removes its temporary file, and
 the clients that read it lose their connection: the response that they
