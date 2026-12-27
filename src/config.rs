@@ -58,6 +58,10 @@ pub struct Route {
     /// What the path of a request must begin with. `None` takes every path.
     #[serde(default, deserialize_with = "path")]
     pub path: Option<String>,
+    /// The path of a request must end with one of these, of which there is at
+    /// least one. `None` takes every path.
+    #[serde(default, deserialize_with = "suffix")]
+    pub suffix: Option<Vec<String>>,
     /// The addresses of the origin, each a host and a port, in the order in
     /// which they are asked. There is at least one, and none is there twice.
     #[serde(deserialize_with = "upstream")]
@@ -178,8 +182,7 @@ fn host<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D:
 
 fn path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     let path = String::deserialize(deserializer)?;
-    let never_matches = |c: char| c == '?' || c == '#' || c.is_whitespace();
-    if !path.starts_with('/') || path.contains(never_matches) {
+    if !path.starts_with('/') || path.contains(is_in_no_path) {
         return Err(de::Error::custom(format!(
             "`path` is {path:?}: it must begin with \"/\" and have no \"?\", \
              no \"#\" and no white space"
@@ -188,41 +191,70 @@ fn path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D:
     Ok(Some(path))
 }
 
-fn upstream<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Authority>, D::Error> {
-    deserializer.deserialize_any(UpstreamVisitor)
+fn suffix<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<String>>, D::Error> {
+    let suffixes = deserializer.deserialize_any(OneOrList("a text or a list of texts"))?;
+    if suffixes.is_empty() {
+        return Err(de::Error::custom(
+            "`suffix` is empty: at least one text is needed",
+        ));
+    }
+    for suffix in &suffixes {
+        if suffix.is_empty() || suffix.contains(is_in_no_path) {
+            return Err(de::Error::custom(format!(
+                "`suffix` is {suffix:?}: it must not be empty, and it must \
+                 have no \"?\", no \"#\" and no white space"
+            )));
+        }
+    }
+    Ok(Some(suffixes))
 }
 
-/// Takes one address or a list of them.
-struct UpstreamVisitor;
+/// Whether the path of a request never has this character.
+fn is_in_no_path(c: char) -> bool {
+    c == '?' || c == '#' || c.is_whitespace()
+}
 
-impl<'de> Visitor<'de> for UpstreamVisitor {
-    type Value = Vec<Authority>;
+fn upstream<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Authority>, D::Error> {
+    let list = deserializer.deserialize_any(OneOrList("an address or a list of addresses"))?;
+    if list.is_empty() {
+        return Err(de::Error::custom(
+            "`upstream` is empty: at least one address is needed",
+        ));
+    }
+    let mut addresses = Vec::new();
+    for text in list {
+        let address = upstream_address(&text)?;
+        if addresses.contains(&address) {
+            return Err(de::Error::custom(format!(
+                "`upstream` names {text:?} twice: an address may be there once"
+            )));
+        }
+        addresses.push(address);
+    }
+    Ok(addresses)
+}
+
+/// Takes one text or a list of them, which may be empty. It holds what an
+/// error says that it takes.
+struct OneOrList(&'static str);
+
+impl<'de> Visitor<'de> for OneOrList {
+    type Value = Vec<String>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an address or a list of addresses")
+        f.write_str(self.0)
     }
 
-    fn visit_str<E: de::Error>(self, address: &str) -> Result<Self::Value, E> {
-        Ok(vec![upstream_address(address)?])
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
+        Ok(vec![text.to_owned()])
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Self::Value, A::Error> {
-        let mut addresses = Vec::new();
-        while let Some(text) = list.next_element::<String>()? {
-            let address = upstream_address(&text)?;
-            if addresses.contains(&address) {
-                return Err(de::Error::custom(format!(
-                    "`upstream` names {text:?} twice: an address may be there once"
-                )));
-            }
-            addresses.push(address);
+        let mut texts = Vec::new();
+        while let Some(text) = list.next_element()? {
+            texts.push(text);
         }
-        if addresses.is_empty() {
-            return Err(de::Error::custom(
-                "`upstream` is empty: at least one address is needed",
-            ));
-        }
-        Ok(addresses)
+        Ok(texts)
     }
 }
 
@@ -303,6 +335,7 @@ upstream = "192.0.2.11:8080"
                     Route {
                         host: Some("www.example.com".to_owned()),
                         path: None,
+                        suffix: None,
                         upstream: vec![
                             Authority::from_static("192.0.2.10:8080"),
                             Authority::from_static("192.0.2.20:8080"),
@@ -311,6 +344,7 @@ upstream = "192.0.2.11:8080"
                     Route {
                         host: Some("files.example.com".to_owned()),
                         path: Some("/pub/".to_owned()),
+                        suffix: None,
                         upstream: vec![Authority::from_static("192.0.2.11:8080")],
                     },
                 ],
@@ -330,6 +364,7 @@ upstream = "192.0.2.11:8080"
         assert_eq!(config.purge, None);
         assert_eq!(config.routes[0].host, None);
         assert_eq!(config.routes[0].path, None);
+        assert_eq!(config.routes[0].suffix, None);
     }
 
     #[test]
@@ -428,6 +463,48 @@ upstream = "192.0.2.11:8080"
             ("8080", "expected an address or a list of addresses"),
         ] {
             let error = with_upstream(upstream).unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected:?} is not in: {error}");
+        }
+    }
+
+    /// The configuration of the example with this in place of the `path` of its
+    /// second route.
+    fn with_key(key: &str) -> Result<Config, toml::de::Error> {
+        let path = r#"path = "/pub/""#;
+        assert!(EXAMPLE.contains(path));
+        EXAMPLE.replacen(path, key, 1).parse()
+    }
+
+    #[test]
+    fn a_suffix_is_a_text_or_a_list_of_them() {
+        for (suffix, expected) in [
+            (r#"".zip""#, &[".zip"][..]),
+            (r#"[".zip"]"#, &[".zip"]),
+            (r#"[".zip.sig", ".ZIP", "/"]"#, &[".zip.sig", ".ZIP", "/"]),
+        ] {
+            let config = with_key(&format!("suffix = {suffix}")).unwrap();
+            let expected = expected.iter().map(|&text| text.to_owned()).collect();
+            assert_eq!(config.routes[1].suffix, Some(expected), "{suffix}");
+        }
+    }
+
+    #[test]
+    fn a_suffix_that_ends_no_path_is_refused() {
+        for (suffix, expected) in [
+            ("[]", "`suffix` is empty: at least one text is needed"),
+            (r#""""#, "`suffix` is \"\": it must not be empty,"),
+            (r#"[".zip", ""]"#, "`suffix` is \"\": it must not be empty,"),
+            (r#"".zip?a""#, "`suffix` is \".zip?a\": it must not be"),
+            (
+                r#"[".zip", ".a#b"]"#,
+                "`suffix` is \".a#b\": it must not be",
+            ),
+            (r#"".a b""#, "`suffix` is \".a b\": it must not be"),
+            ("5", "expected a text or a list of texts"),
+            ("[5]", "expected a string"),
+        ] {
+            let error = with_key(&format!("suffix = {suffix}"));
+            let error = error.unwrap_err().to_string();
             assert!(error.contains(expected), "{expected:?} is not in: {error}");
         }
     }

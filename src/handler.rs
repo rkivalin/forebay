@@ -157,7 +157,7 @@ impl Handler {
         log: &mut LogLine,
     ) -> Result<Response<Content>, OwnResponse> {
         let host = host(&request)?.to_owned();
-        let at = route::find(&self.routes, &host, request.uri().path()).ok_or(NO_ROUTE)?;
+        let at = route::find(&self.routes, &host, request.uri()).ok_or(NO_ROUTE)?;
         if request.method().as_str() == "PURGE" {
             return self.purge(&host, &request, log).await;
         }
