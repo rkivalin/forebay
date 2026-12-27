@@ -552,11 +552,12 @@ Each says where it would meet the code that the prototype has.
   take no thread when the page is in memory; a floor of free space;
   another order of eviction, such as SIEVE; parts of an object stored
   without the whole.
-- **HTTP**: more statuses; several ranges in one request; an object made
-  stale by a POST to its URL; memory of a key whose response is not
-  stored, so that its requests do not wait for one another;
-  `CDN-Cache-Control`; WebSocket; HTTP/2 from the front proxy; the PROXY
-  protocol.
+- **HTTP**: more statuses; several ranges in one request; a `Range` with
+  an `If-Match` or an `If-Unmodified-Since` answered from an object that
+  has that very validator; an object made stale by a POST to its URL;
+  memory of a key whose response is not stored, so that its requests do
+  not wait for one another; `CDN-Cache-Control`; WebSocket; HTTP/2 from
+  the front proxy; the PROXY protocol.
 - **Operation**: a changed configuration without a restart; metrics;
   packages; sockets handed over by systemd, so that an upgrade refuses no
   connection.
