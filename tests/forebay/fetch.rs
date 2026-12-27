@@ -770,7 +770,7 @@ async fn a_head_that_breaks_off_is_asked_for_once_more() {
 }
 
 #[tokio::test]
-async fn everyone_gets_the_504_when_the_head_is_late_and_the_object_stays() {
+async fn everyone_gets_the_504_when_no_head_arrives_and_the_object_stays() {
     let mut origin = Origin::start().await;
     let forebay = start_with_stale(&mut origin).await;
     let waiting = send_all(&forebay, (0..3).map(|_| get("/"))).await;

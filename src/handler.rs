@@ -83,7 +83,7 @@ const SWITCHED_PROTOCOL: OwnResponse = (
     "the upstream switched to another protocol\n",
 );
 const NO_RESPONSE: OwnResponse = (StatusCode::BAD_GATEWAY, "the upstream gave no response\n");
-const LATE_RESPONSE: OwnResponse = (
+const NOT_IN_TIME: OwnResponse = (
     StatusCode::GATEWAY_TIMEOUT,
     "the upstream did not respond in time\n",
 );
@@ -909,7 +909,7 @@ fn visible(value: &str) -> HeaderValue {
 fn no_response(why: NoResponse) -> OwnResponse {
     match why {
         NoResponse::NotOpened | NoResponse::Broken | NoResponse::UnreadableHead => NO_RESPONSE,
-        NoResponse::NotOpenedInTime | NoResponse::Late => LATE_RESPONSE,
+        NoResponse::NotOpenedInTime | NoResponse::NotInTime => NOT_IN_TIME,
         NoResponse::SwitchedProtocol => SWITCHED_PROTOCOL,
         NoResponse::UnknownCoding => UNKNOWN_UPSTREAM_CODING,
     }

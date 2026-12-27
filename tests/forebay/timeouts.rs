@@ -58,7 +58,7 @@ async fn a_connection_that_does_not_open_is_a_504_after_5_seconds() {
 }
 
 #[tokio::test]
-async fn a_head_that_is_late_is_a_504_after_60_seconds() {
+async fn a_head_that_does_not_arrive_is_a_504_after_60_seconds() {
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
     let mut client = Client::connect(forebay.address()).await;
@@ -80,7 +80,7 @@ async fn a_head_that_is_late_is_a_504_after_60_seconds() {
 }
 
 #[tokio::test]
-async fn the_head_is_not_late_while_the_body_of_the_request_moves() {
+async fn the_head_does_not_time_out_while_the_body_of_the_request_moves() {
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
     let mut client = Client::connect(forebay.address()).await;

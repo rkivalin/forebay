@@ -209,19 +209,19 @@ async fn without_a_response_the_failure_of_the_last_address_counts() {
 enum Second {
     Refuses,
     Drops,
-    IsLate,
+    SendsNoHead,
 }
 
 #[tokio::test]
 async fn a_503_is_the_response_when_no_later_address_gives_one() {
-    for what in [Second::Refuses, Second::Drops, Second::IsLate] {
+    for what in [Second::Refuses, Second::Drops, Second::SendsNoHead] {
         for request in repeatable() {
             let (_socket, refused) = no_upstream();
             let mut first = Origin::start().await;
             let mut second = Origin::start().await;
             let address = match what {
                 Second::Refuses => refused,
-                Second::Drops | Second::IsLate => second.address(),
+                Second::Drops | Second::SendsNoHead => second.address(),
             };
             let forebay = start_for_all(&[first.address(), address]).await;
             let method = request.method().clone();
@@ -241,7 +241,7 @@ async fn a_503_is_the_response_when_no_later_address_gives_one() {
                     drop(second.request().await);
                     drop(second.request().await);
                 }
-                Second::IsLate => {
+                Second::SendsNoHead => {
                     held = Some(second.request().await);
                     pause();
                 }
@@ -616,7 +616,7 @@ async fn a_fetch_is_late_15_seconds_after_its_start_whatever_it_did_since() {
 
 #[tokio::test]
 async fn an_address_that_opens_connections_is_not_down() {
-    for what in ["503", "drops", "late"] {
+    for what in ["503", "drops", "sends no head"] {
         let mut first = Origin::start().await;
         let mut second = Origin::start().await;
         let forebay = start_for_all(&[first.address(), second.address()]).await;

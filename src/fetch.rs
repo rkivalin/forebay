@@ -97,7 +97,7 @@ pub enum NoResponse {
     /// What came in place of the head cannot be read, or is too large.
     UnreadableHead,
     /// The head did not arrive in time.
-    Late,
+    NotInTime,
     /// The upstream switched to another protocol.
     SwitchedProtocol,
     /// The response has a transfer coding other than chunked.
@@ -755,7 +755,7 @@ impl Fetcher {
                 }
                 Ok(Err(_)) => return Err(NoResponse::Broken),
                 Err(_) if *last_move.borrow() + HEAD_TIMEOUT > deadline => {}
-                Err(_) => return Err(NoResponse::Late),
+                Err(_) => return Err(NoResponse::NotInTime),
             }
         };
         let arrived = (self.clock)();
@@ -1350,7 +1350,7 @@ mod tests {
             ),
             (Outcome::NotStored, false),
             (Outcome::Nothing, false),
-            (Outcome::NoResponse(NoResponse::Late), false),
+            (Outcome::NoResponse(NoResponse::NotInTime), false),
         ] {
             told.send_replace(Some(outcome));
             assert_eq!(fetcher.has_file(&key), expected);
