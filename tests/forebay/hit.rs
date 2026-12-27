@@ -76,15 +76,18 @@ async fn a_fresh_object_is_the_response_with_its_age() {
             *request.method_mut() = method.clone();
             let response = client.send(request).await;
             assert_eq!(response.status(), status, "{method}");
-            let expected = [
+            let mut expected = headers(&[
                 DATE,
                 ("age", "59"),
                 ("x-a", "1"),
                 ("x-a", "2"),
                 ("content-length", length),
                 ("cache-status", "forebay; hit; ttl=1"),
-            ];
-            assert_eq!(*response.headers(), headers(&expected), "{method}");
+            ]);
+            if status == StatusCode::OK {
+                expected.extend(headers(&[("accept-ranges", "bytes")]));
+            }
+            assert_eq!(*response.headers(), expected, "{method}");
             let got = client::body(response).await.unwrap();
             let is_right = got == if method == Method::HEAD { b"" } else { body };
             assert!(is_right, "{method} {status} got {} bytes", got.len());

@@ -82,7 +82,6 @@ async fn a_hit_is_a_304_when_the_conditions_match_and_whole_when_not() {
         (("if-match", "\"b\""), false),
         (("if-unmodified-since", EARLIER), false),
         (("if-range", "\"a\""), false),
-        (("range", "bytes=0-1"), false),
     ] {
         for method in [Method::GET, Method::HEAD] {
             let response = send(&forebay, method.clone(), condition).await;

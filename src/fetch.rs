@@ -204,6 +204,18 @@ impl Fetcher {
         self.running.lock().values().filter(is_fetch).count()
     }
 
+    /// Whether a fetch runs for `key` and has told of a file to read: the one
+    /// that it writes, or that of an object that is served as it failed. A fetch
+    /// that still waits for a head has told of none. This does not wait.
+    pub fn has_file(&self, key: &Key) -> bool {
+        match self.running.lock().get(key) {
+            Some(Occupant::Fetch { outcome, .. }) => {
+                outcome.borrow().as_ref().is_some_and(Outcome::has_file)
+            }
+            Some(Occupant::Purge(_)) | None => false,
+        }
+    }
+
     /// Joins the fetch that runs for `key`, or starts one, which goes on
     /// when nobody waits for it, also when what this gives is dropped at
     /// once.
@@ -889,6 +901,19 @@ enum Outcome {
     NoResponse(NoResponse),
 }
 
+impl Outcome {
+    /// Whether there is a file to read.
+    fn has_file(&self) -> bool {
+        match self {
+            Self::Stored { .. }
+            | Self::TooLarge { .. }
+            | Self::Refreshed { .. }
+            | Self::Stale { .. } => true,
+            Self::NotStored | Self::Nothing | Self::NoResponse(_) => false,
+        }
+    }
+}
+
 /// The requests that wait for a fetch, as it sees them.
 struct Waiters {
     outcome: watch::Sender<Option<Outcome>>,
@@ -1046,16 +1071,22 @@ fn fetch_request<B>(request: &Request<B>) -> Request<()> {
     *fetch.uri_mut() = request.uri().clone();
     *fetch.headers_mut() = request.headers().clone();
     let headers = fetch.headers_mut();
-    // First, as `Connection` may name what is added.
-    remove_connection_headers(headers);
+    ask_for_no_encoding(headers);
     for name in &CONDITIONS {
         headers.remove(name);
     }
+    fetch
+}
+
+/// Has a request without a body ask for the form that an object has, whatever
+/// it asked for before. The headers of its connection are removed.
+pub fn ask_for_no_encoding(headers: &mut HeaderMap) {
+    // First, as `Connection` may name what is added.
+    remove_connection_headers(headers);
     headers.insert(
         header::ACCEPT_ENCODING,
         HeaderValue::from_static("identity"),
     );
-    fetch
 }
 
 fn log_not_read(key: &Key, error: &io::Error) {
@@ -1229,6 +1260,68 @@ mod tests {
                 assert_eq!(named.as_ref(), expected, "{before}, purged: {is_cut}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_fetch_has_a_file_once_it_has_told_of_one() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = Store::open(dir.path(), u64::MAX, now).unwrap();
+        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
+        let key = Key::new("www.example.com", "/");
+        let writer = store.write(&key, head(over_at(now))).await.unwrap();
+        let object = writer.source();
+        let from = Authority::from_static("192.0.2.10:8080");
+        assert!(!fetcher.has_file(&key), "nothing runs");
+
+        let (told, outcome) = watch::channel(None);
+        let link = Arc::new(Link::default());
+        let fetch = Occupant::Fetch { outcome, link };
+        fetcher.running.lock().insert(key.clone(), fetch);
+        assert!(!fetcher.has_file(&key), "it has no head");
+        for (outcome, expected) in [
+            (
+                Outcome::Stored {
+                    object: object.clone(),
+                    from: from.clone(),
+                },
+                true,
+            ),
+            (
+                Outcome::TooLarge {
+                    object: object.clone(),
+                    from: from.clone(),
+                },
+                true,
+            ),
+            (
+                Outcome::Refreshed {
+                    object: object.clone(),
+                    from,
+                },
+                true,
+            ),
+            (
+                Outcome::Stale {
+                    object,
+                    failure: None,
+                },
+                true,
+            ),
+            (Outcome::NotStored, false),
+            (Outcome::Nothing, false),
+            (Outcome::NoResponse(NoResponse::Late), false),
+        ] {
+            told.send_replace(Some(outcome));
+            assert_eq!(fetcher.has_file(&key), expected);
+        }
+
+        let other = Key::new("www.example.com", "/other");
+        assert!(!fetcher.has_file(&other));
+        let Ok((_place, _)) = fetcher.running.take_for_purge(&key) else {
+            panic!("no other purge runs");
+        };
+        assert!(!fetcher.has_file(&key), "a purge runs");
     }
 
     #[tokio::test]

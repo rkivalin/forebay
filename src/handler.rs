@@ -12,7 +12,7 @@ use std::{
 
 use http_body_util::Full;
 use hyper::{
-    HeaderMap, Method, Request, Response, StatusCode,
+    Method, Request, Response, StatusCode,
     body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint},
     header::{self, HeaderValue},
     http::uri::Authority,
@@ -24,9 +24,12 @@ use crate::{
     config::Route,
     fetch::{
         Answer, Destination, Fetched, Fetcher, NoResponse, NotStored, UpstreamBody, add_date,
-        has_unknown_coding,
+        ask_for_no_encoding, has_unknown_coding,
     },
-    policy::{self, Key, ObjectDecision, ObjectState, PassReason, RequestDecision, StaleReason},
+    policy::{
+        self, Key, ObjectDecision, ObjectState, Part, PartDecision, PassReason, RequestDecision,
+        StaleReason,
+    },
     route,
     store::{Reader, Store},
     token::Token,
@@ -203,7 +206,12 @@ impl Handler {
         log: &mut LogLine,
     ) -> Result<(Response<Content>, Member), OwnResponse> {
         let is_head = request.method() == Method::HEAD;
+        let is_far = policy::asked_part(request.method(), request.headers())
+            .is_some_and(|part| !part.is_near_the_start());
         let (fwd, waiting) = loop {
+            // Before the store is asked: the object of a fetch that ends in
+            // between is found there.
+            let is_beyond_reach = is_far && !self.fetcher.has_file(key);
             // In this order: a failure that the state has is not after `now`.
             let object = self.store.state(key);
             let now = (self.clock)();
@@ -230,7 +238,7 @@ impl Handler {
                         let _ = self.fetcher.join(key, Some(object), &request, to);
                     }
                 }
-                return Ok((object_response(request.headers(), reader, now), member));
+                return Ok((object_response(&request, reader, now), member));
             }
             log.cache = Some("miss");
             // An object that would be served and was not given counts as
@@ -242,6 +250,10 @@ impl Handler {
                 let response = self.pass(request, to, log).await?.response;
                 let member = Member::forwarded("uri-miss", response.status());
                 return Ok((response.map(Content::Upstream), member));
+            }
+            if is_absent && is_beyond_reach {
+                let answer = self.pass_looked_up(request, to, log).await?;
+                return Ok(from_upstream(answer.response, "uri-miss", Some("range")));
             }
             if let Some(waiting) = self.fetcher.join(key, object, &request, to) {
                 break (if is_absent { "uri-miss" } else { "stale" }, waiting);
@@ -258,6 +270,10 @@ impl Handler {
                 detail,
                 from,
             } => {
+                if is_far_from_what_is_written(&request, &object) {
+                    let answer = self.pass_looked_up(request, to, log).await?;
+                    return Ok(from_upstream(answer.response, "partial", None));
+                }
                 log.upstream = Some(from);
                 let member = Member {
                     is_stored: detail.is_none(),
@@ -295,12 +311,12 @@ impl Handler {
                 return Ok(from_upstream(response, fwd, detail));
             }
             Fetched::Nothing => {
-                let answer = self.pass(request, to, log).await?;
+                let answer = self.pass_looked_up(request, to, log).await?;
                 let detail = answer.detail();
                 return Ok(from_upstream(answer.response, fwd, detail));
             }
         };
-        Ok((object_response(request.headers(), reader, now), member))
+        Ok((object_response(&request, reader, now), member))
     }
 
     /// Gives a reader of the object with this key and says what the object is,
@@ -324,6 +340,20 @@ impl Handler {
         let times = reader.head().times;
         let decision = policy::decide_object(&ObjectState { times, ..state }, now);
         (decision != ObjectDecision::NeedsFetch).then_some((reader, decision))
+    }
+
+    /// Passes a request that was looked up. A GET with a `Range` asks for no
+    /// encoding: the client counts its bytes in the form that an object has.
+    async fn pass_looked_up(
+        &self,
+        mut request: Request<Incoming>,
+        to: &Destination,
+        log: &mut LogLine,
+    ) -> Result<Answer, OwnResponse> {
+        if request.method() == Method::GET && request.headers().contains_key(header::RANGE) {
+            ask_for_no_encoding(request.headers_mut());
+        }
+        self.pass(request, to, log).await
     }
 
     /// Sends the request to the upstream and gives its response, or the
@@ -559,7 +589,7 @@ fn is_registered_name(name: &str) -> bool {
 
 /// Adds forebay's member after those that `Cache-Status` already has.
 fn with_cache_status(mut response: Response<Content>, member: Member) -> Response<Content> {
-    let member = HeaderValue::from_str(&member.to_string()).expect("a member is visible ASCII");
+    let member = visible(&member.to_string());
     response.headers_mut().append(header::CACHE_STATUS, member);
     response
 }
@@ -647,7 +677,8 @@ fn passed(reason: PassReason, status: StatusCode) -> Member {
 }
 
 /// A response of the upstream to a request that was looked up. `detail` is
-/// why it is not stored, if there is more to say than its status.
+/// why it is not stored or why the upstream was asked, if there is more to say
+/// than its status and `fwd`.
 fn from_upstream(
     response: Response<UpstreamBody>,
     fwd: &'static str,
@@ -660,32 +691,99 @@ fn from_upstream(
     (response.map(Content::Upstream), member)
 }
 
-/// The response that an object is at `now` to a request with these headers: the
-/// whole object, or a 304 when the request has conditions that match it. hyper
+/// The response that an object is at `now` to a request: the whole object or a
+/// part of it, or a 304 when the request has conditions that match it. hyper
 /// leaves the body out for a HEAD.
-fn object_response(request: &HeaderMap, reader: Reader, now: SystemTime) -> Response<Content> {
+fn object_response<B>(
+    request: &Request<B>,
+    mut reader: Reader,
+    now: SystemTime,
+) -> Response<Content> {
     let head = reader.head();
-    let mut response = Response::new(());
-    let is_not_modified = policy::is_not_modified(request, head.status, &head.headers);
-    if is_not_modified {
+    let age = head.times.age(now).into();
+    if policy::is_not_modified(request.headers(), head.status, &head.headers) {
+        let mut response = Response::new(Content::Own(Full::default()));
         *response.status_mut() = StatusCode::NOT_MODIFIED;
         *response.headers_mut() = policy::not_modified_headers(&head.headers);
-    } else {
-        *response.status_mut() = head.status;
-        *response.headers_mut() = head.headers.clone();
+        response.headers_mut().insert(header::AGE, age);
+        return response;
     }
-    response
-        .headers_mut()
-        .insert(header::AGE, head.times.age(now).into());
-    if is_not_modified {
-        return response.map(|()| Content::Own(Full::default()));
+    let decision = part_of_object(request, &reader);
+    if let PartDecision::Outside { length } = decision {
+        return outside_response(length, now);
+    }
+    let mut response = Response::new(());
+    *response.status_mut() = head.status;
+    *response.headers_mut() = head.headers.clone();
+    let headers = response.headers_mut();
+    headers.insert(header::AGE, age);
+    headers.remove(header::ACCEPT_RANGES);
+    if head.status == StatusCode::OK {
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     }
     if let Some(length) = reader.body_length() {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_LENGTH, length.into());
+        headers.insert(header::CONTENT_LENGTH, length.into());
+    }
+    if let PartDecision::Part { part, length } = decision {
+        set_part(&mut response, part, length);
+        reader = reader.of_part(part);
     }
     response.map(|()| Content::Object(ObjectBody::new(reader)))
+}
+
+/// How much of the body of an object answers a request that has no conditions
+/// that match it.
+fn part_of_object<B>(request: &Request<B>, reader: &Reader) -> PartDecision {
+    let head = reader.head();
+    let length = reader
+        .body_length()
+        .or_else(|| policy::content_length(&head.headers));
+    policy::decide_part(
+        request.method(),
+        request.headers(),
+        head.status,
+        &head.headers,
+        length,
+    )
+}
+
+/// Whether a request is answered by a part of an object that is too far from
+/// what is written of it by now.
+fn is_far_from_what_is_written<B>(request: &Request<B>, reader: &Reader) -> bool {
+    let head = reader.head();
+    match part_of_object(request, reader) {
+        PartDecision::Part { part, .. } => {
+            !policy::is_not_modified(request.headers(), head.status, &head.headers)
+                && !policy::is_near(part.first, reader.written())
+        }
+        PartDecision::Whole | PartDecision::Outside { .. } => false,
+    }
+}
+
+/// Makes the 206 for a part of a body of `length` bytes of the head of a whole
+/// response.
+fn set_part<B>(response: &mut Response<B>, part: Part, length: u64) {
+    *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+    let headers = response.headers_mut();
+    let range = format!("bytes {}-{}/{length}", part.first, part.last);
+    headers.insert(header::CONTENT_RANGE, visible(&range));
+    headers.insert(header::CONTENT_LENGTH, part.length().into());
+}
+
+/// The 416 to a request for a part that a body of `length` bytes does not have.
+fn outside_response(length: u64, now: SystemTime) -> Response<Content> {
+    let mut response = Response::new(Content::Own(Full::default()));
+    *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_RANGE, visible(&format!("bytes */{length}")));
+    headers.insert(header::CONTENT_LENGTH, 0.into());
+    add_date(headers, now);
+    response
+}
+
+/// A value of a header that forebay makes itself.
+fn visible(value: &str) -> HeaderValue {
+    HeaderValue::from_str(value).expect("it is visible ASCII")
 }
 
 /// The response to a request that the upstream gave none to.

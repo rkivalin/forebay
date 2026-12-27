@@ -128,6 +128,7 @@ async fn a_304_refreshes_the_object_for_everyone_and_after_a_restart() {
             ("x-both", "3"),
             ("x-new", "4"),
             ("content-length", "8"),
+            ("accept-ranges", "bytes"),
             ("age", age),
             ("cache-status", member),
         ])

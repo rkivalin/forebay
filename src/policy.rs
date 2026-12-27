@@ -415,7 +415,7 @@ pub fn decide_response(
 
 /// The length that `Content-Length` says, or `None` when there is none that
 /// can be read.
-fn content_length(headers: &HeaderMap) -> Option<u64> {
+pub fn content_length(headers: &HeaderMap) -> Option<u64> {
     let length = headers.get(header::CONTENT_LENGTH)?;
     length.to_str().ok()?.parse().ok()
 }
