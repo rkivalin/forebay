@@ -123,6 +123,7 @@ suffix = [".tar.zst", ".tar.zst.sig"]
 upstream = ["mirror.example.net:80", "mirror.example.org:80"]
 upstream_host = "address"
 lifetime = "365d"
+eviction_order = -1
 
 [[route]]
 host = "mirror.example.com"
@@ -175,6 +176,9 @@ late_after = "8s"
   response of the route may be served stale, as by the directive of that
   name, when its `Cache-Control` has none (§6). They are written as
   `lifetime` is.
+- `eviction_order` says whose objects go first when room is needed (§8):
+  those of the route with the lowest number. It is a whole number, 0
+  unless the route says otherwise, and may be below 0.
 - `head_timeout` is how long the head of a response has to arrive,
   counted from when the request began or its body last moved, and
   `body_timeout` is how long a body may stand still. Each is 60 seconds
@@ -529,10 +533,10 @@ been written and the clients follow the file. Without it a power failure
 could leave a file of the right length and the wrong content.
 
 The index holds, for each object in memory, the hash of its key, its size,
-when it was born, its four times, when it was last used and when a fetch
-for it last failed. A hit reads the head and the body from the file, and
-compares the key in the meta with its own: on a difference the object is
-treated as absent.
+when it was born, its four times, its `eviction_order`, when it was last
+used and when a fetch for it last failed. A hit reads the head and the
+body from the file, and compares the key in the meta with its own: on a
+difference the object is treated as absent.
 
 At start forebay finds the file `forebay_marker` or writes it, and takes
 the lock on it (§4), before it changes anything else. A directory that
@@ -544,10 +548,22 @@ one past its keep time. A file that the system does not let it read
 stays, and is logged. It listens when that is done.
 
 When the files together pass `size`, forebay removes objects until they
-are at nine tenths of it: first those past their keep time, then the ones
-that were used longest ago. A hit writes the time of use without a lock.
-A new object counts as last used when its body ended, and after a restart
-an object counts as last used when it was born.
+are at nine tenths of it: first those past their keep time, then those
+with the lowest `eviction_order` (§4), and among these the ones that were
+used longest ago. So an object goes for room only when none with a lower
+number is left, and a route with a low number may keep nothing while the
+others fill the cache. The room that is made is the same whatever the
+numbers are: where the objects of the low numbers are not enough to come
+down to nine tenths, those of the next go too. A hit writes the time of
+use without a lock. A new object counts as last used when its body ended,
+and after a restart an object counts as last used when it was born.
+
+An object has the `eviction_order` of the route that the last request for
+it took. The number is in the index and not in the file: at a start an
+object gets that of the route that takes its key, and goes before all
+others when no route does. So after a configuration that was read again
+(§10), an object that no request asks for keeps the number that it had
+until the next start.
 
 ## 9. Purge
 
@@ -601,9 +617,10 @@ response. An address that the new file names too keeps what is known of
 it: that it is down, the tries to reach it and the connections that are
 kept (§7). One that it names no more is forgotten when the requests of
 before have ended, and a new one counts as up. An object stays as it was
-stored. A file that a start would refuse, or one that has another `listen`
-or `[cache]`, changes nothing: forebay logs why and goes on as it was. It
-logs that it took a file over, too.
+stored, and gets the `eviction_order` of its route with the next request
+for it (§8). A file that a start would refuse, or one that has another
+`listen` or `[cache]`, changes nothing: forebay logs why and goes on as it
+was. It logs that it took a file over, too.
 
 `forebay --check` reads the configuration and the token as a start does,
 opens nothing, and says by its exit status whether forebay can use them.
@@ -646,6 +663,7 @@ the next start refuses it.
 7. **Restarts.** A socket that systemd hands over, so that a restart
    refuses no connection, and a configuration that is read again without
    one.
+8. **What goes first.** An order of eviction by route.
 
 After the third the prototype is tried in front of a real origin and
 measured against an established cache. The fourth is what that trial asks
@@ -654,6 +672,8 @@ or takes up a download where it broke off. The sixth is what files take
 that servers of others hold: such a server gives no lifetime, and is known
 by a name of its own. The seventh is for a front proxy that has no other
 server to go to while forebay is away: every client of it meets a restart.
+The eighth is for a cache that large files share with small ones that
+matter more.
 
 ## 13. Later
 
