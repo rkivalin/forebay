@@ -165,10 +165,21 @@ stale_if_error = "1d"
   response of the route may be served stale, as by the directive of that
   name, when its `Cache-Control` has none (§6). They are written as
   `lifetime` is.
-- A connection to the upstream has 5 seconds to open, the head of a
-  response 60 seconds to arrive, counted from when the body of the
-  request last moved, and a body may stand still for 60 seconds. A fetch
-  is late after 15 seconds (§7). These are fixed.
+- `head_timeout` is how long the head of a response has to arrive,
+  counted from when the request began or its body last moved, and
+  `body_timeout` is how long a body may stand still. Each is 60 seconds
+  unless the route says otherwise. `late_after` is when a fetch is late
+  (§7), and is 15 seconds unless the route says otherwise. The three are
+  written as `lifetime` is, and zero is refused. More than a year counts
+  as a year.
+- A connection to the upstream has 5 seconds to open. That is fixed: it is
+  of an address, and an address is the same one in every route that names
+  it (§7). Looking up a name and opening the connection count into the
+  time of the head. So a `head_timeout` of 5 seconds or less is refused:
+  it would always end before an address that takes no connection is found
+  out, and the request would never go on to the next. One that is little
+  longer can still end first, where a name is slow to look up or has
+  addresses of both families, each of which has the 5 seconds.
 - forebay makes `dir` when it is not there, and writes a file
   `forebay_marker` into a directory that it made or found empty. It does
   not start on a directory that has anything in it and no such file: a
@@ -418,13 +429,15 @@ at once. Without this every request would wait for an origin that is down
 before it got the stale object.
 
 A fetch for an object that is there is **late** when the head of a
-response has not arrived 15 seconds after the fetch started. If the
-object's if-error time has not passed then, everyone who waits gets the
-object, and so does every request that comes while the fetch still runs.
-The fetch goes on behind them, and what it gives in the end counts as
-above: it may store, refresh or remove the object, and when it fails, the
-10 seconds begin. So an origin that takes a request and does not answer
-costs a client 15 seconds, and not the 60 that the head has. An object
+response has not arrived by the `late_after` of its route, counted from
+when the fetch started: 15 seconds unless the route says otherwise (§4).
+If the object's if-error time has not passed then, everyone who waits gets
+the object, and so does every request that comes while the fetch still
+runs. The fetch goes on behind them, and what it gives in the end counts
+as above: it may store, refresh or remove the object, and when it fails,
+the 10 seconds begin. So an origin that takes a request and does not
+answer costs a client that time, and not the time that the head has. A
+route whose clients give up sooner than that has a shorter one. An object
 whose if-error time has passed is not served so, and its requests wait for
 the fetch. Neither is a fetch late that a purge has cut off (§9): the
 object is gone for those who wait.
@@ -444,10 +457,10 @@ with a 502, 503 or 504, which says that this server cannot answer now and
 nothing about the others. Each address is asked once at most, in the order
 of the list. What the fetch gives is the last response that came, and it
 is without a response only when no address gave one. Nothing else moves a
-fetch on: not a head that does not come in its 60 seconds, not a
-connection that broke twice, and not a 500. A pass that is a GET or a HEAD
-without a body goes on in the same way. Any other pass goes to the first
-address that is up and to no other.
+fetch on: not a head that does not come in its time, not a connection that
+broke twice, and not a 500. A pass that is a GET or a HEAD without a body
+goes on in the same way. Any other pass goes to the first address that is
+up and to no other.
 
 An address is **down** from the moment a connection to it does not open,
 for whatever request, and no request is sent to it while it is. What
@@ -468,8 +481,9 @@ one whose connection did not open: a fetch has failed, and a pass gets a
 down, and each request that may go on finds that out for itself.
 
 Apart from a fetch that is late, the upstream's timeouts are the only
-limit on how long a request waits for a fetch, and the 5 seconds to open
-count anew for each address that is asked.
+limit on how long a request waits for a fetch. The 5 seconds to open and
+the time of the head count anew for each address that is asked, and for a
+request that is sent once more.
 
 ## 8. The store
 
@@ -586,8 +600,8 @@ start to remove.
 5. **Range.** A part of a body from the file, the pass for a part that
    the file is far from, and a part of a response that is not stored.
 6. **Origins of others.** A route by the end of a path, a lifetime and
-   the times to serve stale for the responses that give none, and for
-   each address its own name as `Host`.
+   the times to serve stale for the responses that give none, the times
+   that a fetch has, and for each address its own name as `Host`.
 
 After the third the prototype is tried in front of a real origin and
 measured against an established cache. The fourth is what that trial asks
@@ -607,8 +621,8 @@ Each says where it would meet the code that the prototype has.
   on to the next address when nothing of it was written; a `Host` that is
   written out for each address. `fetch` asks an upstream for an address,
   and all of this is behind that call.
-- **The upstream otherwise**: TLS, a `Host` of its own, timeouts as
-  settings, more tries of a fetch.
+- **The upstream otherwise**: TLS, a `Host` of its own, the time to open
+  a connection as a setting, more tries of a fetch.
 - **Compression by the origin.** forebay sends the upstream one of a few
   forms of the client's `Accept-Encoding` and stores a variant for each. A
   variant is an object under the key and the values that `Vary` names,
@@ -659,10 +673,9 @@ Each says where it would meet the code that the prototype has.
   more kinds of route and more decisions at the request, and `fetch` and
   the store do not change. It asks for other ideas of this list first:
   WebSocket, probes of the addresses, a changed configuration without a
-  restart, a start that listens at once, timeouts by route and metrics by
-  route. Every site then waits on forebay, where a cache alone can be gone
-  around when it fails, so a host moves when what it needs is there, one
-  at a time.
+  restart, a start that listens at once and metrics by route. Every site
+  then waits on forebay, where a cache alone can be gone around when it
+  fails, so a host moves when what it needs is there, one at a time.
 - **In place of the front proxy.** A listener with TLS, certificates read
   from files and read again on a signal, and HTTP/2. Limits on what a slow
   or hostile client may hold. TCP passed through for what is not HTTP.
