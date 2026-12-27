@@ -138,6 +138,10 @@ late_after = "8s"
   configuration with `listen` where there is such a socket is refused, and
   so is one without it where there is none: one place says where forebay
   listens.
+- forebay reads the file at its start, and again when it is told to
+  (§10). The routes and `[purge]` are then those of the new file. `listen`
+  and `[cache]` are of the start, and a file that has them otherwise is
+  refused whole when it is read again.
 - A route matches on `host`, compared whole, without a port and without
   regard to case, on `path` as a prefix, on `suffix` as an end, or on any
   of them together. `suffix` is one text or a list of them, and the path
@@ -198,8 +202,6 @@ late_after = "8s"
   whose body is larger than a tenth of `size` is not stored (§6).
 - Without `[purge]` nothing can be purged. The token is what the file
   holds, without a newline at its end.
-- The file is read at start. A change needs a restart, which keeps the
-  cache.
 
 ## 5. A request
 
@@ -591,6 +593,27 @@ systemd: a connection that comes between a stop and the next start waits
 there, and the forebay that starts answers it. So a client waits through a
 restart, for as long as the stop and the start take, and is not refused.
 
+On SIGHUP forebay reads its configuration and the token of a purge again.
+The routes and the token of the new file hold for every request that comes
+from then on. A request in progress and a fetch that runs end by the route
+that they began with, and a request that joins such a fetch gets its
+response. An address that the new file names too keeps what is known of
+it: that it is down, the tries to reach it and the connections that are
+kept (§7). One that it names no more is forgotten when the requests of
+before have ended, and a new one counts as up. An object stays as it was
+stored. A file that a start would refuse, or one that has another `listen`
+or `[cache]`, changes nothing: forebay logs why and goes on as it was. It
+logs that it took a file over, too.
+
+`forebay --check` reads the configuration and the token as a start does,
+opens nothing, and says by its exit status whether forebay can use them.
+A unit runs it before it sends the signal, so that a file that forebay
+refuses fails where the change was asked for. The check knows neither the
+forebay that runs nor whether systemd hands over a socket. So a file with
+another `listen` or `[cache]` passes it, and only the log says that it was
+refused. One whose `listen` does not go with the socket passes it too, and
+the next start refuses it.
+
 ## 11. Tests
 
 - `policy` is tested by tables: a request and a response in, a decision
@@ -621,7 +644,8 @@ restart, for as long as the stop and the start take, and is not refused.
    the times to serve stale for the responses that give none, the times
    that a fetch has, and for each address its own name as `Host`.
 7. **Restarts.** A socket that systemd hands over, so that a restart
-   refuses no connection.
+   refuses no connection, and a configuration that is read again without
+   one.
 
 After the third the prototype is tried in front of a real origin and
 measured against an established cache. The fourth is what that trial asks
@@ -682,7 +706,8 @@ Each says where it would meet the code that the prototype has.
   memory of a key whose response is not stored, so that its requests do
   not wait for one another; `CDN-Cache-Control`; WebSocket; HTTP/2 from
   the front proxy; the PROXY protocol.
-- **Operation**: a changed configuration without a restart; metrics.
+- **Operation**: metrics; a `size` of the cache that changes without a
+  restart.
 - **The rules of the front proxy.** The front proxy keeps TLS, HTTP/2 and
   HTTP/3, and what is not HTTP, and sends every HTTP request to forebay as
   its one backend. What it decided moves here: which upstream takes a host
@@ -692,10 +717,10 @@ Each says where it would meet the code that the prototype has.
   turn the cache off, and every request of it is then a pass. These are
   more kinds of route and more decisions at the request, and `fetch` and
   the store do not change. It asks for other ideas of this list first:
-  WebSocket, probes of the addresses, a changed configuration without a
-  restart, a start that listens at once and metrics by route. Every site
-  then waits on forebay, where a cache alone can be gone around when it
-  fails, so a host moves when what it needs is there, one at a time.
+  WebSocket, probes of the addresses, a start that listens at once and
+  metrics by route. Every site then waits on forebay, where a cache alone
+  can be gone around when it fails, so a host moves when what it needs is
+  there, one at a time.
 - **In place of the front proxy.** A listener with TLS, certificates read
   from files and read again on a signal, and HTTP/2. Limits on what a slow
   or hostile client may hold. TCP passed through for what is not HTTP.
