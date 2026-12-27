@@ -404,36 +404,45 @@ async fn a_part_of_an_object_is_read_from_its_file_however_far_it_is() {
 
 #[tokio::test]
 async fn a_304_gives_a_part_of_the_object_however_far_it_is() {
-    let mut origin = Origin::start().await;
-    let forebay = start_large(&origin).await;
-    let lines = [("cache-control", "max-age=60"), ("etag", "\"a\"")];
-    store(&forebay, &mut origin, large(&lines)).await;
-    forebay.clock.advance(60);
-    let logged = log::lines().len();
-    let end = LARGE_LENGTH - 1;
-    let requests = [
-        ("bytes=-5".to_owned(), end - 4, end),
-        (range(LAST_NEAR + 1, end), LAST_NEAR + 1, end),
-        (range(0, 99), 0, 99),
-    ];
-    let waiting = send_all(&forebay, requests.iter().map(|(range, ..)| ranged(range))).await;
-    let exchange = fetch(&mut origin).await;
-    assert_eq!(exchange.request.headers["if-none-match"], "\"a\"");
-    exchange.answer(response(StatusCode::NOT_MODIFIED, &[], whole("")));
-    let joined = ["", "; collapsed", "; collapsed"];
-    for ((response, (_, first, last)), joined) in waiting.into_iter().zip(&requests).zip(joined) {
-        let response = response.await.unwrap();
-        let member = format!("forebay; fwd=stale; fwd-status=304; stored{joined}");
-        assert_eq!(cache_status(&response), member);
-        assert_eq!(response.headers()["age"], "0");
-        assert_eq!(response.headers()["accept-ranges"], "bytes");
-        check_part_of_large(response, *first, *last).await;
+    for has_length in [true, false] {
+        let mut origin = Origin::start().await;
+        let forebay = start_large(&origin).await;
+        let lines = [("cache-control", "max-age=60"), ("etag", "\"a\"")];
+        let mut object = large(&lines);
+        if !has_length {
+            let (mut sender, parts) = in_parts();
+            tokio::spawn(async move { sender.send_data(LARGE.clone()).await });
+            *object.body_mut() = parts;
+        }
+        store(&forebay, &mut origin, object).await;
+        forebay.clock.advance(60);
+        let logged = log::lines().len();
+        let end = LARGE_LENGTH - 1;
+        let requests = [
+            ("bytes=-5".to_owned(), end - 4, end),
+            (range(LAST_NEAR + 1, end), LAST_NEAR + 1, end),
+            (range(0, 99), 0, 99),
+        ];
+        let waiting = send_all(&forebay, requests.iter().map(|(range, ..)| ranged(range))).await;
+        let exchange = fetch(&mut origin).await;
+        assert_eq!(exchange.request.headers["if-none-match"], "\"a\"");
+        exchange.answer(response(StatusCode::NOT_MODIFIED, &[], whole("")));
+        let joined = ["", "; collapsed", "; collapsed"];
+        for ((response, (_, first, last)), joined) in waiting.into_iter().zip(&requests).zip(joined)
+        {
+            let response = response.await.unwrap();
+            let member = format!("forebay; fwd=stale; fwd-status=304; stored{joined}");
+            assert_eq!(cache_status(&response), member);
+            assert_eq!(response.headers()["age"], "0");
+            assert_eq!(response.headers()["accept-ranges"], "bytes");
+            check_part_of_large(response, *first, *last).await;
+        }
+        origin.got_nothing();
+        forebay.shutdown().await;
+        let lines = requests_logged_after(logged);
+        let is_part = |line: &&String| line.contains(r#"status=206 cache="revalidated""#);
+        assert_eq!(lines.iter().filter(is_part).count(), 3, "{lines:#?}");
     }
-    origin.got_nothing();
-    forebay.shutdown().await;
-    let lines = requests_logged_after(logged);
-    let is_part = |line: &&String| line.contains(r#"status=206 cache="revalidated""#);
-    assert_eq!(lines.iter().filter(is_part).count(), 3, "{lines:#?}");
 }
 
 #[tokio::test]

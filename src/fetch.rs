@@ -454,7 +454,8 @@ impl Fetcher {
     }
 
     /// Stores an object again with new times and with the headers of a 304
-    /// laid over its own, unless the fetch is cut off. When its body cannot be
+    /// laid over its own, unless the fetch is cut off. Its head says how long
+    /// the body is while that is still copied. When its body cannot be
     /// read, it is removed. When it cannot be stored for another reason, the
     /// store stays as it was.
     async fn refresh(
@@ -466,10 +467,15 @@ impl Fetcher {
         from: Authority,
         waiters: Waiters,
     ) {
+        let mut headers = policy::refreshed_headers(&object.head().headers, headers);
+        // The response that the body came with may have had none.
+        if let Some(length) = object.body_length() {
+            headers.insert(header::CONTENT_LENGTH, length.into());
+        }
         let head = Head {
             times,
             status: object.head().status,
-            headers: policy::refreshed_headers(&object.head().headers, headers),
+            headers,
         };
         let mut writer = match self.store.write(&place.key, head).await {
             Ok(writer) => writer,
@@ -1418,6 +1424,48 @@ mod tests {
             let expected = expected.map(Bytes::from);
             assert_eq!(stored, expected, "readable: {is_readable}, cut: {is_cut}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_refreshed_object_says_how_long_its_body_is_before_that_is_copied() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = Store::open(dir.path(), u64::MAX, now).unwrap();
+        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
+        let key = Key::new("www.example.com", "/");
+        let times = over_at(now);
+        // Its head has no length.
+        put(&store, &key, times, "old").await;
+        let object = store.read(&key, now).await.unwrap().unwrap();
+        assert_eq!(object.head().headers, HeaderMap::new());
+
+        let link = Arc::new(Link::default());
+        let place = Place {
+            key: key.clone(),
+            link: link.clone(),
+            running: fetcher.running.clone(),
+        };
+        let (outcome, mut told) = watch::channel(None);
+        let (own, _) = oneshot::channel();
+        let waiters = Waiters { outcome, own };
+        let headers = HeaderMap::new();
+        // The body does not end before this is dropped.
+        let changing = link.changing.lock().await;
+        let from = Authority::from_static("192.0.2.10:8080");
+        let refresh = fetcher.refresh(place, object, times, &headers, from, waiters);
+        let look = async {
+            let outcome = told.wait_for(Option::is_some).await.unwrap().clone();
+            let Some(Outcome::Refreshed { object, .. }) = outcome else {
+                panic!("the object is not refreshed");
+            };
+            let reader = object.reader();
+            assert_eq!(reader.body_length(), None, "the body has not ended");
+            let length = reader.head().headers.get(header::CONTENT_LENGTH);
+            assert_eq!(length, Some(&HeaderValue::from_static("3")));
+            drop(changing);
+        };
+        tokio::join!(refresh, look);
+        assert_eq!(stored(&store, &key, now).await, Some("old".into()));
     }
 
     #[tokio::test]
