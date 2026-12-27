@@ -40,15 +40,21 @@ use crate::{
 };
 
 /// How long an upstream has to send the head of its response, from when the
-/// body of the request last moved.
+/// request began or its body last moved, where the route does not say.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long the body of a response may stand still.
+/// How long the body of a response may stand still, where the route does not
+/// say.
 const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long those who wait for a fetch wait for the head of a response before
-/// they get the object that is there, where that may be served on a failure.
+/// they get the object that is there, where that may be served on a failure and
+/// the route does not say.
 const LATE_AFTER: Duration = Duration::from_secs(15);
+
+/// The longest time that a route may give. A longer one counts as this one: a
+/// deadline that is too far away cannot be told.
+const LONGEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// The headers of a client's request that ask for less than the response.
 const CONDITIONS: [HeaderName; 6] = [
@@ -60,24 +66,51 @@ const CONDITIONS: [HeaderName; 6] = [
     header::RANGE,
 ];
 
-/// Where a request goes, and what its route says of the response.
+/// What a route says of how long its requests may take. By default it says
+/// nothing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Timeouts {
+    /// How long the head of a response has to arrive, from when the request
+    /// began or its body last moved. It has to be longer than the
+    /// [`CONNECT_TIMEOUT`], which counts into it.
+    pub head: Option<Duration>,
+    /// How long the body of a response may stand still.
+    pub body: Option<Duration>,
+    /// How long after its start a fetch is late.
+    pub late_after: Option<Duration>,
+}
+
+/// Where a request goes, and what its route says of the response and of how
+/// long it may take.
 #[derive(Clone)]
 pub struct Destination {
     /// `None` where each address gets its own.
     host: Option<HeaderValue>,
     upstream: Upstream,
     times: RouteTimes,
+    head_timeout: Duration,
+    body_timeout: Duration,
+    late_after: Duration,
 }
 
 impl Destination {
     /// `host` is what every address of the upstream gets as `Host`, or `None`
     /// where each gets its own. It has to be visible ASCII.
-    pub fn new(host: Option<&str>, upstream: Upstream, times: RouteTimes) -> Self {
+    pub fn new(
+        host: Option<&str>,
+        upstream: Upstream,
+        times: RouteTimes,
+        timeouts: Timeouts,
+    ) -> Self {
         let host = host.map(|host| HeaderValue::from_str(host).expect("a host is visible ASCII"));
+        let or = |of_route: Option<Duration>, default| of_route.unwrap_or(default).min(LONGEST);
         Self {
             host,
             upstream,
             times,
+            head_timeout: or(timeouts.head, HEAD_TIMEOUT),
+            body_timeout: or(timeouts.body, BODY_TIMEOUT),
+            late_after: or(timeouts.late_after, LATE_AFTER),
         }
     }
 }
@@ -328,7 +361,7 @@ impl Fetcher {
         to: &Destination,
         waiters: Waiters,
     ) {
-        let late = Instant::now() + LATE_AFTER;
+        let late = Instant::now() + to.late_after;
         let key = &place.key;
         let object = self.read(key).await;
         let conditions = object.as_ref().map(|object| {
@@ -738,7 +771,7 @@ impl Fetcher {
         let request = request.map(|incoming| RequestBody { incoming, moved });
         let mut response = pin!(client.request(request));
         let mut response = loop {
-            let deadline = *last_move.borrow() + HEAD_TIMEOUT;
+            let deadline = *last_move.borrow() + to.head_timeout;
             match timeout_at(deadline, &mut response).await {
                 Ok(Ok(response)) => break response,
                 Ok(Err(error)) if error.is_connect() => {
@@ -753,7 +786,7 @@ impl Fetcher {
                     return Err(NoResponse::UnreadableHead);
                 }
                 Ok(Err(_)) => return Err(NoResponse::Broken),
-                Err(_) if *last_move.borrow() + HEAD_TIMEOUT > deadline => {}
+                Err(_) if *last_move.borrow() + to.head_timeout > deadline => {}
                 Err(_) => return Err(NoResponse::NotInTime),
             }
         };
@@ -779,6 +812,7 @@ impl Fetcher {
         add_date(response.headers_mut(), arrived);
         let response = response.map(|incoming| UpstreamBody {
             incoming,
+            longest_pause: to.body_timeout,
             timeout: None,
         });
         Ok(Answer {
@@ -1072,6 +1106,8 @@ impl HttpBody for RequestBody {
 /// too long.
 pub struct UpstreamBody {
     incoming: Incoming,
+    /// How long it may stand still.
+    longest_pause: Duration,
     /// Set while the upstream is waited for.
     timeout: Option<Pin<Box<Sleep>>>,
 }
@@ -1088,9 +1124,10 @@ impl HttpBody for UpstreamBody {
             self.timeout = None;
             return Poll::Ready(frame.map(|frame| frame.map_err(Into::into)));
         }
+        let longest_pause = self.longest_pause;
         let timeout = self
             .timeout
-            .get_or_insert_with(|| Box::pin(sleep(BODY_TIMEOUT)));
+            .get_or_insert_with(|| Box::pin(sleep(longest_pause)));
         ready!(timeout.as_mut().poll(cx));
         Poll::Ready(Some(Err("the body of the response stands still".into())))
     }
@@ -1510,7 +1547,7 @@ mod tests {
         let key = Key::new("www.example.com", "/");
         let address = Authority::from_static("127.0.0.1:1");
         let upstream = Upstream::for_each([&[address][..]]).remove(0);
-        let to = Destination::new(None, upstream, RouteTimes::default());
+        let to = Destination::new(None, upstream, RouteTimes::default(), Timeouts::default());
         let join = |object| fetcher.join(&key, object, &Request::new(()), &to);
 
         let times = over_at(now);

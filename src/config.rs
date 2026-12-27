@@ -14,6 +14,8 @@ use serde::{
     de::{self, SeqAccess, Visitor},
 };
 
+use crate::upstream::CONNECT_TIMEOUT;
+
 /// What the configuration file says. Its `FromStr` reads the text of one.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -81,6 +83,18 @@ pub struct Route {
     /// late, when it does not say so itself. `None` is the same as zero.
     #[serde(default, deserialize_with = "stale_if_error")]
     pub stale_if_error: Option<Duration>,
+    /// How long the head of a response has to arrive, if not as long as by
+    /// default. It is longer than a connection has to open.
+    #[serde(default, deserialize_with = "head_timeout")]
+    pub head_timeout: Option<Duration>,
+    /// How long the body of a response may stand still, if not as long as by
+    /// default. It is above zero.
+    #[serde(default, deserialize_with = "body_timeout")]
+    pub body_timeout: Option<Duration>,
+    /// When a fetch is late, counted from its start, if not when it is by
+    /// default. It is above zero.
+    #[serde(default, deserialize_with = "late_after")]
+    pub late_after: Option<Duration>,
 }
 
 /// What the upstream gets as `Host`.
@@ -209,6 +223,38 @@ fn stale_if_error<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Duration>, D::Error> {
     duration("stale_if_error", deserializer)
+}
+
+fn head_timeout<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Duration>, D::Error> {
+    let timeout = duration("head_timeout", deserializer)?;
+    if timeout.is_some_and(|timeout| timeout <= CONNECT_TIMEOUT) {
+        return Err(de::Error::custom(format!(
+            "`head_timeout` is too short: it must be longer than the \
+             {CONNECT_TIMEOUT:?} that a connection has to open"
+        )));
+    }
+    Ok(timeout)
+}
+
+fn body_timeout<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Duration>, D::Error> {
+    duration_above_zero("body_timeout", deserializer)
+}
+
+fn late_after<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Duration>, D::Error> {
+    duration_above_zero("late_after", deserializer)
+}
+
+fn duration_above_zero<'de, D: Deserializer<'de>>(
+    key: &str,
+    deserializer: D,
+) -> Result<Option<Duration>, D::Error> {
+    let duration = duration(key, deserializer)?;
+    if duration == Some(Duration::ZERO) {
+        return Err(de::Error::custom(format!(
+            "`{key}` is zero: it must be at least one second"
+        )));
+    }
+    Ok(duration)
 }
 
 fn duration<'de, D: Deserializer<'de>>(
@@ -414,6 +460,7 @@ upstream = ["mirror.example.net:80", "mirror.example.org:80"]
 upstream_host = "address"
 lifetime = "0s"
 stale_if_error = "1d"
+late_after = "8s"
 "#;
 
     #[test]
@@ -449,6 +496,9 @@ stale_if_error = "1d"
                         lifetime: None,
                         stale_while_revalidate: None,
                         stale_if_error: None,
+                        head_timeout: None,
+                        body_timeout: None,
+                        late_after: None,
                     },
                     Route {
                         host: Some("files.example.com".to_owned()),
@@ -459,6 +509,9 @@ stale_if_error = "1d"
                         lifetime: None,
                         stale_while_revalidate: None,
                         stale_if_error: None,
+                        head_timeout: None,
+                        body_timeout: None,
+                        late_after: None,
                     },
                     Route {
                         host: Some("mirror.example.com".to_owned()),
@@ -469,6 +522,9 @@ stale_if_error = "1d"
                         lifetime: Some(Duration::from_secs(31_536_000)),
                         stale_while_revalidate: None,
                         stale_if_error: None,
+                        head_timeout: None,
+                        body_timeout: None,
+                        late_after: None,
                     },
                     Route {
                         host: Some("mirror.example.com".to_owned()),
@@ -479,6 +535,9 @@ stale_if_error = "1d"
                         lifetime: Some(Duration::ZERO),
                         stale_while_revalidate: None,
                         stale_if_error: Some(Duration::from_secs(86_400)),
+                        head_timeout: None,
+                        body_timeout: None,
+                        late_after: Some(Duration::from_secs(8)),
                     },
                 ],
             }
@@ -502,6 +561,9 @@ stale_if_error = "1d"
         assert_eq!(config.routes[0].lifetime, None);
         assert_eq!(config.routes[0].stale_while_revalidate, None);
         assert_eq!(config.routes[0].stale_if_error, None);
+        assert_eq!(config.routes[0].head_timeout, None);
+        assert_eq!(config.routes[0].body_timeout, None);
+        assert_eq!(config.routes[0].late_after, None);
     }
 
     #[test]
@@ -564,29 +626,60 @@ stale_if_error = "1d"
 
     #[test]
     fn a_route_has_times_with_a_unit() {
-        for (key, position) in [
-            ("lifetime", 0),
-            ("stale_while_revalidate", 1),
-            ("stale_if_error", 2),
-        ] {
-            for (duration, seconds) in [("15m", 900), ("0s", 0)] {
-                let config = with_key(&format!("{key} = {duration:?}")).unwrap();
+        let too_short = "is too short: it must be longer than the 5s that a \
+                         connection has to open";
+        let zero = "is zero: it must be at least one second";
+        for (position, (key, least, why)) in [
+            ("lifetime", 0, ""),
+            ("stale_while_revalidate", 0, ""),
+            ("stale_if_error", 0, ""),
+            ("head_timeout", 6, too_short),
+            ("body_timeout", 1, zero),
+            ("late_after", 1, zero),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (duration, seconds) in [
+                ("15m", 900),
+                ("6s", 6),
+                ("5s", 5),
+                ("1s", 1),
+                ("18446744073709551615s", u64::MAX),
+                ("0s", 0),
+                ("0d", 0),
+            ] {
+                let config = with_key(&format!("{key} = {duration:?}"));
+                if seconds < least {
+                    let Err(error) = config else {
+                        panic!("{key} = {duration:?} is not refused");
+                    };
+                    let error = error.to_string();
+                    let expected = format!("`{key}` {why}");
+                    assert!(error.contains(&expected), "{expected:?} is not in: {error}");
+                    continue;
+                }
+                let config = config.unwrap();
                 let route = &config.routes[1];
-                let mut expected = [None; 3];
+                let mut expected = [None; 6];
                 expected[position] = Some(Duration::from_secs(seconds));
                 let times = [
                     route.lifetime,
                     route.stale_while_revalidate,
                     route.stale_if_error,
+                    route.head_timeout,
+                    route.body_timeout,
+                    route.late_after,
                 ];
                 assert_eq!(times, expected, "{key} = {duration:?}");
             }
-            let without_unit = format!(
-                "`{key}` is \"15\": it must be a whole number with a unit, one of \
-                 s, m, h and d, as in \"12h\""
-            );
+            let needs = "it must be a whole number with a unit, one of \
+                         s, m, h and d, as in \"12h\"";
+            let without_unit = format!("`{key}` is \"15\": {needs}");
+            let too_large = format!("`{key}` is \"18446744073709551616s\": {needs}");
             for (duration, expected) in [
                 (r#""15""#, &without_unit[..]),
+                (r#""18446744073709551616s""#, &too_large),
                 ("15", "invalid type: integer `15`, expected a string"),
             ] {
                 let error = with_key(&format!("{key} = {duration}"));

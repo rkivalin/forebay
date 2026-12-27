@@ -23,8 +23,8 @@ use crate::{
     Clock,
     config::{Route, UpstreamHost},
     fetch::{
-        Answer, Destination, Fetched, Fetcher, NoResponse, NotStored, UpstreamBody, add_date,
-        ask_for_no_encoding, has_unknown_coding,
+        Answer, Destination, Fetched, Fetcher, NoResponse, NotStored, Timeouts, UpstreamBody,
+        add_date, ask_for_no_encoding, has_unknown_coding,
     },
     policy::{
         self, Key, ObjectDecision, ObjectState, Part, PartDecision, PassReason, RequestDecision,
@@ -171,7 +171,12 @@ impl Handler {
             stale_while_revalidate: route.stale_while_revalidate,
             stale_if_error: route.stale_if_error,
         };
-        let to = Destination::new(host_for_all, self.upstreams[at].clone(), times);
+        let timeouts = Timeouts {
+            head: route.head_timeout,
+            body: route.body_timeout,
+            late_after: route.late_after,
+        };
+        let to = Destination::new(host_for_all, self.upstreams[at].clone(), times, timeouts);
         let decision =
             policy::decide_request(request.method(), &host, request.uri(), request.headers());
         let (response, member) = match decision {

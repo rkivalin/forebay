@@ -51,6 +51,9 @@ mod tests {
             lifetime: None,
             stale_while_revalidate: None,
             stale_if_error: None,
+            head_timeout: None,
+            body_timeout: None,
+            late_after: None,
         }
     }
 
