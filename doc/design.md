@@ -81,9 +81,10 @@ that a setting of a route, and later a script, will change. One takes a
 request and says whether it is looked up or passed, and under what key.
 The other takes a request and a response and says whether the response is
 stored, when it was born and the four times of §6. The rest say what an
-object is at a given time, whether a client's conditions match it, and
-what a response means to a fetch. A setting or a script changes a decision
-and never the code that acts on it.
+object is at a given time, whether a client's conditions match it, which
+part of it a request asks for and whether a file is near enough to that
+part, and what a response means to a fetch. A setting or a script changes
+a decision and never the code that acts on it.
 
 The time comes from a clock that is handed in. A test moves it by a month
 without waiting.
@@ -155,9 +156,10 @@ upstream = "192.0.2.11:8080"
 2. The route is found.
 3. A `PURGE` is handled by §9.
 4. The request is passed when its method is not GET or HEAD, when it has
-   an `Authorization` header, when it has a body, or when its
-   `Connection` names a header of the request itself (below). A pass
-   streams both bodies and stores nothing.
+   an `Authorization` header, when it has a body, when its `Connection`
+   names a header of the request itself, or when it is a GET with a
+   `Range` and an `If-Match` or an `If-Unmodified-Since` (both below). A
+   pass streams both bodies and stores nothing.
 5. The key is the host in lower case, with its port if it has one, the
    path and the query, as they came. A HEAD has the key of the GET.
 6. The index is asked for the object, and its times decide:
@@ -174,9 +176,54 @@ An object is sent with its stored status and headers, with an `Age` that
 is computed and a `Cache-Status` (§10). A stored 200 answers a client's
 `If-None-Match`, and without one its `If-Modified-Since`, with a 304 when
 they match, also while the object is still being written. A HEAD gets no
-body, whatever answers it. For an object a `Range` is not honored: the
-client gets the whole response, as RFC 9110 allows. A pass sends a `Range`
-on.
+body, whatever answers it.
+
+A GET may ask for a part of the body with `Range`: one range of bytes,
+given by its first and its last byte, by its first byte alone, or as a
+number of bytes at the end. An object that is a 200 answers with a 206,
+which has the headers of the object and a `Content-Range`, or with a 416
+when no byte of the body is in the part. A 304 goes before both. In four
+cases the client gets the whole response instead, as RFC 9110 allows:
+
+- The `Range` is anything else, such as several ranges or another unit.
+- The length of the body is not known: the object is still being written,
+  and its response had no `Content-Length`.
+- The body is empty.
+- The request has an `If-Range` that is neither the `ETag` of the object,
+  which must not be weak, nor its `Last-Modified`, which must be at least
+  a second before its `Date`.
+
+A response from an object that is a 200 has `Accept-Ranges: bytes`.
+
+A part is read from the file of the object, where it waits for the bytes
+that are not written yet. It is read there when it begins no more than
+8 MB beyond what the file has. Otherwise the request is passed with its
+`Range`: a client does not wait for a large body to arrive up to the part
+that it wants. So what is there decides:
+
+- An object in the store has its whole body, and a part of it is always
+  read from the file. So is a part of an object that a 304 has refreshed,
+  while its body is still copied.
+- A file that a fetch writes has what is written so far.
+- Where no fetch writes a file for the key, there is nothing. A part that
+  begins within the first 8 MB starts a fetch or joins one, as any
+  request does. One that begins later, or is counted from the end, is
+  passed and starts no fetch.
+
+A request for a stale object that waits for a fetch (step 6) waits for it
+whatever part it asks for, as a 304 costs no body, and the rule holds for
+what the fetch gives (§7).
+
+A request that was looked up and is passed with a `Range` asks the
+upstream for `Accept-Encoding: identity`, as a fetch does: the client
+counts its bytes in the form that an object has. Any other pass sends a
+`Range` on as it came.
+
+A GET with a `Range` and an `If-Match` or an `If-Unmodified-Since` is
+passed. With them a client asks whether the part that it has is still a
+part of the current response, and only the origin knows: the object may
+be older than what the client has. RFC 9111 leaves both to the origin,
+and forebay answers no 412 of its own.
 
 In both directions forebay removes the headers of the connection:
 `Connection` and what it names, `Keep-Alive`, `TE`, `Trailer`,
@@ -274,6 +321,13 @@ When the head of the response has arrived, the fetch is one of these:
   and the others ask the upstream themselves, and with no response at all
   everyone gets a 502, or a 504 after a timeout.
 
+A response that is not stored answers the `Range` of the request that
+started the fetch as an object does (§5), where it is a 200 with a
+`Content-Length`: with a 206, with a 416 or whole. For a 206 forebay
+drops the bytes before the part as they arrive, and closes the connection
+to the upstream after the part. It drops no more than 8 MB: for a part
+that begins later, the response is dropped and the request is passed.
+
 A fetch that fails after the body began removes its temporary file, and
 the clients that read it lose their connection: the response that they
 were promised cannot be completed. It is a failure like the others, and
@@ -359,7 +413,8 @@ removed. So nothing locks a file, and no file is half an object.
 
 A file under `tmp/` has a writer and any number of readers. The writer
 says how many bytes it has written and when it has finished. A reader
-reads up to there and waits for more.
+reads up to there and waits for more. It may begin anywhere in the body,
+and end before the body does.
 
 The sync costs the client nothing, as it comes after the last byte has
 been written and the clients follow the file. Without it a power failure
@@ -403,7 +458,8 @@ for it get its response, or ask the upstream themselves if it was a 304.
 Every response that comes from an object or from the upstream has a
 `Cache-Status` header (RFC 9211) that says what happened: a hit and the
 time it stays fresh, a miss and whether it was stored, a revalidation and
-how it ended, a stale object and why, a pass and why, and whether the
+how it ended, a stale object and why, a pass and why, a part that the
+upstream was asked for as the file was far from it, and whether the
 request joined a fetch of another. A response that forebay makes itself,
 such as the 404 without a route, has none.
 
@@ -440,10 +496,13 @@ start to remove.
 3. **Bounds.** Eviction and purge.
 4. **Addresses.** An upstream of more than one address: the order, the
    next address after a failure, and the addresses that are down.
+5. **Range.** A part of a body from the file, the pass for a part that
+   the file is far from, and a part of a response that is not stored.
 
 After the third the prototype is tried in front of a real origin and
 measured against an established cache. The fourth is what that trial asks
-for first.
+for first. The fifth is what a client needs that seeks in audio or video,
+or takes up a download where it broke off.
 
 ## 13. Later
 
@@ -488,12 +547,13 @@ Each says where it would meet the code that the prototype has.
   behind; a 304 that copies no body, with the head apart from it; the
   heads and the small bodies of what is used most in memory; reads that
   take no thread when the page is in memory; a floor of free space;
-  another order of eviction, such as SIEVE; a `Range` answered from the
-  file; parts of an object stored without the whole.
-- **HTTP**: more statuses; an object made stale by a POST to its URL;
-  memory of a key whose response is not stored, so that its requests do
-  not wait for one another; `CDN-Cache-Control`; WebSocket; HTTP/2 from
-  the front proxy; the PROXY protocol.
+  another order of eviction, such as SIEVE; parts of an object stored
+  without the whole.
+- **HTTP**: more statuses; several ranges in one request; an object made
+  stale by a POST to its URL; memory of a key whose response is not
+  stored, so that its requests do not wait for one another;
+  `CDN-Cache-Control`; WebSocket; HTTP/2 from the front proxy; the PROXY
+  protocol.
 - **Operation**: a changed configuration without a restart; metrics;
   packages; sockets handed over by systemd, so that an upgrade refuses no
   connection.
