@@ -63,6 +63,7 @@ from them, it says so, and the design holds.
   moves and a cache directory of its own.
 - `examples/` has what a package of forebay installs: the systemd unit and,
   for `systemd-sysusers`, the user that it runs as.
+- `release/publish.sh` publishes a release, as "Releases" says.
 - `.github/workflows/ci.yml` runs the checks below on GitHub.
 
 ## Build and test
@@ -71,6 +72,7 @@ from them, it says so, and the design holds.
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+shellcheck release/publish.sh
 ```
 
 `cargo run -- --config forebay.toml` runs forebay with a configuration by
@@ -103,7 +105,7 @@ same account is not.
 
 ## Code
 
-- Rust edition 2024 with the default `rustfmt` style. The three commands
+- Rust edition 2024 with the default `rustfmt` style. The four commands
   above pass before a commit.
 - Use the terms of `doc/design.md` §2 in names and docs: upstream, object,
   key, fresh, stale, validator, revalidation, fetch, pass, hit, miss.
@@ -137,3 +139,31 @@ Conventional commits: `type(scope): summary`, e.g.
 - Add a brief body only for what would be hard to understand from the
   diff. It doesn't retell the diff or the history of the change.
 - No `Co-Authored-By` or other attribution footer.
+
+## Releases
+
+A release is a signed tag, such as `v0.143`, and a GitHub release of it with
+its notes and no files. A package is built from the source of the tag.
+
+- The version is the base number, the first part of the version in
+  `Cargo.toml`, which stays `N.0.0`, and the build number, the count of
+  commits: `0.143`. The base number is 0 while forebay is a prototype. A
+  build gets the version as `FOREBAY_VERSION`, which `--version` prints, and
+  without it forebay prints the version in `Cargo.toml`. `main` stays
+  linear, and a commit that a release tag reaches is never rewritten.
+- `release/publish.sh --notes-file <file>` releases `main` as GitHub has it.
+  It waits for CI to pass on the commit, whose workflow it knows by the file
+  name `ci.yml`, signs the tag, whose message is the notes, pushes it and
+  creates the GitHub release. A run that stops after the tag picks up from
+  it, and needs no file then, but only while `main` is still that commit:
+  run it again before anything else goes to `main`.
+- It needs `gh` signed in, `jq`, and `gpg` with the key that signs the tag.
+- There is no changelog file: the tags and the releases hold the notes.
+- The notes are for one who runs forebay. They are a sentence that sums the
+  release up, then `## Upgrading`, only where an installation has to do
+  something, `## Features` and `## Fixes`, each a list with one short line
+  for a change that a user notices and the short hashes of its commits in
+  parentheses at the end of the line. The last line links to all commits
+  since the release before.
+- A package installs the unit disabled, as forebay has no configuration until
+  one is written.
