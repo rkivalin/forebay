@@ -73,7 +73,8 @@ async fn a_revalidation_has_the_validators_of_the_object_and_no_condition_of_the
         store(&forebay, &mut origin, answer).await;
         forebay.clock.advance(60);
 
-        let mut request = get("/");
+        // A GET with a `Range` and an `If-Match` is passed.
+        let mut request = head("/");
         request.headers_mut().extend(headers(&[
             ("if-match", "\"b\""),
             ("if-none-match", "\"b\""),
@@ -97,6 +98,7 @@ async fn a_revalidation_has_the_validators_of_the_object_and_no_condition_of_the
         });
         let expected = "forebay; fwd=stale; fwd-status=200; stored";
         assert_eq!(cache_status(&response), expected);
+        let response = forebay.get_after_fetch("/").await;
         assert_eq!(status_and_text(response).await.1, "two");
     }
 }

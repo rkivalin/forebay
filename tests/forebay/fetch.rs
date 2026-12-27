@@ -1062,6 +1062,17 @@ async fn a_fetch_asks_for_the_whole_response_without_an_encoding() {
             ("cache-control", "no-cache"),
             ("x-forwarded-for", "192.0.2.1"),
         ]));
+        if request.method() == Method::GET {
+            // With it the request is passed.
+            let left_out = if connection == "close" {
+                &["range"][..]
+            } else {
+                &["if-match", "if-unmodified-since"]
+            };
+            for name in left_out {
+                request.headers_mut().remove(*name);
+            }
+        }
         if connection == "close" {
             let encodings = [("accept-encoding", "gzip"), ("accept-encoding", "br")];
             request.headers_mut().extend(headers(&encodings));

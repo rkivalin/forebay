@@ -256,6 +256,9 @@ pub enum PassReason {
     /// Its `Connection` names a header that it has, other than `Host` and
     /// the `CONNECTION_HEADERS`. The upstream would not get that header.
     Connection,
+    /// It is a GET with a `Range` and an `If-Match` or an
+    /// `If-Unmodified-Since`. Only the origin knows whether they hold.
+    Precondition,
 }
 
 /// Says whether a request is looked up or passed.
@@ -280,6 +283,11 @@ pub fn decide_request(
     }
     if loses_a_header(headers) {
         return RequestDecision::Pass(PassReason::Connection);
+    }
+    let has_precondition =
+        headers.contains_key(header::IF_MATCH) || headers.contains_key(header::IF_UNMODIFIED_SINCE);
+    if method == Method::GET && headers.contains_key(header::RANGE) && has_precondition {
+        return RequestDecision::Pass(PassReason::Precondition);
     }
     RequestDecision::LookUp(Key::of_request(host, uri))
 }
@@ -886,6 +894,21 @@ mod tests {
                 "www.example.com/",
             ),
             ("GET", "/", &["pragma: no-cache"], "www.example.com/"),
+            ("GET", "/", &["range: bytes=0-4"], "www.example.com/"),
+            ("GET", "/", &["if-match: \"a\""], "www.example.com/"),
+            ("GET", "/", &["if-unmodified-since: x"], "www.example.com/"),
+            (
+                "GET",
+                "/",
+                &["range: bytes=0-4", "if-range: \"a\"", "if-none-match: *"],
+                "www.example.com/",
+            ),
+            (
+                "HEAD",
+                "/",
+                &["range: bytes=0-4", "if-match: \"a\""],
+                "www.example.com/",
+            ),
             ("GET", "/", &["connection: close"], "www.example.com/"),
             (
                 "GET",
@@ -1102,6 +1125,39 @@ mod tests {
                     "transfer-encoding: chunked",
                 ],
                 PassReason::Body,
+            ),
+            (
+                "GET",
+                &["range: bytes=0-4", "if-match: \"a\""],
+                PassReason::Precondition,
+            ),
+            (
+                "GET",
+                &[
+                    "range: bytes=0-4",
+                    "if-unmodified-since: Tue, 14 Nov 2023 22:13:20 GMT",
+                ],
+                PassReason::Precondition,
+            ),
+            ("GET", &["range:", "if-match:"], PassReason::Precondition),
+            (
+                "GET",
+                &["range: lines=0-4", "if-unmodified-since: x"],
+                PassReason::Precondition,
+            ),
+            (
+                "GET",
+                &[
+                    "authorization: Basic YTpi",
+                    "range: bytes=0-4",
+                    "if-match: \"a\"",
+                ],
+                PassReason::Authorization,
+            ),
+            (
+                "GET",
+                &["connection: range", "range: bytes=0-4", "if-match: \"a\""],
+                PassReason::Connection,
             ),
         ];
         for &(method, lines, reason) in cases {

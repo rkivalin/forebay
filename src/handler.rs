@@ -638,6 +638,7 @@ fn passed(reason: PassReason, status: StatusCode) -> Member {
         PassReason::Authorization => "authorization",
         PassReason::Body => "body",
         PassReason::Connection => "connection",
+        PassReason::Precondition => "precondition",
     };
     Member {
         detail: Some(detail),
