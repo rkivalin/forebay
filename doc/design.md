@@ -160,8 +160,8 @@ lifetime = "0s"
   stored.
 - A connection to the upstream has 5 seconds to open, the head of a
   response 60 seconds to arrive, counted from when the body of the
-  request last moved, and a body may stand still for 60 seconds. These
-  are fixed.
+  request last moved, and a body may stand still for 60 seconds. A fetch
+  is late after 15 seconds (§7). These are fixed.
 - forebay makes `dir` when it is not there, and writes a file
   `forebay_marker` into a directory that it made or found empty. It does
   not start on a directory that has anything in it and no such file: a
@@ -316,7 +316,7 @@ since then. It has four more times:
 | --- | --- | --- |
 | fresh | it is served as it is | born + `s-maxage`, else `max-age`, else `Expires` − `Date`, else the `lifetime` of the route; born itself with `no-cache` |
 | while-revalidate | it is served stale, and revalidated in the background | fresh + `stale-while-revalidate` |
-| if-error | it is served stale when a fetch fails | fresh + `stale-if-error` |
+| if-error | it is served stale when a fetch fails or is late (§7) | fresh + `stale-if-error` |
 | keep | its file stays, so that it can be revalidated | the later of the two before, plus 7 days if it has a validator |
 
 A lifetime below zero counts as zero. The two middle times do not depend
@@ -397,6 +397,18 @@ object may still be served by its if-error time: requests get the object
 at once. Without this every request would wait for an origin that is down
 before it got the stale object.
 
+A fetch for an object that is there is **late** when the head of a
+response has not arrived 15 seconds after the fetch started. If the
+object's if-error time has not passed then, everyone who waits gets the
+object, and so does every request that comes while the fetch still runs.
+The fetch goes on behind them, and what it gives in the end counts as
+above: it may store, refresh or remove the object, and when it fails, the
+10 seconds begin. So an origin that takes a request and does not answer
+costs a client 15 seconds, and not the 60 that the head has. An object
+whose if-error time has passed is not served so, and its requests wait for
+the fetch. Neither is a fetch late that a purge has cut off (§9): the
+object is gone for those who wait.
+
 A fetch whose connection breaks before the head of a response has arrived
 is sent once more to the same address, on a new connection. The upstream
 may have closed a connection that forebay kept just as the request was
@@ -409,13 +421,13 @@ it was written yet.
 A fetch goes on to the next address of its upstream that is up in two
 cases: the connection to an address did not open, or the address answered
 with a 502, 503 or 504, which says that this server cannot answer now and
-nothing about the others. Each address is asked once at most, in the
-order of the list. What the fetch gives is the last response that came,
-and it is without a response only when no address gave one. Nothing else
-moves a fetch on: not a head that is late, not a connection that broke
-twice, and not a 500. A pass that is a GET or a HEAD without a body goes
-on in the same way. Any other pass goes to the first address that is up
-and to no other.
+nothing about the others. Each address is asked once at most, in the order
+of the list. What the fetch gives is the last response that came, and it
+is without a response only when no address gave one. Nothing else moves a
+fetch on: not a head that does not come in its 60 seconds, not a
+connection that broke twice, and not a 500. A pass that is a GET or a HEAD
+without a body goes on in the same way. Any other pass goes to the first
+address that is up and to no other.
 
 An address is **down** from the moment a connection to it does not open,
 for whatever request, and no request is sent to it while it is. What
@@ -435,9 +447,9 @@ one whose connection did not open: a fetch has failed, and a pass gets a
 502. An address that opens connections and answers with errors is not
 down, and each request that may go on finds that out for itself.
 
-The upstream's timeouts are the only limit on how long a request waits
-for a fetch, and the 5 seconds to open count anew for each address that
-is asked.
+Apart from a fetch that is late, the upstream's timeouts are the only
+limit on how long a request waits for a fetch, and the 5 seconds to open
+count anew for each address that is asked.
 
 ## 8. The store
 
@@ -546,7 +558,8 @@ start to remove.
    `Cache-Status`. Done when a second forebay started on the directory of
    the first answers from it with the origin gone.
 2. **Stale.** Revalidation and the 304, the client's conditions, the
-   stale response while a revalidation runs and when a fetch fails.
+   stale response while a revalidation runs and when a fetch fails or is
+   late.
 3. **Bounds.** Eviction and purge.
 4. **Addresses.** An upstream of more than one address: the order, the
    next address after a failure, and the addresses that are down.
