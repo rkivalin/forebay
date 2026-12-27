@@ -1,10 +1,11 @@
 use std::{ops::Range, time::Duration};
 
 use http_body_util::BodyExt;
-use hyper::{Request, Response, StatusCode, header};
-use tokio::time::{Instant, advance, pause, timeout};
+use hyper::{Request, Response, StatusCode, body::Incoming, header};
+use tokio::time::{Instant, advance, pause, sleep, timeout};
 
 use crate::{
+    BodySender,
     client::{Client, part, status_and_text},
     get, in_parts,
     origin::Origin,
@@ -135,4 +136,54 @@ async fn a_body_that_moves_is_not_cut() {
     }
     drop(body);
     assert_eq!(bounded(status_and_text(response)).await.1, "");
+}
+
+/// Has a GET for the last 4 of 9 bytes start a fetch whose response is not
+/// stored, and gives the head of the 206 and what sends the 9 bytes.
+async fn start_part(client: &mut Client, origin: &mut Origin) -> (Response<Incoming>, BodySender) {
+    let mut request = get("/");
+    let range = "bytes=5-8".parse().unwrap();
+    request.headers_mut().insert(header::RANGE, range);
+    let (response, body) = tokio::join!(client.send(request), async {
+        let head = Response::builder().header(header::CONTENT_LENGTH, "9");
+        let exchange = origin.request().await;
+        exchange.answer_in_parts(head.body(()).unwrap())
+    });
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    (response, body)
+}
+
+#[tokio::test]
+async fn a_part_whose_body_moves_before_it_is_not_cut() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let (response, mut body) = start_part(&mut client, &mut origin).await;
+    pause();
+    let start = Instant::now();
+    for text in ["so", "me", " te", "xt"] {
+        // The time moves once forebay has dropped what came before.
+        sleep(Duration::from_secs(40)).await;
+        body.send_data(text.into()).await.unwrap();
+    }
+    assert_eq!(bounded(status_and_text(response)).await.1, "text");
+    assert_elapsed(start, 160);
+}
+
+#[tokio::test]
+async fn a_part_whose_body_stands_still_before_it_is_cut_after_60_seconds() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let (mut response, mut body) = start_part(&mut client, &mut origin).await;
+    pause();
+    sleep(Duration::from_secs(40)).await;
+    body.send_data("some".into()).await.unwrap();
+    let start = Instant::now();
+    let error = bounded(response.frame())
+        .await
+        .expect("the body does not end");
+    assert!(error.is_err(), "the client can tell that the body is cut");
+    assert_elapsed(start, 60);
+    bounded(client.closed()).await;
 }
