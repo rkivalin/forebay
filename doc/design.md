@@ -216,10 +216,10 @@ A request for a stale object that waits for a fetch (step 6) waits for it
 whatever part it asks for, as a 304 costs no body, and the rule holds for
 what the fetch gives (§7).
 
-A request that was looked up and is passed with a `Range` asks the
-upstream for `Accept-Encoding: identity`, as a fetch does: the client
-counts its bytes in the form that an object has. Any other pass sends a
-`Range` on as it came.
+A GET that was looked up and is passed with a `Range` asks the upstream
+for `Accept-Encoding: identity`, as a fetch does: the client counts its
+bytes in the form that an object has. Any other pass sends a `Range` on
+as it came.
 
 A GET with a `Range` and an `If-Match` or an `If-Unmodified-Since` is
 passed. With them a client asks whether the part that it has is still a
