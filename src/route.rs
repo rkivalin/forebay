@@ -46,6 +46,7 @@ mod tests {
             path: path.map(str::to_owned),
             suffix: None,
             upstream: vec![Authority::from_static(upstream)],
+            lifetime: None,
         }
     }
 

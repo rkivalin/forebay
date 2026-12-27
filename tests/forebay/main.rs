@@ -10,6 +10,7 @@ mod eviction;
 mod fetch;
 mod hit;
 mod host;
+mod lifetime;
 mod limit;
 mod log;
 mod origin;

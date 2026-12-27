@@ -5,6 +5,7 @@ use std::{
     net::{Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
+    time::Duration,
 };
 
 use hyper::http::uri::Authority;
@@ -66,6 +67,10 @@ pub struct Route {
     /// which they are asked. There is at least one, and none is there twice.
     #[serde(deserialize_with = "upstream")]
     pub upstream: Vec<Authority>,
+    /// How long a 200 is fresh that does not say so itself. `None` leaves such
+    /// a response out of the cache.
+    #[serde(default, deserialize_with = "lifetime")]
+    pub lifetime: Option<Duration>,
 }
 
 impl Config {
@@ -154,7 +159,7 @@ fn size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
 }
 
 fn parse_size(size: &str) -> Option<u64> {
-    let (number, unit) = size.split_at(size.find(|c: char| !c.is_ascii_digit())?);
+    let (number, unit) = number_and_unit(size)?;
     let unit: u64 = match unit {
         "kB" => 1000,
         "MB" => 1000_u64.pow(2),
@@ -166,8 +171,38 @@ fn parse_size(size: &str) -> Option<u64> {
         "TiB" => 1024_u64.pow(4),
         _ => return None,
     };
-    let bytes = number.parse::<u64>().ok()?.checked_mul(unit)?;
+    let bytes = number.checked_mul(unit)?;
     (bytes > 0).then_some(bytes)
+}
+
+fn lifetime<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Duration>, D::Error> {
+    let lifetime = String::deserialize(deserializer)?;
+    let parsed = parse_lifetime(&lifetime).ok_or_else(|| {
+        de::Error::custom(format!(
+            "`lifetime` is {lifetime:?}: it must be a whole number with a unit, \
+             one of s, m, h and d, as in \"12h\""
+        ))
+    })?;
+    Ok(Some(parsed))
+}
+
+fn parse_lifetime(lifetime: &str) -> Option<Duration> {
+    let (number, unit) = number_and_unit(lifetime)?;
+    let unit = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 60 * 60,
+        "d" => 24 * 60 * 60,
+        _ => return None,
+    };
+    number.checked_mul(unit).map(Duration::from_secs)
+}
+
+/// Splits a whole number from the unit that follows it. `None` when there is
+/// no number, no unit or a number that is too large to count.
+fn number_and_unit(text: &str) -> Option<(u64, &str)> {
+    let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit())?);
+    Some((number.parse().ok()?, unit))
 }
 
 fn host<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
@@ -340,12 +375,14 @@ upstream = "192.0.2.11:8080"
                             Authority::from_static("192.0.2.10:8080"),
                             Authority::from_static("192.0.2.20:8080"),
                         ],
+                        lifetime: None,
                     },
                     Route {
                         host: Some("files.example.com".to_owned()),
                         path: Some("/pub/".to_owned()),
                         suffix: None,
                         upstream: vec![Authority::from_static("192.0.2.11:8080")],
+                        lifetime: None,
                     },
                 ],
             }
@@ -365,6 +402,7 @@ upstream = "192.0.2.11:8080"
         assert_eq!(config.routes[0].host, None);
         assert_eq!(config.routes[0].path, None);
         assert_eq!(config.routes[0].suffix, None);
+        assert_eq!(config.routes[0].lifetime, None);
     }
 
     #[test]
@@ -390,6 +428,57 @@ upstream = "192.0.2.11:8080"
             ("99999999999TB", None),
         ] {
             assert_eq!(parse_size(size), bytes, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn lifetimes() {
+        for (lifetime, seconds) in [
+            ("0s", Some(0)),
+            ("90s", Some(90)),
+            ("15m", Some(900)),
+            ("12h", Some(43_200)),
+            ("365d", Some(31_536_000)),
+            ("0d", Some(0)),
+            ("18446744073709551615s", Some(u64::MAX)),
+            ("18446744073709551616s", None),
+            ("307445734561825861m", None),
+            ("", None),
+            ("5", None),
+            ("s", None),
+            ("+5s", None),
+            ("-5s", None),
+            ("1.5h", None),
+            ("5 s", None),
+            (" 5s", None),
+            ("5s ", None),
+            ("5S", None),
+            ("5M", None),
+            ("5ms", None),
+            ("5w", None),
+            ("1h30m", None),
+        ] {
+            let expected = seconds.map(Duration::from_secs);
+            assert_eq!(parse_lifetime(lifetime), expected, "{lifetime:?}");
+        }
+    }
+
+    #[test]
+    fn a_route_has_a_lifetime_with_a_unit() {
+        let config = with_key(r#"lifetime = "15m""#).unwrap();
+        let expected = Some(Duration::from_secs(900));
+        assert_eq!(config.routes[1].lifetime, expected);
+        for (lifetime, expected) in [
+            (
+                r#""15""#,
+                "`lifetime` is \"15\": it must be a whole number with a unit, one of \
+                 s, m, h and d, as in \"12h\"",
+            ),
+            ("15", "invalid type: integer `15`, expected a string"),
+        ] {
+            let error = with_key(&format!("lifetime = {lifetime}"));
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected:?} is not in: {error}");
         }
     }
 

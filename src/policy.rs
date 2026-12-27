@@ -75,8 +75,8 @@ const NOT_MODIFIED_HEADERS: [HeaderName; 8] = [
     header::VARY,
 ];
 
-/// The largest number of seconds that a header may give. A larger one
-/// counts as this one.
+/// The largest number of seconds that a header or a route may give. A larger
+/// one counts as this one.
 const MAX_SECONDS: u64 = 1 << 31;
 
 /// How long an object with a validator is kept once it may not be served
@@ -356,7 +356,8 @@ pub enum NotStoredReason {
     ContentEncoding,
     /// Its `Vary` names something other than `Accept-Encoding`.
     Vary,
-    /// It does not say how long it is fresh.
+    /// It does not say how long it is fresh, and gets no lifetime from its
+    /// route.
     NoLifetime,
     /// It could not be used again: its keep time would not be after the time
     /// when its head arrived.
@@ -395,16 +396,18 @@ pub fn largest_body(size: u64) -> u64 {
 /// head of the response came. `headers` are those that came from the
 /// upstream, before the headers of the connection are removed: a response
 /// whose `Connection` names its `Cache-Control` would lose a `private` with
-/// it. `largest_body` is the [`largest_body`] of the cache. A body whose length
+/// it. `route_lifetime` is how long a 200 is fresh that does not say so itself.
+/// `largest_body` is the [`largest_body`] of the cache. A body whose length
 /// the headers do not say may still turn out to be larger.
 pub fn decide_response(
     sent: SystemTime,
     arrived: SystemTime,
     status: StatusCode,
     headers: &HeaderMap,
+    route_lifetime: Option<Duration>,
     largest_body: u64,
 ) -> ResponseDecision {
-    match times(sent, arrived, status, headers) {
+    match times(sent, arrived, status, headers, route_lifetime) {
         Ok(_) if content_length(headers).is_some_and(|length| length > largest_body) => {
             ResponseDecision::NotStored(NotStoredReason::TooLarge)
         }
@@ -453,6 +456,7 @@ pub fn decide_fetch(
     status: StatusCode,
     headers: &HeaderMap,
     revalidated: Option<Revalidated>,
+    route_lifetime: Option<Duration>,
     largest_body: u64,
 ) -> FetchDecision {
     if FAILED_STATUSES.contains(&status) {
@@ -461,10 +465,10 @@ pub fn decide_fetch(
     if status == StatusCode::NOT_MODIFIED
         && let Some(object) = revalidated
     {
-        return decide_refresh(sent, arrived, object, headers, largest_body)
+        return decide_refresh(sent, arrived, object, headers, route_lifetime, largest_body)
             .map_or(FetchDecision::NotRefreshed, FetchDecision::Refreshed);
     }
-    match decide_response(sent, arrived, status, headers, largest_body) {
+    match decide_response(sent, arrived, status, headers, route_lifetime, largest_body) {
         ResponseDecision::Stored(times) => FetchDecision::Stored(times),
         ResponseDecision::NotStored(reason) => FetchDecision::NotStored(reason),
     }
@@ -500,6 +504,7 @@ fn decide_refresh(
     arrived: SystemTime,
     object: Revalidated,
     headers: &HeaderMap,
+    route_lifetime: Option<Duration>,
     largest_body: u64,
 ) -> Option<Times> {
     if object
@@ -516,7 +521,7 @@ fn decide_refresh(
         return None;
     }
     let headers = refreshed_headers(object, headers);
-    times(sent, arrived, StatusCode::OK, &headers).ok()
+    times(sent, arrived, StatusCode::OK, &headers, route_lifetime).ok()
 }
 
 /// The headers of an object once a 304 has refreshed it: those of the 304
@@ -770,6 +775,7 @@ fn times(
     arrived: SystemTime,
     status: StatusCode,
     headers: &HeaderMap,
+    route_lifetime: Option<Duration>,
 ) -> Result<Times, NotStoredReason> {
     if !STORED_STATUSES.contains(&status) {
         return Err(NotStoredReason::Status);
@@ -794,7 +800,14 @@ fn times(
     }
 
     let date = http_date(headers, header::DATE).unwrap_or(arrived);
-    let lifetime = lifetime(&cache_control, headers, date).ok_or(NotStoredReason::NoLifetime)?;
+    let from_route = || {
+        route_lifetime
+            .filter(|_| status == StatusCode::OK)
+            .map(|lifetime| lifetime.min(Duration::from_secs(MAX_SECONDS)))
+    };
+    let lifetime = lifetime(&cache_control, headers, date)
+        .or_else(from_route)
+        .ok_or(NotStoredReason::NoLifetime)?;
     let born = arrived - age_at_arrival(sent, arrived, date, headers);
     let fresh = born + lifetime;
     let never_stale = NEVER_STALE.iter().any(|name| cache_control.has(name));
@@ -1388,7 +1401,14 @@ mod tests {
 
     /// Decides on a 200 that arrived in no time.
     fn decide(lines: &[&'static str]) -> ResponseDecision {
-        decide_response(at(0), at(0), StatusCode::OK, &headers(lines), LARGEST_BODY)
+        decide_response(
+            at(0),
+            at(0),
+            StatusCode::OK,
+            &headers(lines),
+            None,
+            LARGEST_BODY,
+        )
     }
 
     #[track_caller]
@@ -1454,8 +1474,15 @@ mod tests {
                     body_length: Some(body_length),
                 };
                 let (status, headers) = (StatusCode::NOT_MODIFIED, headers(lines));
-                let decision =
-                    decide_fetch(at(0), at(0), status, &headers, Some(object), LARGEST_BODY);
+                let decision = decide_fetch(
+                    at(0),
+                    at(0),
+                    status,
+                    &headers,
+                    Some(object),
+                    None,
+                    LARGEST_BODY,
+                );
                 assert_eq!(decision, expected, "{body_length} {lines:?}");
             }
         }
@@ -1496,8 +1523,15 @@ mod tests {
             headers.insert(header::CACHE_CONTROL, cache_control.parse().unwrap());
             let status = StatusCode::from_u16(status).unwrap();
             for revalidated in [None, Some(whole(&HeaderMap::new()))] {
-                let decision =
-                    decide_fetch(at(0), at(0), status, &headers, revalidated, LARGEST_BODY);
+                let decision = decide_fetch(
+                    at(0),
+                    at(0),
+                    status,
+                    &headers,
+                    revalidated,
+                    None,
+                    LARGEST_BODY,
+                );
                 assert_eq!(decision, expected, "{status} {cache_control}");
             }
         }
@@ -1529,7 +1563,15 @@ mod tests {
         ] {
             let headers = headers(lines);
             let status = StatusCode::NOT_MODIFIED;
-            let decision = decide_fetch(at(0), at(0), status, &headers, revalidated, LARGEST_BODY);
+            let decision = decide_fetch(
+                at(0),
+                at(0),
+                status,
+                &headers,
+                revalidated,
+                None,
+                LARGEST_BODY,
+            );
             assert_eq!(decision, expected, "{revalidated:?} {lines:?}");
         }
     }
@@ -1652,7 +1694,7 @@ mod tests {
             } else {
                 ResponseDecision::NotStored(NotStoredReason::Status)
             };
-            let decision = decide_response(at(0), at(0), status, &headers, LARGEST_BODY);
+            let decision = decide_response(at(0), at(0), status, &headers, None, LARGEST_BODY);
             assert_eq!(decision, expected, "{status}");
         }
     }
@@ -1775,6 +1817,7 @@ mod tests {
                 at(0),
                 whole(&headers(object)),
                 &headers(lines),
+                None,
                 LARGEST_BODY,
             );
             assert_eq!(refreshed, Some(times(expected)), "{lines:?}");
@@ -1784,6 +1827,7 @@ mod tests {
             at(0),
             whole(&headers(object)),
             &headers(&["age: 7"]),
+            None,
             LARGEST_BODY,
         );
         let expected = times([-12, 48, 48, 78, kept - 12]);
@@ -1814,6 +1858,7 @@ mod tests {
                 at(0),
                 whole(&headers(object)),
                 &headers(lines),
+                None,
                 LARGEST_BODY,
             );
             assert_eq!(refreshed, None, "{object:?} {lines:?}");
@@ -2312,6 +2357,170 @@ mod tests {
         ]);
     }
 
+    const HOUR: i64 = 60 * 60;
+
+    /// Decides on a response that arrived in no time and whose route has a
+    /// lifetime of so many seconds.
+    fn decide_with_route(status: u16, lines: &[&'static str], lifetime: u64) -> ResponseDecision {
+        decide_response(
+            at(0),
+            at(0),
+            StatusCode::from_u16(status).unwrap(),
+            &headers(lines),
+            Some(Duration::from_secs(lifetime)),
+            LARGEST_BODY,
+        )
+    }
+
+    #[test]
+    fn a_200_without_a_lifetime_has_that_of_its_route() {
+        let etag = "etag: \"a\"";
+        let hour = [0, HOUR, HOUR, HOUR, HOUR];
+        let cases: &[(&[&str], [i64; 5])] = &[
+            (&[], hour),
+            (&[etag], [0, HOUR, HOUR, HOUR, HOUR + 7 * DAY]),
+            (
+                &["last-modified: Tue, 14 Nov 2023 00:00:00 GMT"],
+                [0, HOUR, HOUR, HOUR, HOUR + 7 * DAY],
+            ),
+            (&["cache-control: public"], hour),
+            (&["cache-control: x-max-age=60"], hour),
+            (&["pragma: no-cache"], hour),
+            (&["vary: Accept-Encoding"], hour),
+            (&["content-length: 1000"], hour),
+            // What else it says holds as it does with a `max-age`.
+            (
+                &["cache-control: stale-while-revalidate=10, stale-if-error=20"],
+                [0, HOUR, HOUR + 10, HOUR + 20, HOUR + 20],
+            ),
+            (&["cache-control: must-revalidate, stale-if-error=20"], hour),
+            (&["age: 600"], [-600, 3000, 3000, 3000, 3000]),
+            (
+                &["date: Tue, 14 Nov 2023 22:13:10 GMT"],
+                [-10, 3590, 3590, 3590, 3590],
+            ),
+            (&["age: 3600", etag], [-HOUR, 0, 0, 0, 7 * DAY]),
+        ];
+        for &(lines, expected) in cases {
+            let expected = ResponseDecision::Stored(times(expected));
+            assert_eq!(decide_with_route(200, lines, 3600), expected, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_200_that_says_how_long_it_is_fresh_keeps_its_own_lifetime() {
+        let etag = "etag: \"a\"";
+        let past = "expires: Mon, 13 Nov 2023 22:13:20 GMT";
+        for lines in [
+            &["cache-control: max-age=60"][..],
+            &["cache-control: max-age=7200"],
+            &["cache-control: s-maxage=60"],
+            &["expires: Tue, 14 Nov 2023 22:14:20 GMT"],
+            &["cache-control: no-cache", etag],
+            &["cache-control: no-cache=\"x-user\"", etag],
+            &["cache-control: max-age=0", etag],
+            &["cache-control: max-age=x", etag],
+            &[past, etag],
+            &["expires: 0", etag],
+            &["cache-control: no-cache"],
+            &["cache-control: max-age=0"],
+            &[past],
+        ] {
+            assert_eq!(
+                decide_with_route(200, lines, 3600),
+                decide(lines),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_lifetime_of_a_route_lets_nothing_in_that_is_kept_out() {
+        use NotStoredReason::*;
+        let cases: &[(u16, &[&str], NotStoredReason)] = &[
+            (200, &["cache-control: no-store"], NoStore),
+            (200, &["cache-control: private"], Private),
+            (200, &["cache-control: x=\""], UnreadableCacheControl),
+            (200, &["set-cookie: a=b"], SetCookie),
+            (200, &["content-encoding: gzip"], ContentEncoding),
+            (200, &["vary: Cookie"], Vary),
+            (200, &["content-length: 1001"], TooLarge),
+            (200, &["age: 3600"], NotReusable),
+            (206, &[], Status),
+            (302, &[], Status),
+            (301, &["etag: \"a\""], NoLifetime),
+            (308, &["etag: \"a\""], NoLifetime),
+            (404, &["etag: \"a\""], NoLifetime),
+            (410, &["etag: \"a\""], NoLifetime),
+        ];
+        for &(status, lines, reason) in cases {
+            let expected = ResponseDecision::NotStored(reason);
+            let decision = decide_with_route(status, lines, 3600);
+            assert_eq!(decision, expected, "{status} {lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_lifetime_of_zero_needs_a_validator_or_a_stale_use() {
+        let stored = |times: [i64; 5]| ResponseDecision::Stored(self::times(times));
+        let not_reusable = ResponseDecision::NotStored(NotStoredReason::NotReusable);
+        let cases: &[(&[&str], ResponseDecision)] = &[
+            (&["etag: \"a\""], stored([0, 0, 0, 0, 7 * DAY])),
+            (&["last-modified: x"], stored([0, 0, 0, 0, 7 * DAY])),
+            (
+                &["cache-control: stale-if-error=20"],
+                stored([0, 0, 0, 20, 20]),
+            ),
+            (&[], not_reusable),
+        ];
+        for &(lines, expected) in cases {
+            assert_eq!(decide_with_route(200, lines, 0), expected, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_lifetime_of_a_route_is_bounded_as_a_max_age_is() {
+        let expected = ResponseDecision::Stored(times([0, MAX, MAX, MAX, MAX]));
+        for lifetime in [1 << 31, (1 << 31) + 1, u64::MAX] {
+            assert_eq!(
+                decide_with_route(200, &[], lifetime),
+                expected,
+                "{lifetime}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_304_is_judged_with_the_lifetime_of_the_route() {
+        let etag = "etag: \"a\"";
+        let decide = |object: &[&'static str], lines: &[&'static str], lifetime: Option<u64>| {
+            decide_fetch(
+                at(0),
+                at(0),
+                StatusCode::NOT_MODIFIED,
+                &headers(lines),
+                Some(whole(&headers(object))),
+                lifetime.map(Duration::from_secs),
+                LARGEST_BODY,
+            )
+        };
+        let refreshed = |lifetime| {
+            let times = [0, lifetime, lifetime, lifetime, lifetime + 7 * DAY];
+            FetchDecision::Refreshed(self::times(times))
+        };
+        let hour = Some(3600);
+        let max_age = "cache-control: max-age=60";
+        let not_refreshed = FetchDecision::NotRefreshed;
+        assert_eq!(decide(&[etag], &[], hour), refreshed(HOUR));
+        assert_eq!(decide(&[etag, "age: 60"], &[etag], hour), refreshed(HOUR));
+        assert_eq!(decide(&[etag], &[], Some(0)), refreshed(0));
+        assert_eq!(decide(&[etag], &[max_age], hour), refreshed(60));
+        assert_eq!(decide(&[etag, max_age], &[], hour), refreshed(60));
+        assert_eq!(decide(&[etag], &[], None), not_refreshed);
+        let no_store = "cache-control: no-store";
+        assert_eq!(decide(&[etag], &[no_store], hour), not_refreshed);
+    }
+
     #[test]
     fn a_response_that_could_not_be_used_again_is_not_stored() {
         use NotStoredReason::NotReusable;
@@ -2604,7 +2813,14 @@ mod tests {
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("max-age=100"),
             );
-            let decision = decide_response(at(sent), at(0), StatusCode::OK, &headers, LARGEST_BODY);
+            let decision = decide_response(
+                at(sent),
+                at(0),
+                StatusCode::OK,
+                &headers,
+                None,
+                LARGEST_BODY,
+            );
             let fresh = born + 100;
             let expected = ResponseDecision::Stored(times([born, fresh, fresh, fresh, fresh]));
             assert_eq!(decision, expected, "sent at {sent}, {lines:?}");
@@ -2614,7 +2830,7 @@ mod tests {
     #[test]
     fn a_response_without_a_date_counts_as_made_when_it_arrives() {
         let headers = headers(&["expires: Tue, 14 Nov 2023 22:14:20 GMT"]);
-        let decision = decide_response(at(-5), at(0), StatusCode::OK, &headers, LARGEST_BODY);
+        let decision = decide_response(at(-5), at(0), StatusCode::OK, &headers, None, LARGEST_BODY);
         let expected = ResponseDecision::Stored(times([-5, 55, 55, 55, 55]));
         assert_eq!(decision, expected);
     }

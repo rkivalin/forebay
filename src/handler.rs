@@ -161,7 +161,7 @@ impl Handler {
         if request.method().as_str() == "PURGE" {
             return self.purge(&host, &request, log).await;
         }
-        let to = Destination::new(&host, self.upstreams[at].clone());
+        let to = Destination::new(&host, self.upstreams[at].clone(), self.routes[at].lifetime);
         let decision =
             policy::decide_request(request.method(), &host, request.uri(), request.headers());
         let (response, member) = match decision {

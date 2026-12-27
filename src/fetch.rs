@@ -56,19 +56,24 @@ const CONDITIONS: [HeaderName; 6] = [
     header::RANGE,
 ];
 
-/// Where a request goes.
+/// Where a request goes, and what its route says of the response.
 #[derive(Clone)]
 pub struct Destination {
     host: HeaderValue,
     upstream: Upstream,
+    lifetime: Option<Duration>,
 }
 
 impl Destination {
     /// `host` is what the upstream gets as `Host`. It has to be visible
-    /// ASCII.
-    pub fn new(host: &str, upstream: Upstream) -> Self {
+    /// ASCII. `lifetime` is how long a 200 is fresh that does not say so.
+    pub fn new(host: &str, upstream: Upstream, lifetime: Option<Duration>) -> Self {
         let host = HeaderValue::from_str(host).expect("a host is visible ASCII");
-        Self { host, upstream }
+        Self {
+            host,
+            upstream,
+            lifetime,
+        }
     }
 }
 
@@ -617,9 +622,7 @@ impl Fetcher {
     ) -> Result<Answer, NoResponse> {
         let mut given = Err(NoResponse::NotOpened);
         for address in to.upstream.up() {
-            let answer = self
-                .send_to_one(&request, &to.host, address, revalidated)
-                .await;
+            let answer = self.send_to_one(&request, to, address, revalidated).await;
             let goes_on = match &answer {
                 Ok(answer) => policy::is_unavailable(answer.response.status()),
                 Err(why) => matches!(why, NoResponse::NotOpened | NoResponse::NotOpenedInTime),
@@ -640,19 +643,19 @@ impl Fetcher {
     async fn send_to_one(
         &self,
         request: &Request<()>,
-        host: &HeaderValue,
+        to: &Destination,
         address: &Arc<Address>,
         revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
         let client = self.client_for(request.method());
         let first = request.clone().map(|()| None);
         match self
-            .send_with(client, first, host, address, revalidated)
+            .send_with(client, first, to, address, revalidated)
             .await
         {
             Err(NoResponse::Broken) => {
                 let second = request.clone().map(|()| None);
-                self.send_with(&self.unpooled, second, host, address, revalidated)
+                self.send_with(&self.unpooled, second, to, address, revalidated)
                     .await
             }
             result => result,
@@ -675,7 +678,7 @@ impl Fetcher {
         }
         let address = to.upstream.up().next().ok_or(NoResponse::NotOpened)?;
         let client = self.client_for(request.method());
-        self.send_with(client, request.map(Some), &to.host, address, None)
+        self.send_with(client, request.map(Some), to, address, None)
             .await
     }
 
@@ -685,11 +688,11 @@ impl Fetcher {
         &self,
         client: &Client<HttpConnector, RequestBody>,
         mut request: Request<Option<Incoming>>,
-        host: &HeaderValue,
+        to: &Destination,
         address: &Arc<Address>,
         revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
-        request.headers_mut().insert(header::HOST, host.clone());
+        request.headers_mut().insert(header::HOST, to.host.clone());
         *request.uri_mut() = upstream_uri(address.authority(), request.uri());
         *request.version_mut() = Version::HTTP_11;
         let is_chunked = request.headers().contains_key(header::TRANSFER_ENCODING);
@@ -740,6 +743,7 @@ impl Fetcher {
             status,
             headers,
             revalidated,
+            to.lifetime,
             self.largest_body,
         );
         *response.version_mut() = Version::HTTP_11;
@@ -1477,7 +1481,7 @@ mod tests {
         let key = Key::new("www.example.com", "/");
         let address = Authority::from_static("127.0.0.1:1");
         let upstream = Upstream::for_each([&[address][..]]).remove(0);
-        let to = Destination::new("www.example.com", upstream);
+        let to = Destination::new("www.example.com", upstream, None);
         let join = |object| fetcher.join(&key, object, &Request::new(()), &to);
 
         let times = over_at(now);
