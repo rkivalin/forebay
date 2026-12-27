@@ -1,6 +1,6 @@
 [package]
 name = "forebay"
-version = "0.1.0"
+version = "0.0.0"
 edition = "2024"
 description = "A caching reverse proxy"
 authors = ["Roman Kivalin <roman@kivalin.dev>"]

@@ -13,9 +13,17 @@ use tokio::{
     signal::unix::{SignalKind, signal},
 };
 
+/// The version of this build: that of the release, such as `0.143`, which the
+/// build is given as `FOREBAY_VERSION`, or the version in `Cargo.toml` for a
+/// build without it.
+const VERSION: &str = match option_env!("FOREBAY_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 /// A caching reverse proxy.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = VERSION)]
 struct Options {
     /// The configuration file.
     #[arg(long, value_name = "FILE", default_value = "/etc/forebay/forebay.toml")]
@@ -55,4 +63,16 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     }
     server.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_build_without_a_version_has_that_of_the_package() {
+        if option_env!("FOREBAY_VERSION").is_none_or(str::is_empty) {
+            assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+        }
+    }
 }
