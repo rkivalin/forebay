@@ -559,8 +559,7 @@ Each says where it would meet the code that the prototype has.
   not wait for one another; `CDN-Cache-Control`; WebSocket; HTTP/2 from
   the front proxy; the PROXY protocol.
 - **Operation**: a changed configuration without a restart; metrics;
-  packages; sockets handed over by systemd, so that an upgrade refuses no
-  connection.
+  sockets handed over by systemd, so that an upgrade refuses no connection.
 - **The rules of the front proxy.** The front proxy keeps TLS, HTTP/2 and
   HTTP/3, and what is not HTTP, and sends every HTTP request to forebay as
   its one backend. What it decided moves here: which upstream takes a host
