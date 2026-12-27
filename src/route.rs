@@ -49,6 +49,8 @@ mod tests {
             upstream: vec![Authority::from_static(upstream)],
             upstream_host: UpstreamHost::Request,
             lifetime: None,
+            stale_while_revalidate: None,
+            stale_if_error: None,
         }
     }
 

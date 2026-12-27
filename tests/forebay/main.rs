@@ -20,6 +20,7 @@ mod range;
 mod revalidation;
 mod shutdown;
 mod stale;
+mod stale_of_route;
 mod start;
 mod timeouts;
 mod upstream_host;

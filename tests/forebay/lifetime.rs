@@ -22,14 +22,14 @@ async fn start_with(origin: &Origin, lifetime: &str) -> Forebay {
 
 /// Starts forebay with one route, which takes every request to `origin` and has
 /// `keys` after its upstream.
-async fn start_with_keys(origin: &Origin, keys: &str) -> Forebay {
+pub async fn start_with_keys(origin: &Origin, keys: &str) -> Forebay {
     let upstream = origin.address();
     start(&format!(r#"route = [{{ upstream = "{upstream}"{keys} }}]"#)).await
 }
 
 /// A response with this status and a validator that does not say how long it is
 /// fresh.
-fn silent(status: StatusCode, text: &'static str) -> Response<Body> {
+pub fn silent(status: StatusCode, text: &'static str) -> Response<Body> {
     Response::builder()
         .status(status)
         .header(ETAG, "\"a\"")

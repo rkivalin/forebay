@@ -17,7 +17,7 @@ use crate::{
     whole,
 };
 
-fn response(status: u16, cache_control: &'static str, text: &'static str) -> Response<Body> {
+pub fn response(status: u16, cache_control: &'static str, text: &'static str) -> Response<Body> {
     let mut response = Response::new(whole(text));
     *response.status_mut() = StatusCode::from_u16(status).unwrap();
     let lines = [("cache-control", cache_control), ("etag", "\"a\"")];
@@ -35,7 +35,7 @@ async fn start_with(origin: &mut Origin, cache_control: &'static str) -> Forebay
 
 /// Checks that a GET and a HEAD for `/` get the old object at once with this
 /// member of `Cache-Status`.
-async fn check_old(forebay: &Forebay, member: &str) {
+pub async fn check_old(forebay: &Forebay, member: &str) {
     for (request, text) in [(get("/"), "old"), (head("/"), "")] {
         let mut client = Client::connect(forebay.address()).await;
         check_is_old(client.send(request).await, member, text).await;
@@ -51,7 +51,7 @@ async fn check_is_old(response: Response<Incoming>, member: &str, text: &str) {
 
 /// Has the fetch of `exchange` fail, with a 503 or without a response, and
 /// returns when it is over.
-async fn fail(forebay: &Forebay, origin: &mut Origin, exchange: Exchange, has_response: bool) {
+pub async fn fail(forebay: &Forebay, origin: &mut Origin, exchange: Exchange, has_response: bool) {
     if has_response {
         exchange.answer(response(503, "no-store", "down"));
     } else {
@@ -242,7 +242,7 @@ async fn an_object_without_a_validator_or_of_another_status_is_served_on_a_failu
 
 /// Has a GET for `/` start a fetch that becomes late, and checks that it gets
 /// the old object then. Gives the request of the fetch, which still runs.
-async fn become_late(forebay: &Forebay, origin: &mut Origin) -> Exchange {
+pub async fn become_late(forebay: &Forebay, origin: &mut Origin) -> Exchange {
     let mut waiting = send_all(forebay, [get("/")]).await;
     let exchange = origin.request().await;
     move_time(15).await;

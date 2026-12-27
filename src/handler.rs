@@ -28,7 +28,7 @@ use crate::{
     },
     policy::{
         self, Key, ObjectDecision, ObjectState, Part, PartDecision, PassReason, RequestDecision,
-        StaleReason,
+        RouteTimes, StaleReason,
     },
     route,
     store::{Reader, Store},
@@ -166,7 +166,12 @@ impl Handler {
             UpstreamHost::Request => Some(host.as_str()),
             UpstreamHost::Address => None,
         };
-        let to = Destination::new(host_for_all, self.upstreams[at].clone(), route.lifetime);
+        let times = RouteTimes {
+            lifetime: route.lifetime,
+            stale_while_revalidate: route.stale_while_revalidate,
+            stale_if_error: route.stale_if_error,
+        };
+        let to = Destination::new(host_for_all, self.upstreams[at].clone(), times);
         let decision =
             policy::decide_request(request.method(), &host, request.uri(), request.headers());
         let (response, member) = match decision {

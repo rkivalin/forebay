@@ -73,6 +73,14 @@ pub struct Route {
     /// a response out of the cache.
     #[serde(default, deserialize_with = "lifetime")]
     pub lifetime: Option<Duration>,
+    /// For how long a response may be served stale while it is revalidated,
+    /// when it does not say so itself. `None` is the same as zero.
+    #[serde(default, deserialize_with = "stale_while_revalidate")]
+    pub stale_while_revalidate: Option<Duration>,
+    /// For how long a response may be served stale when a fetch fails or is
+    /// late, when it does not say so itself. `None` is the same as zero.
+    #[serde(default, deserialize_with = "stale_if_error")]
+    pub stale_if_error: Option<Duration>,
 }
 
 /// What the upstream gets as `Host`.
@@ -188,18 +196,37 @@ fn parse_size(size: &str) -> Option<u64> {
 }
 
 fn lifetime<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Duration>, D::Error> {
-    let lifetime = String::deserialize(deserializer)?;
-    let parsed = parse_lifetime(&lifetime).ok_or_else(|| {
+    duration("lifetime", deserializer)
+}
+
+fn stale_while_revalidate<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Duration>, D::Error> {
+    duration("stale_while_revalidate", deserializer)
+}
+
+fn stale_if_error<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Duration>, D::Error> {
+    duration("stale_if_error", deserializer)
+}
+
+fn duration<'de, D: Deserializer<'de>>(
+    key: &str,
+    deserializer: D,
+) -> Result<Option<Duration>, D::Error> {
+    let duration = String::deserialize(deserializer)?;
+    let parsed = parse_duration(&duration).ok_or_else(|| {
         de::Error::custom(format!(
-            "`lifetime` is {lifetime:?}: it must be a whole number with a unit, \
+            "`{key}` is {duration:?}: it must be a whole number with a unit, \
              one of s, m, h and d, as in \"12h\""
         ))
     })?;
     Ok(Some(parsed))
 }
 
-fn parse_lifetime(lifetime: &str) -> Option<Duration> {
-    let (number, unit) = number_and_unit(lifetime)?;
+fn parse_duration(duration: &str) -> Option<Duration> {
+    let (number, unit) = number_and_unit(duration)?;
     let unit = match unit {
         "s" => 1,
         "m" => 60,
@@ -386,6 +413,7 @@ host = "mirror.example.com"
 upstream = ["mirror.example.net:80", "mirror.example.org:80"]
 upstream_host = "address"
 lifetime = "0s"
+stale_if_error = "1d"
 "#;
 
     #[test]
@@ -419,6 +447,8 @@ lifetime = "0s"
                         ],
                         upstream_host: UpstreamHost::Request,
                         lifetime: None,
+                        stale_while_revalidate: None,
+                        stale_if_error: None,
                     },
                     Route {
                         host: Some("files.example.com".to_owned()),
@@ -427,6 +457,8 @@ lifetime = "0s"
                         upstream: vec![Authority::from_static("192.0.2.11:8080")],
                         upstream_host: UpstreamHost::Request,
                         lifetime: None,
+                        stale_while_revalidate: None,
+                        stale_if_error: None,
                     },
                     Route {
                         host: Some("mirror.example.com".to_owned()),
@@ -435,6 +467,8 @@ lifetime = "0s"
                         upstream: mirrors(),
                         upstream_host: UpstreamHost::Address,
                         lifetime: Some(Duration::from_secs(31_536_000)),
+                        stale_while_revalidate: None,
+                        stale_if_error: None,
                     },
                     Route {
                         host: Some("mirror.example.com".to_owned()),
@@ -443,6 +477,8 @@ lifetime = "0s"
                         upstream: mirrors(),
                         upstream_host: UpstreamHost::Address,
                         lifetime: Some(Duration::ZERO),
+                        stale_while_revalidate: None,
+                        stale_if_error: Some(Duration::from_secs(86_400)),
                     },
                 ],
             }
@@ -464,6 +500,8 @@ lifetime = "0s"
         assert_eq!(config.routes[0].suffix, None);
         assert_eq!(config.routes[0].upstream_host, UpstreamHost::Request);
         assert_eq!(config.routes[0].lifetime, None);
+        assert_eq!(config.routes[0].stale_while_revalidate, None);
+        assert_eq!(config.routes[0].stale_if_error, None);
     }
 
     #[test]
@@ -493,8 +531,8 @@ lifetime = "0s"
     }
 
     #[test]
-    fn lifetimes() {
-        for (lifetime, seconds) in [
+    fn durations() {
+        for (duration, seconds) in [
             ("0s", Some(0)),
             ("90s", Some(90)),
             ("15m", Some(900)),
@@ -520,26 +558,42 @@ lifetime = "0s"
             ("1h30m", None),
         ] {
             let expected = seconds.map(Duration::from_secs);
-            assert_eq!(parse_lifetime(lifetime), expected, "{lifetime:?}");
+            assert_eq!(parse_duration(duration), expected, "{duration:?}");
         }
     }
 
     #[test]
-    fn a_route_has_a_lifetime_with_a_unit() {
-        let config = with_key(r#"lifetime = "15m""#).unwrap();
-        let expected = Some(Duration::from_secs(900));
-        assert_eq!(config.routes[1].lifetime, expected);
-        for (lifetime, expected) in [
-            (
-                r#""15""#,
-                "`lifetime` is \"15\": it must be a whole number with a unit, one of \
-                 s, m, h and d, as in \"12h\"",
-            ),
-            ("15", "invalid type: integer `15`, expected a string"),
+    fn a_route_has_times_with_a_unit() {
+        for (key, position) in [
+            ("lifetime", 0),
+            ("stale_while_revalidate", 1),
+            ("stale_if_error", 2),
         ] {
-            let error = with_key(&format!("lifetime = {lifetime}"));
-            let error = error.unwrap_err().to_string();
-            assert!(error.contains(expected), "{expected:?} is not in: {error}");
+            for (duration, seconds) in [("15m", 900), ("0s", 0)] {
+                let config = with_key(&format!("{key} = {duration:?}")).unwrap();
+                let route = &config.routes[1];
+                let mut expected = [None; 3];
+                expected[position] = Some(Duration::from_secs(seconds));
+                let times = [
+                    route.lifetime,
+                    route.stale_while_revalidate,
+                    route.stale_if_error,
+                ];
+                assert_eq!(times, expected, "{key} = {duration:?}");
+            }
+            let without_unit = format!(
+                "`{key}` is \"15\": it must be a whole number with a unit, one of \
+                 s, m, h and d, as in \"12h\""
+            );
+            for (duration, expected) in [
+                (r#""15""#, &without_unit[..]),
+                ("15", "invalid type: integer `15`, expected a string"),
+            ] {
+                let error = with_key(&format!("{key} = {duration}"));
+                let error = error.unwrap_err().to_string();
+                assert!(error.contains(expected), "{expected:?} is not in: {error}");
+                assert!(error.contains(key), "{key} is not in: {error}");
+            }
         }
     }
 

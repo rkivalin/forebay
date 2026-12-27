@@ -33,7 +33,7 @@ use crate::{
     Clock,
     policy::{
         self, CONNECTION_HEADERS, FetchDecision, Key, NotStoredReason, ObjectState, Revalidated,
-        Times,
+        RouteTimes, Times,
     },
     store::{CopyError, Head, Reader, Source, Store, Writer},
     upstream::{CONNECT_TIMEOUT, Listed, Upstream},
@@ -66,19 +66,18 @@ pub struct Destination {
     /// `None` where each address gets its own.
     host: Option<HeaderValue>,
     upstream: Upstream,
-    lifetime: Option<Duration>,
+    times: RouteTimes,
 }
 
 impl Destination {
     /// `host` is what every address of the upstream gets as `Host`, or `None`
-    /// where each gets its own. It has to be visible ASCII. `lifetime` is how
-    /// long a 200 is fresh that does not say so.
-    pub fn new(host: Option<&str>, upstream: Upstream, lifetime: Option<Duration>) -> Self {
+    /// where each gets its own. It has to be visible ASCII.
+    pub fn new(host: Option<&str>, upstream: Upstream, times: RouteTimes) -> Self {
         let host = host.map(|host| HeaderValue::from_str(host).expect("a host is visible ASCII"));
         Self {
             host,
             upstream,
-            lifetime,
+            times,
         }
     }
 }
@@ -772,7 +771,7 @@ impl Fetcher {
             status,
             headers,
             revalidated,
-            to.lifetime,
+            to.times,
             self.largest_body,
         );
         *response.version_mut() = Version::HTTP_11;
@@ -1511,7 +1510,7 @@ mod tests {
         let key = Key::new("www.example.com", "/");
         let address = Authority::from_static("127.0.0.1:1");
         let upstream = Upstream::for_each([&[address][..]]).remove(0);
-        let to = Destination::new(None, upstream, None);
+        let to = Destination::new(None, upstream, RouteTimes::default());
         let join = |object| fetcher.join(&key, object, &Request::new(()), &to);
 
         let times = over_at(now);

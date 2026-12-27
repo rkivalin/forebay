@@ -129,6 +129,7 @@ host = "mirror.example.com"
 upstream = ["mirror.example.net:80", "mirror.example.org:80"]
 upstream_host = "address"
 lifetime = "0s"
+stale_if_error = "1d"
 ```
 
 - A route matches on `host`, compared whole, without a port and without
