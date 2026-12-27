@@ -25,7 +25,9 @@ use crate::{
     client::{Client, status_and_text},
     exchange, files, fresh, get, head, headers, no_upstream, object_files,
     origin::Origin,
-    passed, send_all, silent_upstream, start, start_for, store, whole,
+    passed, send_all, silent_upstream, start, start_for, store,
+    timeouts::move_time,
+    whole,
 };
 
 thread_local! {
@@ -197,12 +199,19 @@ async fn a_line_says_when_the_object_was_stale() {
         status_and_text(response.await.unwrap()).await;
     }
     status_and_text(forebay.get_after_fetch("/").await).await;
+    // When one is late.
+    forebay.clock.advance(10);
+    let mut waiting = send_all(&forebay, [get("/")]).await;
+    let exchange = origin.request().await;
+    move_time(15).await;
+    status_and_text(waiting.remove(0).await.unwrap()).await;
+    drop(exchange);
     forebay.shutdown().await;
     let lines = lines().split_off(logged);
     let expected =
         r#"method="GET" host="www.example.com" path="/" status=200 cache="stale" bytes=9 "#;
     let found = lines.iter().filter(|line| line.contains(expected)).count();
-    assert_eq!(found, 3, "{lines:#?}");
+    assert_eq!(found, 4, "{lines:#?}");
 }
 
 /// Checks that the lines of the requests for a path since the first `logged`
@@ -302,6 +311,20 @@ async fn a_line_names_the_address_that_gave_the_response() {
     drop(first.request().await);
     drop(first.request().await);
     get_all(waiting).await;
+    check_named(logged, &[None; 3]);
+
+    // Those who get the object from a fetch that is late, whatever comes then.
+    let logged = lines().len();
+    forebay.clock.advance(10);
+    let waiting = send_all(&forebay, requests()).await;
+    let late = first.request().await;
+    move_time(15).await;
+    for response in waiting {
+        status_and_text(response.await.unwrap()).await;
+    }
+    drop(late);
+    drop(first.request().await);
+    forebay.no_fetch_runs().await;
     check_named(logged, &[None; 3]);
 
     // A response that is not stored goes to one, and the others ask again.

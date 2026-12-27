@@ -133,7 +133,7 @@ pub struct Times {
     pub fresh: SystemTime,
     /// Until then it is served stale and revalidated in the background.
     pub while_revalidate: SystemTime,
-    /// Until then it is served stale when a fetch fails.
+    /// Until then it is served stale when a fetch fails or is late.
     pub if_error: SystemTime,
     /// Until then its file stays.
     pub keep: SystemTime,
@@ -164,7 +164,7 @@ impl Times {
     }
 
     /// Whether it is served in place of what a fetch gives that is known at
-    /// `now` to have failed.
+    /// `now` to have failed or to be late.
     pub fn is_served_on_failure(&self, now: SystemTime) -> bool {
         now < self.if_error
     }
@@ -199,7 +199,7 @@ pub enum ObjectDecision {
 pub enum StaleReason {
     /// Its while-revalidate time has not passed.
     WhileRevalidate,
-    /// A fetch failed, and its if-error time has not passed.
+    /// A fetch failed or is late, and its if-error time has not passed.
     IfError,
 }
 

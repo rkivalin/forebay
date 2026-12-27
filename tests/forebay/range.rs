@@ -12,7 +12,9 @@ use crate::{
     client::{self, Client, part, status_and_text},
     exchange, fresh, get, head, headers, in_parts, log, object_files,
     origin::{Exchange, Origin, RawOrigin},
-    route_to, send_all, start_for, store, try_start_with_size, whole,
+    route_to, send_all, start_for, store,
+    timeouts::move_time,
+    try_start_with_size, whole,
 };
 
 type Lines = [(&'static str, &'static str)];
@@ -400,6 +402,24 @@ async fn a_part_of_an_object_is_read_from_its_file_however_far_it_is() {
         check_part_of_large(response, *first, *last).await;
     }
     origin.got_nothing();
+
+    // One that is served because a fetch is late, also to those who come then.
+    forebay.clock.advance(10);
+    let mut waiting = send_all(&forebay, [get("/")]).await;
+    let late = fetch(&mut origin).await;
+    let ranged = || requests.iter().map(|(range, ..)| ranged(range));
+    waiting.extend(send_all(&forebay, ranged()).await);
+    move_time(15).await;
+    status_and_text(waiting.remove(0).await.unwrap()).await;
+    waiting.extend(send_all(&forebay, ranged()).await);
+    for (response, (_, first, last)) in waiting.into_iter().zip(requests.iter().cycle()) {
+        let response = response.await.unwrap();
+        let member = "forebay; fwd=stale; collapsed; ttl=-70; detail=stale-if-error";
+        assert_eq!(cache_status(&response), member);
+        check_part_of_large(response, *first, *last).await;
+    }
+    origin.got_nothing();
+    drop(late);
 }
 
 #[tokio::test]

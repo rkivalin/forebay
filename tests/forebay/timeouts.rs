@@ -2,7 +2,7 @@ use std::{ops::Range, time::Duration};
 
 use http_body_util::BodyExt;
 use hyper::{Request, Response, StatusCode, body::Incoming, header};
-use tokio::time::{Instant, advance, pause, sleep, timeout};
+use tokio::time::{Instant, advance, pause, resume, sleep, timeout};
 
 use crate::{
     BodySender,
@@ -31,6 +31,13 @@ pub async fn bounded<F: IntoFuture>(future: F) -> F::Output {
     timeout(Duration::from_secs(600), future)
         .await
         .expect("forebay gives up in time")
+}
+
+/// Moves tokio's time on, which goes on by itself then.
+pub async fn move_time(seconds: u64) {
+    pause();
+    advance(Duration::from_secs(seconds)).await;
+    resume();
 }
 
 #[tokio::test]

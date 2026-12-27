@@ -15,7 +15,9 @@ use crate::{
     client::{Client, part, status_and_text},
     exchange, files, fresh, get, head, headers, in_parts, in_time, log, object_files,
     origin::{Exchange, Origin},
-    route_to, send_all, start, start_for, store, whole,
+    route_to, send_all, start, start_for, store,
+    timeouts::move_time,
+    whole,
 };
 
 /// The configuration of a forebay whose token file holds `text`, with that
@@ -392,6 +394,46 @@ async fn a_fetch_that_is_purged_before_its_head_gives_the_response_and_stores_no
             assert_eq!(status_and_text(joined.await.unwrap()).await.1, "new");
         }
         check_hit(&forebay, "new").await;
+        origin.got_nothing();
+    }
+}
+
+#[tokio::test]
+async fn a_late_fetch_that_is_purged_stores_nothing_and_gives_no_purged_object() {
+    for is_late_first in [true, false] {
+        let mut origin = Origin::start().await;
+        let forebay = start_with_stale(&mut origin).await;
+        let waiting = send_all(&forebay, [get("/")]).await.remove(0);
+        let old = origin.request().await;
+        let mut waiting = Some(waiting);
+        if is_late_first {
+            move_time(15).await;
+            let response = waiting.take().unwrap().await.unwrap();
+            assert_eq!(status_and_text(response).await.1, "purged");
+        }
+        send_purge(&forebay, "/").await;
+        assert!(object_files(forebay.dir.path()).is_empty());
+        if !is_late_first {
+            // tokio rounds a timer up to the next millisecond, and the fetch began
+            // just before this: after 15 seconds its timer may still be running.
+            move_time(16).await;
+        }
+        let new = start_new_fetch(&forebay, &mut origin).await;
+
+        let answer = Response::builder().header("cache-control", "max-age=60");
+        let mut body = old.answer_in_parts(answer.body(()).unwrap());
+        body.send_data("old".into()).await.unwrap();
+        has_unfinished(&forebay, 1).await;
+        drop(body);
+        if let Some(waiting) = waiting {
+            let response = waiting.await.unwrap();
+            let expected = "forebay; fwd=stale; fwd-status=200; detail=purged";
+            assert_eq!(cache_status(&response), expected);
+            assert_eq!(status_and_text(response).await.1, "old");
+        }
+        has_unfinished(&forebay, 0).await;
+        assert!(object_files(forebay.dir.path()).is_empty());
+        check_new_fetch(&forebay, new, fresh("new")).await;
         origin.got_nothing();
     }
 }

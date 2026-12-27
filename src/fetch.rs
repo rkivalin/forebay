@@ -46,6 +46,10 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the body of a response may stand still.
 const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long those who wait for a fetch wait for the head of a response before
+/// they get the object that is there, where that may be served on a failure.
+const LATE_AFTER: Duration = Duration::from_secs(15);
+
 /// The headers of a client's request that ask for less than the response.
 const CONDITIONS: [HeaderName; 6] = [
     header::IF_MATCH,
@@ -149,10 +153,12 @@ pub enum Fetched {
     },
     /// The object that a 304 refreshed, which may still be written.
     Refreshed { object: Reader, from: Authority },
-    /// The stale object that may be served although the fetch failed.
+    /// The stale object that may be served although the fetch failed or is
+    /// late.
     Stale {
         object: Reader,
-        /// What the upstream gave, or `None` when it gave no response.
+        /// What the upstream gave, or `None` when it gave no response, or none
+        /// yet.
         failure: Option<Failure>,
     },
     /// The response, for the request that started the fetch.
@@ -212,8 +218,9 @@ impl Fetcher {
     }
 
     /// Whether a fetch runs for `key` and has told of a file to read: the one
-    /// that it writes, or that of an object that is served as it failed. A fetch
-    /// that still waits for a head has told of none. This does not wait.
+    /// that it writes, or that of an object that is served as it failed or is
+    /// late. A fetch that waits for a head and is not late has told of none.
+    /// This does not wait.
     pub fn has_file(&self, key: &Key) -> bool {
         match self.running.lock().get(key) {
             Some(Occupant::Fetch { outcome, .. }) => {
@@ -322,6 +329,7 @@ impl Fetcher {
         to: &Destination,
         waiters: Waiters,
     ) {
+        let late = Instant::now() + LATE_AFTER;
         let key = &place.key;
         let object = self.read(key).await;
         let conditions = object.as_ref().map(|object| {
@@ -337,7 +345,25 @@ impl Fetcher {
                 body_length: object.body_length(),
             });
         request.headers_mut().extend(conditions);
-        let answer = match self.send_repeatable(request, to, revalidated).await {
+        let sent = {
+            let mut sent = pin!(self.send_repeatable(request, to, revalidated));
+            match timeout_at(late, &mut sent).await {
+                Ok(sent) => sent,
+                Err(_) => {
+                    if let Some(object) = &object
+                        && object.head().times.is_served_on_failure((self.clock)())
+                        && !place.link.is_cut()
+                    {
+                        waiters.tell(Outcome::Stale {
+                            object: object.source(),
+                            failure: None,
+                        });
+                    }
+                    sent.await
+                }
+            }
+        };
+        let answer = match sent {
             Ok(answer) => answer,
             Err(why) => {
                 let stale = self.fail(&place, object, None).await;
@@ -881,8 +907,9 @@ impl Link {
     }
 }
 
-/// What everyone who waits for a fetch learns of it. `from` is the address that
-/// gave the response of the upstream.
+/// What everyone who waits for a fetch learns of it. What it tells later takes
+/// the place of what it told before. `from` is the address that gave the
+/// response of the upstream.
 #[derive(Clone)]
 enum Outcome {
     /// The object is written, or it was.
@@ -900,8 +927,8 @@ enum Outcome {
         object: Source,
         from: Authority,
     },
-    /// The fetch failed, and the object that was there may be served. `failure`
-    /// is what the upstream gave, if it gave a response.
+    /// The fetch failed or is late, and the object that was there may be
+    /// served. `failure` is what the upstream gave, if it gave a response.
     Stale {
         object: Source,
         failure: Option<Failure>,

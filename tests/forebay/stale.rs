@@ -1,18 +1,20 @@
-use std::{fs, time::Duration};
+use std::fs;
 
 use hyper::{
     Method, Response, StatusCode,
     body::Incoming,
     header::{AGE, IF_NONE_MATCH},
 };
-use tokio::time::{Instant, pause};
+use tokio::time::{Instant, pause, resume};
 
 use crate::{
     Body, Forebay, Held, cache_status,
     client::{self, Client, part, status_and_text},
-    files, get, head, headers, no_upstream, object_files,
+    files, get, head, headers, in_time, no_upstream, object_files,
     origin::{Exchange, Origin},
-    route_to, send_all, start_for, store, whole,
+    route_to, send_all, start_for, store,
+    timeouts::{assert_elapsed, move_time},
+    whole,
 };
 
 fn response(status: u16, cache_control: &'static str, text: &'static str) -> Response<Body> {
@@ -101,40 +103,50 @@ fn new_object() -> Response<Body> {
 }
 
 #[tokio::test]
-async fn a_fetch_in_the_background_acts_on_the_object_like_any_other() {
-    for (answer, member, text) in [
-        (
-            response(304, "max-age=60", ""),
-            "forebay; hit; ttl=60",
-            "old",
-        ),
-        (new_object(), "forebay; hit; ttl=60", "new"),
-        (
-            response(200, "no-store", "private"),
-            "forebay; fwd=uri-miss; fwd-status=200; stored",
-            "new",
-        ),
-        (
-            response(304, "no-store", ""),
-            "forebay; fwd=uri-miss; fwd-status=200; stored",
-            "new",
-        ),
+async fn a_fetch_in_the_background_or_a_late_one_acts_on_the_object_like_any_other() {
+    for (times, is_late) in [
+        ("max-age=60, stale-while-revalidate=30", false),
+        ("max-age=60, stale-if-error=30", true),
     ] {
-        let mut origin = Origin::start().await;
-        let forebay = start_with(&mut origin, "max-age=60, stale-while-revalidate=30").await;
-        forebay.clock.advance(60);
-        let stale = "forebay; hit; ttl=0; detail=stale-while-revalidate";
-        check_old(&forebay, stale).await;
-        origin.request().await.answer(answer);
-        forebay.no_fetch_runs().await;
-        let mut waiting = send_all(&forebay, [get("/")]).await;
-        if member.contains("miss") {
-            origin.request().await.answer(new_object());
+        for (answer, member, text) in [
+            (
+                response(304, "max-age=60", ""),
+                "forebay; hit; ttl=60",
+                "old",
+            ),
+            (new_object(), "forebay; hit; ttl=60", "new"),
+            (
+                response(200, "no-store", "private"),
+                "forebay; fwd=uri-miss; fwd-status=200; stored",
+                "new",
+            ),
+            (
+                response(304, "no-store", ""),
+                "forebay; fwd=uri-miss; fwd-status=200; stored",
+                "new",
+            ),
+        ] {
+            let mut origin = Origin::start().await;
+            let forebay = start_with(&mut origin, times).await;
+            forebay.clock.advance(60);
+            let exchange = if is_late {
+                become_late(&forebay, &mut origin).await
+            } else {
+                let stale = "forebay; hit; ttl=0; detail=stale-while-revalidate";
+                check_old(&forebay, stale).await;
+                origin.request().await
+            };
+            exchange.answer(answer);
+            forebay.no_fetch_runs().await;
+            let mut waiting = send_all(&forebay, [get("/")]).await;
+            if member.contains("miss") {
+                origin.request().await.answer(new_object());
+            }
+            let response = waiting.remove(0).await.unwrap();
+            assert_eq!(cache_status(&response), member);
+            assert_eq!(status_and_text(response).await.1, text);
+            origin.got_nothing();
         }
-        let response = waiting.remove(0).await.unwrap();
-        assert_eq!(cache_status(&response), member);
-        assert_eq!(status_and_text(response).await.1, text);
-        origin.got_nothing();
     }
 }
 
@@ -228,23 +240,165 @@ async fn an_object_without_a_validator_or_of_another_status_is_served_on_a_failu
     assert_eq!(status_and_text(response).await, expected);
 }
 
+/// Has a GET for `/` start a fetch that becomes late, and checks that it gets
+/// the old object then. Gives the request of the fetch, which still runs.
+async fn become_late(forebay: &Forebay, origin: &mut Origin) -> Exchange {
+    let mut waiting = send_all(forebay, [get("/")]).await;
+    let exchange = origin.request().await;
+    move_time(15).await;
+    let response = waiting.remove(0).await.unwrap();
+    assert!(cache_status(&response).starts_with("forebay; fwd=stale; ttl="));
+    assert_eq!(status_and_text(response).await.1, "old");
+    assert_eq!(forebay.server.running_fetches(), 1);
+    exchange
+}
+
 #[tokio::test]
-async fn an_object_is_served_when_the_head_is_late() {
+async fn everyone_gets_the_object_15_seconds_after_the_start_of_a_fetch_that_still_runs() {
+    let mut origin = Origin::start().await;
+    let forebay = start_with(&mut origin, "max-age=60, stale-if-error=30").await;
+    forebay.clock.advance(70);
+    let mut waiting = send_all(&forebay, [get("/")]).await;
+    let exchange = origin.request().await;
+    let start = Instant::now();
+    move_time(10).await;
+    waiting.extend(send_all(&forebay, [get("/"), head("/")]).await);
+    pause();
+    let expected = [("", "old"), ("; collapsed", "old"), ("; collapsed", "")];
+    for (response, (joined, text)) in waiting.into_iter().zip(expected) {
+        let member = format!("forebay; fwd=stale{joined}; ttl=-10; detail=stale-if-error");
+        check_is_old(response.await.unwrap(), &member, text).await;
+    }
+    assert_elapsed(start, 15);
+    resume();
+
+    // Those who come later get it at once, also past its if-error time.
+    for ttl in [-10, -110] {
+        let member = format!("forebay; fwd=stale; collapsed; ttl={ttl}; detail=stale-if-error");
+        check_old(&forebay, &member).await;
+        forebay.clock.advance(100);
+    }
+    origin.got_nothing();
+    assert_eq!(forebay.server.running_fetches(), 1);
+    drop(exchange);
+}
+
+#[tokio::test]
+async fn a_request_reads_the_new_object_once_a_late_fetch_has_its_head() {
     let mut origin = Origin::start().await;
     let forebay = start_with(&mut origin, "max-age=60, stale-if-error=30").await;
     forebay.clock.advance(60);
-    let waiting = send_all(&forebay, [get("/"), get("/")]).await;
-    let exchange = origin.request().await;
-    pause();
-    let start = Instant::now();
-    for (response, joined) in waiting.into_iter().zip(["", "; collapsed"]) {
-        let expected = format!("forebay; fwd=stale{joined}; ttl=0; detail=stale-if-error");
-        check_is_old(response.await.unwrap(), &expected, "old").await;
+    let exchange = become_late(&forebay, &mut origin).await;
+    let mut body = exchange.answer_in_parts(new_object().map(|_| ()));
+    let mut response = in_time(async {
+        loop {
+            let mut client = Client::connect(forebay.address()).await;
+            let response = client.send(get("/")).await;
+            if !cache_status(&response).contains("stale-if-error") {
+                break response;
+            }
+        }
+    })
+    .await;
+    let member = "forebay; fwd=stale; fwd-status=200; stored; collapsed";
+    assert_eq!(cache_status(&response), member);
+    body.send_data("first".into()).await.unwrap();
+    assert_eq!(part(&mut response).await, "first");
+    origin.got_nothing();
+}
+
+/// How the fetch ends that is late.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Status,
+    Broken,
+    Timeout,
+}
+
+#[tokio::test]
+async fn the_10_seconds_begin_when_a_late_fetch_fails() {
+    for end in [End::Status, End::Broken, End::Timeout] {
+        let mut origin = Origin::start().await;
+        let forebay = start_with(&mut origin, "max-age=60, stale-if-error=300").await;
+        forebay.clock.advance(60);
+        let exchange = become_late(&forebay, &mut origin).await;
+        forebay.clock.advance(45);
+        match end {
+            End::Status => fail(&forebay, &mut origin, exchange, true).await,
+            End::Broken => fail(&forebay, &mut origin, exchange, false).await,
+            End::Timeout => {
+                move_time(44).await;
+                let member = "forebay; fwd=stale; collapsed; ttl=-45; detail=stale-if-error";
+                check_old(&forebay, member).await;
+                move_time(1).await;
+                forebay.no_fetch_runs().await;
+                drop(exchange);
+            }
+        }
+        for ttl in [-45, -54] {
+            let member = format!("forebay; hit; ttl={ttl}; detail=stale-if-error");
+            check_old(&forebay, &member).await;
+            forebay.clock.advance(9);
+        }
+        origin.got_nothing();
+        let mut waiting = send_all(&forebay, [get("/")]).await;
+        origin.request().await.answer(new_object());
+        let response = waiting.remove(0).await.unwrap();
+        assert_eq!(status_and_text(response).await.1, "new", "{end:?}");
     }
-    let elapsed = start.elapsed();
-    let expected = Duration::from_secs(59)..Duration::from_secs(62);
-    assert!(expected.contains(&elapsed), "it took {elapsed:?}");
-    drop(exchange);
+}
+
+/// What is stored for `/` when a fetch starts that does not serve it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotServed {
+    Nothing,
+    Damaged,
+    WithoutIfErrorTime,
+    /// Its if-error time ends when the fetch starts.
+    Past,
+    /// Its if-error time ends before the fetch is late.
+    PastWhenLate,
+}
+
+#[tokio::test]
+async fn everyone_waits_for_a_late_fetch_when_no_object_may_be_served() {
+    use NotServed::*;
+    for what in [Nothing, Damaged, WithoutIfErrorTime, Past, PastWhenLate] {
+        for has_response in [true, false] {
+            let mut origin = Origin::start().await;
+            let forebay = match what {
+                Nothing => start_for(origin.address()).await,
+                WithoutIfErrorTime => start_with(&mut origin, "max-age=60").await,
+                _ => start_with(&mut origin, "max-age=60, stale-if-error=30").await,
+            };
+            if what == Damaged {
+                fs::write(&object_files(forebay.dir.path())[0], "").unwrap();
+            }
+            forebay.clock.advance(if what == Past { 90 } else { 80 });
+            let mut waiting = send_all(&forebay, [get("/")]).await;
+            let exchange = origin.request().await;
+            if what == PastWhenLate {
+                forebay.clock.advance(10);
+            }
+            move_time(15).await;
+            waiting.extend(send_all(&forebay, [get("/")]).await);
+            move_time(44).await;
+            forebay.has_seen_all().await;
+            let expected = if has_response {
+                exchange.answer(new_object());
+                (StatusCode::OK, "new")
+            } else {
+                move_time(1).await;
+                let text = "the upstream did not respond in time\n";
+                (StatusCode::GATEWAY_TIMEOUT, text)
+            };
+            for response in waiting {
+                let (status, text) = status_and_text(response.await.unwrap()).await;
+                assert_eq!((status, &text[..]), expected, "{what:?}");
+            }
+            origin.got_nothing();
+        }
+    }
 }
 
 #[tokio::test]

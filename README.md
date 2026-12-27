@@ -17,8 +17,9 @@ It is a prototype and **not ready for use**. It has the six milestones of
   `ETag` or a `Last-Modified`, and keeps the body when the answer is a 304.
 - With `stale-while-revalidate` a client gets a stale object at once while
   forebay asks the origin, and with `stale-if-error` it gets one when the
-  origin fails. After a failure forebay does not ask for that object again
-  for 10 seconds, as long as it may be served stale.
+  origin fails or has not answered after 15 seconds. After a failure forebay
+  does not ask for that object again for 10 seconds, as long as it may be
+  served stale.
 - A client that has the object already, by its `If-None-Match` or
   `If-Modified-Since`, gets a 304.
 - A client that asks for one part of a 200, with `Range`, gets it from the

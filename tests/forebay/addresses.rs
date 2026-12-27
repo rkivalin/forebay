@@ -586,6 +586,35 @@ async fn a_stale_object_is_served_while_every_address_is_down() {
 }
 
 #[tokio::test]
+async fn a_fetch_is_late_15_seconds_after_its_start_whatever_it_did_since() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    store_stale(&forebay, &mut origin).await;
+    let (_silent, silent) = silent_upstream().await;
+    let routes = route_to_all(&[silent, origin.address()]);
+    let forebay = forebay.restart(&routes).await;
+
+    pause();
+    let start = Instant::now();
+    let waiting = send(&forebay, get("/"));
+    let first = origin.request().await;
+    assert_elapsed(start, 5);
+    advance(Duration::from_secs(5)).await;
+    drop(first);
+    let second = origin.request().await;
+    let response = waiting.await.unwrap();
+    let late = "forebay; fwd=stale; ttl=0; detail=stale-if-error";
+    assert_eq!(cache_status(&response), late);
+    check(response, &Method::GET, 200, "old").await;
+    assert_elapsed(start, 15);
+    resume();
+    second.answer(fresh("new"));
+    let response = forebay.get_after_fetch("/").await;
+    assert_eq!(cache_status(&response), "forebay; hit; ttl=60");
+    check(response, &Method::GET, 200, "new").await;
+}
+
+#[tokio::test]
 async fn an_address_that_opens_connections_is_not_down() {
     for what in ["503", "drops", "late"] {
         let mut first = Origin::start().await;
