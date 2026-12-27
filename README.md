@@ -5,7 +5,7 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype and **not ready for use**. It has the six milestones of
+It is a prototype and **not ready for use**. It has the seven milestones of
 [doc/design.md](doc/design.md):
 
 - It stores the response to a GET where the headers of the origin allow it
@@ -150,10 +150,11 @@ stops it once the requests in progress have finished.
 
 ## Run it as a service
 
-[examples/](examples) has the two files that run forebay under systemd:
-`forebay.service` is the unit, and `forebay.sysusers`, installed as
-`/usr/lib/sysusers.d/forebay.conf`, describes the user and the group
-`forebay` that it runs as. The unit expects
+[examples/](examples) has the files that run forebay under systemd:
+`forebay.service` is the unit, `forebay.socket` can hold the address for it
+([below](#restart-without-refusing-a-connection)), and `forebay.sysusers`,
+installed as `/usr/lib/sysusers.d/forebay.conf`, describes the user and the
+group `forebay` that it runs as. The unit expects
 
 - the binary at `/usr/bin/forebay`,
 - the configuration at `/etc/forebay/forebay.toml`, which `forebay` may
@@ -163,6 +164,34 @@ stops it once the requests in progress have finished.
 
 A token file for the [purge](#purge) has to be readable by the group
 `forebay`: owned by `root:forebay`, with the mode 0640.
+
+### Restart without refusing a connection
+
+With `listen` in the configuration, nothing listens between a stop of forebay
+and its next start, and connections are refused. With `forebay.socket`
+systemd holds the address, and a connection of that time waits for the next
+forebay. To change over, take `listen` out of the configuration, give the
+socket unit your address as its comment says, and run
+
+```sh
+systemctl stop forebay
+systemctl enable --now forebay.socket
+systemctl start forebay
+```
+
+`systemctl restart forebay` then refuses no connection. As without the
+socket, a stop closes a connection that forebay has taken and that waits
+without a request.
+
+A connection also starts a forebay that is stopped, so stop both units to
+keep it down:
+
+```sh
+systemctl stop forebay.socket forebay
+```
+
+When forebay fails to start several times in a row, systemd gives up on both
+units, and both have to be started again.
 
 ## Purge
 
