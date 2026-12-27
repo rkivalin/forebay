@@ -39,6 +39,8 @@ It is a prototype and **not ready for use**. It has the six milestones of
   so itself. With `"0s"` such a response is stored if it has an `ETag` or a
   `Last-Modified`, and every request for it asks the origin whether it still
   stands. A changed `lifetime` holds for what is stored or refreshed after it.
+  Give one only to a route whose responses are the same for everyone: a page
+  made for the `Cookie` of one reader can be stored and served to the next.
 - A route may take only the paths that end with a `suffix`, so that the files
   of a host that never change have another `lifetime` than the rest.
 - With `upstream_host = "address"` each address of an upstream gets its own

@@ -337,6 +337,12 @@ would. The object has the headers of the response and no `Cache-Control`
 that the origin did not send: what a route says is for forebay, not for
 the client.
 
+So a `lifetime` is for a route whose responses are the same for everyone
+who asks. A request with a `Cookie` is looked up like any other, and the
+key has no cookie: a page that an origin makes for one reader would be
+stored, unless a line of the list above keeps it out, and the next reader
+could get it.
+
 ## 7. The fetch
 
 At most one fetch runs for a key. A request that needs one joins the one
