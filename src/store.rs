@@ -96,9 +96,14 @@ impl Store {
     ///
     /// When the sizes of the objects together pass `size` in bytes, the store
     /// removes objects until they are at nine tenths of it: first those past
-    /// their keep time, then the ones that were used longest ago. It logs how
-    /// much it removed. A file that the system does not let it remove is
-    /// logged and stays, and the next object goes in its place.
+    /// their keep time, then those with the lowest `eviction_order`, and among
+    /// these the ones that were used longest ago. It logs how much it removed.
+    /// A file that the system does not let it remove is logged and stays, and
+    /// the next object goes in its place.
+    ///
+    /// Each object that is there gets the `eviction_order` that the function of
+    /// that name gives for the text of its key. One for which that is `None`
+    /// goes before all others. The files do not have the number.
     ///
     /// The file `forebay_marker` marks the directory. It is written into one
     /// that is empty. One that has anything else and no such file is refused,
@@ -112,7 +117,12 @@ impl Store {
     /// logged and left alone, and is not in the store. Then it logs what it
     /// found, and makes room when that passes `size`. It blocks until all of
     /// this is done.
-    pub fn open(dir: &Path, size: u64, now: SystemTime) -> io::Result<Self> {
+    pub fn open(
+        dir: &Path,
+        size: u64,
+        now: SystemTime,
+        eviction_order: impl Fn(&str) -> Option<i32>,
+    ) -> io::Result<Self> {
         let lock = lock(dir)?;
         let (changes, changed) = mpsc::channel();
         let files = Files {
@@ -129,7 +139,7 @@ impl Store {
             fs::create_dir_all(dir).map_err(|error| about("make", dir, error))?;
         }
         let left_over = files.empty_tmp()?;
-        let (objects, removed) = files.fill_index(now)?;
+        let (objects, removed) = files.fill_index(now, eviction_order)?;
         tracing::info!(
             objects,
             bytes = files.index.size(),
@@ -176,6 +186,13 @@ impl Store {
         Some(object.state)
     }
 
+    /// The `eviction_order` that the object with this key has in the index.
+    #[cfg(test)]
+    pub fn eviction_order(&self, key: &Key) -> Option<i32> {
+        let object = self.files.index.get(id(key.as_str().as_bytes()))?;
+        object.eviction_order
+    }
+
     /// Notes that a fetch failed at `now` with the object that has this key,
     /// if there is one. The note goes away when the object is replaced or
     /// removed, and with the store.
@@ -184,30 +201,33 @@ impl Store {
         self.files.index.mark_failed(id, now);
     }
 
+    /// Marks the object with this key, if there is one, as used at `now` by a
+    /// request whose route has this `eviction_order`.
+    pub fn mark_used(&self, key: &Key, now: SystemTime, eviction_order: i32) {
+        let id = id(key.as_str().as_bytes());
+        self.files.index.mark_used(id, now, eviction_order);
+    }
+
     /// Gives a reader of the object with this key, or `None` when there is
-    /// none, and marks the object as used at `now`. It gives an object that
-    /// is stale or past its keep time like any other.
+    /// none. It gives an object that is stale or past its keep time like any
+    /// other, and does not mark it as used.
     ///
     /// An object that has times may be absent here: its file is gone, or it
     /// is damaged or the one of another key.
-    pub async fn read(&self, key: &Key, now: SystemTime) -> io::Result<Option<Reader>> {
+    pub async fn read(&self, key: &Key) -> io::Result<Option<Reader>> {
         let id = id(key.as_str().as_bytes());
         if self.files.index.get(id).is_none() {
             return Ok(None);
         }
         let files = self.files.clone();
         let key = key.clone();
-        let reader = blocking(move || {
+        blocking(move || {
             let object = files.open(id)?;
             Ok(object
                 .filter(|object| object.key == key.as_str().as_bytes())
                 .map(ObjectFile::reader))
         })
-        .await?;
-        if reader.is_some() {
-            self.files.index.mark_used(id, now);
-        }
-        Ok(reader)
+        .await
     }
 
     /// Starts to write an object, which takes the place of the one with this
@@ -321,7 +341,10 @@ impl Writer {
     }
 
     /// Ends the body, and puts the object into the store. The object counts
-    /// as last used at `now`.
+    /// as last used at `now` by a request whose route has the `eviction_order`
+    /// that the function of that name gives. That is called when the file is on
+    /// the disk and the object goes into the index, and no use of the object is
+    /// marked meanwhile.
     ///
     /// The readers learn first that the body is complete, so an error here
     /// is none to them. After one the store is as it was. Once this has been
@@ -331,7 +354,11 @@ impl Writer {
     /// When the object makes the store pass its size, room is made at `now`,
     /// in the background: this returns before. Only a [`close`](Store::close)
     /// waits for it.
-    pub async fn end(self, now: SystemTime) -> io::Result<()> {
+    pub async fn end(
+        self,
+        now: SystemTime,
+        eviction_order: impl FnOnce() -> i32 + Send + 'static,
+    ) -> io::Result<()> {
         self.check()?;
         // Before the readers learn of the end: one who closes the store after
         // that is to find the object in it.
@@ -341,7 +368,7 @@ impl Writer {
         let files = self.file.files.clone();
         let (ended, is_ended) = oneshot::channel();
         spawn_blocking(move || {
-            let result = self.file.finish(now);
+            let result = self.file.finish(now, eviction_order);
             let is_stored = result.is_ok();
             let _ = ended.send(result);
             if is_stored {
@@ -654,7 +681,11 @@ impl Files {
     }
 
     /// Gives how many objects it found and how many files it removed.
-    fn fill_index(&self, now: SystemTime) -> io::Result<(u64, u64)> {
+    fn fill_index(
+        &self,
+        now: SystemTime,
+        eviction_order: impl Fn(&str) -> Option<i32>,
+    ) -> io::Result<(u64, u64)> {
         let (mut objects, mut removed) = (0, 0);
         let mut dirs = vec![self.objects.clone()];
         while let Some(dir) = dirs.pop() {
@@ -669,7 +700,9 @@ impl Files {
                     Ok(None)
                 };
                 match read {
-                    Ok(Some(object)) if self.add(&path, &object, now) => objects += 1,
+                    Ok(Some(object)) if self.add(&path, &object, now, &eviction_order) => {
+                        objects += 1;
+                    }
                     Ok(_) => removed += u64::from(log_if_left(&path, fs::remove_file(&path))),
                     Err(error) => tracing::warn!("{}", about("read", &path, error)),
                 }
@@ -680,7 +713,13 @@ impl Files {
 
     /// Adds the object in the file at `path` to the index, and says whether
     /// it may stay.
-    fn add(&self, path: &Path, object: &ObjectFile, now: SystemTime) -> bool {
+    fn add(
+        &self,
+        path: &Path,
+        object: &ObjectFile,
+        now: SystemTime,
+        eviction_order: impl Fn(&str) -> Option<i32>,
+    ) -> bool {
         let id = id(&object.key);
         let times = object.head.times;
         if path != self.path(id) || times.keep <= now {
@@ -695,6 +734,7 @@ impl Files {
                     failed: None,
                 },
                 last_used: times.born,
+                eviction_order: str::from_utf8(&object.key).ok().and_then(eviction_order),
             },
         );
         true
@@ -785,7 +825,7 @@ impl Files {
             if self.index.size() <= nine_tenths {
                 break;
             }
-            let Some((id, size)) = queue.next(&self.index) else {
+            let Some((id, size)) = queue.pop() else {
                 break;
             };
             match self.take_name(id) {
@@ -848,7 +888,7 @@ impl UnfinishedFile {
     }
 
     /// Gives the file its name in the store, within a change.
-    fn finish(mut self, now: SystemTime) -> io::Result<()> {
+    fn finish(mut self, now: SystemTime, eviction_order: impl FnOnce() -> i32) -> io::Result<()> {
         let Source {
             file,
             head,
@@ -865,17 +905,15 @@ impl UnfinishedFile {
         let _names = self.files.lock_names();
         fs::rename(&self.tmp_path, path)?;
         self.is_named = true;
-        self.files.index.insert(
-            self.id,
-            Object {
-                size: body_start + body_length,
-                state: ObjectState {
-                    times: head.times,
-                    failed: None,
-                },
-                last_used: now,
+        self.files.index.insert_with(self.id, || Object {
+            size: body_start + body_length,
+            state: ObjectState {
+                times: head.times,
+                failed: None,
             },
-        );
+            last_used: now,
+            eviction_order: Some(eviction_order()),
+        });
         Ok(())
     }
 }
@@ -1202,7 +1240,7 @@ mod tests {
     }
 
     fn open(dir: &TempDir) -> Store {
-        Store::open(dir.path(), u64::MAX, *NOW).unwrap()
+        Store::open(dir.path(), u64::MAX, *NOW, |_| None).unwrap()
     }
 
     fn path(store: &Store, key: &Key) -> PathBuf {
@@ -1255,7 +1293,7 @@ mod tests {
         for part in parts {
             writer.write(Bytes::copy_from_slice(part)).await.unwrap();
         }
-        writer.end(*NOW).await.unwrap();
+        writer.end(*NOW, || 0).await.unwrap();
     }
 
     /// The next part, or `None` at the end of the body.
@@ -1288,7 +1326,7 @@ mod tests {
 
     /// The body of the object with this key, or `None` when there is none.
     async fn stored(store: &Store, key: &Key) -> Option<Vec<u8>> {
-        match store.read(key, *NOW).await.unwrap() {
+        match store.read(key).await.unwrap() {
             Some(reader) => Some(body(reader).await),
             None => None,
         }
@@ -1392,7 +1430,7 @@ mod tests {
                     Some(state(head.times)),
                     "{name} {when}"
                 );
-                let reader = store.read(&key(name), *NOW).await.unwrap();
+                let reader = store.read(&key(name)).await.unwrap();
                 let reader = reader.unwrap_or_else(|| panic!("{name} is there {when}"));
                 assert_eq!(reader.head(), head, "{name} {when}");
                 let lines = |head: &Head| -> Vec<_> {
@@ -1408,19 +1446,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_end_and_a_read_mark_the_use_and_a_start_counts_the_birth() {
+    async fn an_end_is_a_use_and_a_start_counts_the_birth() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         let id = id(key("/").as_str().as_bytes());
-        put(&store, &key("/"), head(), &[b"body"]).await;
+        let writer = store.write(&key("/"), head()).await.unwrap();
+        writer.end(*NOW, || 7).await.unwrap();
         let object = store.files.index.get(id).unwrap();
         assert_eq!(object.last_used, *NOW);
+        assert_eq!(object.eviction_order, Some(7));
         let length = fs::metadata(path(&store, &key("/"))).unwrap().len();
         assert_eq!(object.size, length);
 
-        store.read(&key("/"), *NOW + DAY).await.unwrap().unwrap();
+        store.mark_used(&key("/"), *NOW + DAY, -7);
         let used = Object {
             last_used: *NOW + DAY,
+            eviction_order: Some(-7),
             ..object
         };
         assert_eq!(store.files.index.get(id), Some(used));
@@ -1429,7 +1470,53 @@ mod tests {
             ..object
         };
         drop(store);
-        assert_eq!(open(&dir).files.index.get(id), Some(born));
+        for eviction_order in [Some(3), None] {
+            let store = Store::open(dir.path(), u64::MAX, *NOW, |key| {
+                assert_eq!(key, "www.example.com/");
+                eviction_order
+            });
+            let expected = Object {
+                eviction_order,
+                ..born
+            };
+            let object = store.unwrap().files.index.get(id);
+            assert_eq!(object, Some(expected));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_number_of_an_object_is_asked_for_as_it_goes_into_the_index() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let writer = store.write(&key("/"), head()).await.unwrap();
+        let path = path(&store, &key("/"));
+        let files = store.files.clone();
+        let order = move || {
+            assert!(path.exists(), "the file has its name");
+            assert!(files.index.is_locked(), "no use can be marked");
+            7
+        };
+        writer.end(*NOW, order).await.unwrap();
+        assert_eq!(store.eviction_order(&key("/")), Some(7));
+    }
+
+    #[test]
+    fn a_key_that_is_no_text_takes_no_route() {
+        let dir = TempDir::new().unwrap();
+        drop(open(&dir));
+        let text = b"www.example.com/a";
+        let mut key_bytes = text.to_vec();
+        key_bytes[16] = 0xff;
+        let mut content = file(&key("/a"), &head());
+        let at = content.windows(text.len()).position(|part| part == text);
+        content[at.unwrap() + 16] = 0xff;
+        let id = id(&key_bytes);
+        let name = format!("{id:032x}");
+        let objects = dir.path().join("objects").join(&name[..2]);
+        fs::create_dir_all(&objects).unwrap();
+        fs::write(objects.join(name), content).unwrap();
+        let store = Store::open(dir.path(), u64::MAX, *NOW, |_| Some(1)).unwrap();
+        assert_eq!(store.files.index.get(id).unwrap().eviction_order, None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1473,7 +1560,7 @@ mod tests {
         }
         assert_waits(&mut reader).await;
         assert_eq!(store.state(&key("/")), None);
-        let (end, ended) = tokio::join!(part(&mut reader), writer.end(*NOW));
+        let (end, ended) = tokio::join!(part(&mut reader), writer.end(*NOW, || 0));
         ended.unwrap();
         assert_eq!(end, None);
         assert_eq!(part(&mut reader).await, None, "the end stays the end");
@@ -1498,7 +1585,7 @@ mod tests {
             (1, end - 1),
             (end, end),
         ] {
-            let reader = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+            let reader = store.read(&key("/")).await.unwrap().unwrap();
             let mut reader = reader.of_part(Part { first, last });
             assert_eq!(reader.written(), long.len() as u64);
             assert_eq!(reader.body_length(), Some(long.len() as u64));
@@ -1508,7 +1595,7 @@ mod tests {
             assert!(got == expected, "{first}-{last} has {} bytes", got.len());
             assert_eq!(part(&mut reader).await, None);
         }
-        let reader = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+        let reader = store.read(&key("/")).await.unwrap().unwrap();
         let part = Part {
             first: end + 2,
             last: end + 3,
@@ -1587,7 +1674,7 @@ mod tests {
             }
             writer.write(text.into()).await.unwrap();
         }
-        writer.end(*NOW).await.unwrap();
+        writer.end(*NOW, || 0).await.unwrap();
         readers.spawn(async move { body(source.reader()).await });
         let bodies = readers.join_all().await;
         assert_eq!(bodies.len(), 10);
@@ -1609,7 +1696,7 @@ mod tests {
         let early = source.reader();
 
         let names = store.files.lock_names();
-        let end = tokio::spawn(writer.end(*NOW));
+        let end = tokio::spawn(writer.end(*NOW, || 0));
         assert_eq!(body(early).await, b"new");
         let late = source.reader();
         assert_eq!(late.body_length(), Some(3));
@@ -1627,7 +1714,7 @@ mod tests {
         let writer = store.write(&key("/"), head()).await.unwrap();
         let source = writer.source();
         {
-            let mut end = pin!(writer.end(*NOW));
+            let mut end = pin!(writer.end(*NOW, || 0));
             tokio::select! {
                 biased;
                 _ = &mut end => {}
@@ -1673,7 +1760,7 @@ mod tests {
             .map(|i| (i % 251) as u8)
             .collect();
         put(&store, &key("/"), head(), &[&long]).await;
-        let mut old = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+        let mut old = store.read(&key("/")).await.unwrap().unwrap();
         let mut follower = old.source().reader();
         let start = part(&mut follower).await.unwrap();
 
@@ -1697,11 +1784,11 @@ mod tests {
         }
         assert!(!writer.copy(&mut old).await.unwrap());
         writer.write(" last".into()).await.unwrap();
-        writer.end(*NOW).await.unwrap();
+        writer.end(*NOW, || 0).await.unwrap();
 
         assert_eq!(part(&mut reader).await.unwrap(), " last");
         let expected = [b"first ", &long[..], b" last"].concat();
-        let new = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+        let new = store.read(&key("/")).await.unwrap().unwrap();
         assert_eq!(*new.head(), new_head);
         assert!(body(new).await == expected, "the copy is another body");
         // One that has begun to read the old object goes on with it.
@@ -1716,14 +1803,14 @@ mod tests {
         let store = open(&dir);
         let long: Vec<u8> = (0..4 * MAX_COPY_LENGTH).map(|i| (i % 251) as u8).collect();
         put(&store, &key("/"), head(), &[&long]).await;
-        let old = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+        let old = store.read(&key("/")).await.unwrap().unwrap();
         let mut copies = JoinSet::new();
         for name in NAMES {
             let mut writer = store.write(&key(name), head()).await.unwrap();
             let mut old = old.source().reader();
             copies.spawn(async move {
                 while writer.copy(&mut old).await.unwrap() {}
-                writer.end(*NOW).await.unwrap();
+                writer.end(*NOW, || 0).await.unwrap();
             });
         }
         copies.join_all().await;
@@ -1738,7 +1825,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         put(&store, &key("/"), head(), &[b"old"]).await;
-        let mut old = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+        let mut old = store.read(&key("/")).await.unwrap().unwrap();
         let file = File::options()
             .write(true)
             .open(path(&store, &key("/")))
@@ -1752,7 +1839,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         assert!(writer.copy(&mut old).await.is_err());
         assert!(writer.write("more".into()).await.is_err());
-        assert!(writer.end(*NOW).await.is_err());
+        assert!(writer.end(*NOW, || 0).await.is_err());
         assert!(bounded(reader.part()).await.is_err());
         assert_eq!(store.state(&key("/a")), None);
         assert_eq!(files_in(&store.files.tmp), BTreeSet::new());
@@ -1763,7 +1850,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         put(&store, &key("/"), head(), &[b"old"]).await;
-        let mut old = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+        let mut old = store.read(&key("/")).await.unwrap().unwrap();
         let mut writer = store.write(&key("/"), head()).await.unwrap();
         let full = File::options().write(true).open("/dev/full").unwrap();
         writer.file.source.file = OpenFile::new(full);
@@ -1803,7 +1890,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         writer.file.source.file = source.file.clone();
         assert!(writer.write("more".into()).await.is_err());
-        assert!(writer.end(*NOW).await.is_err());
+        assert!(writer.end(*NOW, || 0).await.is_err());
         let (body, end) = rest(&mut source.reader()).await;
         assert_eq!(body, b"new");
         assert!(end.is_err());
@@ -1885,7 +1972,7 @@ mod tests {
                     drop(write);
                 }
                 assert!(writer.write("more".into()).await.is_err());
-                assert!(writer.end(*NOW).await.is_err());
+                assert!(writer.end(*NOW, || 0).await.is_err());
                 assert_eq!(store.state(&key("/")), None);
             }
         });
@@ -1901,7 +1988,7 @@ mod tests {
             let mut reader = writer.source().reader();
             cut_short(reader.part()).await;
             writer.write("two".into()).await.unwrap();
-            writer.end(*NOW).await.unwrap();
+            writer.end(*NOW, || 0).await.unwrap();
             assert_eq!(reader.part().await.unwrap().unwrap(), "onetwo");
             assert_eq!(reader.part().await.unwrap(), None);
         });
@@ -1919,7 +2006,7 @@ mod tests {
             header(&writer.file.tmp_path),
             encode_header(meta_length, u64::MAX)
         );
-        writer.end(*NOW).await.unwrap();
+        writer.end(*NOW, || 0).await.unwrap();
         assert_eq!(
             header(&path(&store, &key("/"))),
             encode_header(meta_length, 4)
@@ -1974,9 +2061,9 @@ mod tests {
             check(&dir, "a writer", writer).await;
             let writer = store.write(&key("/"), head()).await.unwrap();
             let source = writer.source();
-            writer.end(*NOW).await.unwrap();
+            writer.end(*NOW, || 0).await.unwrap();
             check(&dir, "a source", source).await;
-            let reader = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+            let reader = store.read(&key("/")).await.unwrap().unwrap();
             check(&dir, "a reader", reader).await;
         });
     }
@@ -1989,7 +2076,7 @@ mod tests {
         let mut writer = store.write(&key("/"), head()).await.unwrap();
         writer.write("new".into()).await.unwrap();
         let source = writer.source();
-        assert!(writer.end(*NOW).await.is_err());
+        assert!(writer.end(*NOW, || 0).await.is_err());
         assert_eq!(body(source.reader()).await, b"new");
         assert_eq!(store.state(&key("/")), None);
         assert_given_up(&source).await;
@@ -2002,8 +2089,8 @@ mod tests {
         let store = open(&dir);
         let old = vec![1; 200_000];
         put(&store, &key("/"), head(), &[&old]).await;
-        let first = store.read(&key("/"), *NOW).await.unwrap().unwrap();
-        let mut second = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+        let first = store.read(&key("/")).await.unwrap().unwrap();
+        let mut second = store.read(&key("/")).await.unwrap().unwrap();
         let begin = part(&mut second).await.unwrap();
 
         let new_head = Head {
@@ -2013,11 +2100,11 @@ mod tests {
         };
         put(&store, &key("/"), new_head.clone(), &[b"new"]).await;
         assert_eq!(store.state(&key("/")), Some(state(new_head.times)));
-        let new = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+        let new = store.read(&key("/")).await.unwrap().unwrap();
         assert_eq!(*new.head(), new_head);
         store.remove(&key("/")).await.unwrap();
         assert_eq!(store.state(&key("/")), None);
-        assert!(store.read(&key("/"), *NOW).await.unwrap().is_none());
+        assert!(store.read(&key("/")).await.unwrap().is_none());
         assert_eq!(files_in(dir.path()), BTreeSet::new());
 
         assert_eq!(body(new).await, b"new");
@@ -2083,7 +2170,7 @@ mod tests {
         fs::copy(path(&store, &key("/a")), path(&store, &key("/b"))).unwrap();
         let b = id(key("/b").as_str().as_bytes());
         let before = store.files.index.get(b);
-        let read = store.read(&key("/b"), *NOW + DAY).await.unwrap();
+        let read = store.read(&key("/b")).await.unwrap();
         assert!(read.is_none());
         assert_eq!(store.files.index.get(b), before, "it is not marked as used");
         assert_eq!(stored(&store, &key("/a")).await.unwrap(), b"a");
@@ -2113,7 +2200,7 @@ mod tests {
                 writer.write(vec![0; change].into()).await.unwrap();
                 changes.spawn(async move {
                     barrier.wait().await;
-                    writer.end(*NOW).await
+                    writer.end(*NOW, || 0).await
                 });
             }
             for changed in changes.join_all().await {
@@ -2153,12 +2240,12 @@ mod tests {
     fn a_start_makes_the_directory_and_fails_when_it_cannot() {
         let dir = TempDir::new().unwrap();
         let cache = dir.path().join("a/cache");
-        Store::open(&cache, u64::MAX, *NOW).unwrap();
+        Store::open(&cache, u64::MAX, *NOW, |_| None).unwrap();
         assert!(cache.join("objects").is_dir() && cache.join("tmp").is_dir());
 
         fs::remove_dir(cache.join("tmp")).unwrap();
         fs::write(cache.join("tmp"), "").unwrap();
-        let Err(error) = Store::open(&cache, u64::MAX, *NOW) else {
+        let Err(error) = Store::open(&cache, u64::MAX, *NOW, |_| None) else {
             panic!("the store opens without its directory");
         };
         let start = format!("cannot make {}: ", cache.join("tmp").display());
@@ -2172,7 +2259,7 @@ mod tests {
         fs::create_dir(&empty).unwrap();
         for cache in [dir.path().join("a/b"), empty] {
             for _ in 0..2 {
-                let store = Store::open(&cache, u64::MAX, *NOW).unwrap();
+                let store = Store::open(&cache, u64::MAX, *NOW, |_| None).unwrap();
                 assert_eq!(store.files.index.size(), 0);
                 let expected = BTreeMap::from([
                     (cache.join("forebay_marker"), Some(MARK_TEXT.into())),
@@ -2209,7 +2296,7 @@ mod tests {
                 symlink(&target, dir.path().join(name)).unwrap();
             }
             let before = tree(dir.path());
-            let Err(error) = Store::open(dir.path(), u64::MAX, *NOW) else {
+            let Err(error) = Store::open(dir.path(), u64::MAX, *NOW, |_| None) else {
                 panic!("the store opens with {dirs:?}, {file:?} and a link {link:?}");
             };
             let expected = format!(
@@ -2239,7 +2326,7 @@ mod tests {
     #[track_caller]
     fn assert_taken(dir: &Path) {
         let before = tree(dir);
-        let Err(error) = Store::open(dir, u64::MAX, *NOW) else {
+        let Err(error) = Store::open(dir, u64::MAX, *NOW, |_| None) else {
             panic!("a second store opens");
         };
         let expected = format!("cannot use {}: another forebay runs on it", dir.display());
@@ -2264,7 +2351,7 @@ mod tests {
         drop(clone);
         // The writer is still there.
         let store = open(&dir);
-        assert!(writer.end(*NOW).await.is_err());
+        assert!(writer.end(*NOW, || 0).await.is_err());
         assert_eq!(stored(&store, &key("/")).await.unwrap(), b"old");
     }
 
@@ -2275,7 +2362,7 @@ mod tests {
         for key in [key("/"), key("/gone")] {
             put(&closed, &key, head(), &[b"old"]).await;
         }
-        let old = closed.read(&key("/"), *NOW).await.unwrap().unwrap();
+        let old = closed.read(&key("/")).await.unwrap().unwrap();
         let mut writers = Vec::new();
         // The directory of the second is not there yet.
         for key in [key("/"), key("/late")] {
@@ -2290,7 +2377,7 @@ mod tests {
         put(&store, &key("/"), head(), &[b"new"]).await;
         store.remove(&key("/gone")).await.unwrap();
         let before = tree(dir.path());
-        let read = closed.read(&key("/gone"), *NOW).await;
+        let read = closed.read(&key("/gone")).await;
         let write = closed.write(&key("/"), head()).await;
         let mut errors = vec![
             closed.remove(&key("/")).await.unwrap_err(),
@@ -2298,7 +2385,7 @@ mod tests {
             read.err().expect("the file is gone"),
         ];
         for writer in writers {
-            errors.push(writer.end(*NOW).await.unwrap_err());
+            errors.push(writer.end(*NOW, || 0).await.unwrap_err());
         }
         for error in errors {
             assert_eq!(error.to_string(), "the store is closed");
@@ -2332,7 +2419,7 @@ mod tests {
                 // The only thread is busy, so the file does not get its name.
                 let (release, released) = mpsc::channel::<()>();
                 let busy = spawn_blocking(move || released.recv());
-                let mut end = pin!(writer.end(*NOW));
+                let mut end = pin!(writer.end(*NOW, || 0));
                 tokio::select! {
                     biased;
                     _ = &mut end => panic!("the only thread is busy"),
@@ -2497,7 +2584,7 @@ mod tests {
     async fn put_small(store: &Store, name: &str, head: Head, now: SystemTime) {
         let mut writer = store.write(&key(name), head).await.unwrap();
         writer.write("body".into()).await.unwrap();
-        writer.end(now).await.unwrap();
+        writer.end(now, || 0).await.unwrap();
     }
 
     /// Which of `SMALL` the store has. Checks that the files are those of the
@@ -2524,7 +2611,7 @@ mod tests {
             (2 * small_size(), 2, 2),
         ] {
             let dir = TempDir::new().unwrap();
-            let store = Store::open(dir.path(), size, *NOW).unwrap();
+            let store = Store::open(dir.path(), size, *NOW, |_| None).unwrap();
             for (i, name) in SMALL[..most].iter().enumerate() {
                 put_small(&store, name, head(), after(i)).await;
             }
@@ -2544,7 +2631,7 @@ mod tests {
                 (100, &["/0", "/1", "/2", "/3", "/4", "/5", "/7", "/9", "/a"]),
             ] {
                 let dir = TempDir::new().unwrap();
-                let store = Store::open(dir.path(), 10 * small_size(), *NOW).unwrap();
+                let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
                 for (i, name) in SMALL[..10].iter().enumerate() {
                     let head = match *name {
                         "/6" | "/8" => keep(after(100)),
@@ -2560,14 +2647,14 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_object_that_was_read_later_stays_longer() {
+    async fn an_object_that_was_used_later_stays_longer() {
         let dir = TempDir::new().unwrap();
-        let store = Store::open(dir.path(), 10 * small_size(), *NOW).unwrap();
+        let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
         for (i, name) in SMALL[..10].iter().enumerate() {
             put_small(&store, name, head(), after(i)).await;
         }
         for (name, now) in [("/1", 20), ("/0", 21)] {
-            store.read(&key(name), after(now)).await.unwrap().unwrap();
+            store.mark_used(&key(name), after(now), 0);
         }
         put_small(&store, "/a", head(), after(22)).await;
         store.close().await;
@@ -2585,8 +2672,58 @@ mod tests {
         }
         drop(store);
         for (size, expected) in [(11, 11), (10, 9), (9, 9), (5, 4)] {
-            let store = Store::open(dir.path(), size * small_size(), after(20)).unwrap();
+            let store = Store::open(dir.path(), size * small_size(), after(20), |_| None).unwrap();
             assert_eq!(left(&store), SMALL[..expected], "with room for {size}");
+        }
+    }
+
+    /// The `eviction_order` of some of `SMALL` in a test.
+    fn order_of(name: &str) -> Option<i32> {
+        match name {
+            "/2" | "/5" => Some(-1),
+            "/4" => None,
+            "/7" => Some(1),
+            _ => Some(0),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn room_is_made_by_the_order_and_then_by_the_use() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
+        for (i, name) in SMALL[..10].iter().enumerate() {
+            let mut writer = store.write(&key(name), head()).await.unwrap();
+            writer.write("body".into()).await.unwrap();
+            let order = order_of(name).unwrap_or(-2);
+            writer.end(after(i), move || order).await.unwrap();
+        }
+        // The last use of one of a low number does not keep it.
+        store.mark_used(&key("/2"), after(20), -1);
+        put_small(&store, "/a", head(), after(21)).await;
+        store.close().await;
+        let expected = ["/0", "/1", "/2", "/3", "/6", "/7", "/8", "/9", "/a"];
+        assert_eq!(left(&store), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_makes_room_by_the_order_that_it_is_given() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        for (i, name) in SMALL.iter().enumerate() {
+            let times = times(*NOW - Duration::from_secs(i as u64));
+            put_small(&store, name, Head { times, ..head() }, after(i)).await;
+        }
+        drop(store);
+        let gone = [
+            "/4", "/5", "/2", "/a", "/9", "/8", "/6", "/3", "/1", "/0", "/7",
+        ];
+        for (size, count) in [(10, 2), (9, 2), (8, 4), (6, 6), (1, 11)] {
+            let store = Store::open(dir.path(), size * small_size(), after(20), |key| {
+                order_of(key.strip_prefix("www.example.com").unwrap())
+            });
+            let mut expected = SMALL.to_vec();
+            expected.retain(|name| !gone[..count].contains(name));
+            assert_eq!(left(&store.unwrap()), expected, "with room for {size}");
         }
     }
 
@@ -2595,7 +2732,7 @@ mod tests {
         let size = 10 * small_size();
         for length in [size * 9 / 10, size, 100_000] {
             let dir = TempDir::new().unwrap();
-            let store = Store::open(dir.path(), size, *NOW).unwrap();
+            let store = Store::open(dir.path(), size, *NOW, |_| None).unwrap();
             for name in &SMALL[..3] {
                 put_small(&store, name, head(), *NOW).await;
             }
@@ -2604,7 +2741,7 @@ mod tests {
             let reader = writer.source().reader();
             writer.write(large.clone().into()).await.unwrap();
             let source = writer.source();
-            writer.end(after(1)).await.unwrap();
+            writer.end(after(1), || 0).await.unwrap();
             store.close().await;
             assert!(left(&store).is_empty(), "after one of {length} bytes");
             assert_eq!(store.state(&key("/large")), None);
@@ -2616,14 +2753,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_reader_reads_to_the_end_what_made_room() {
         let dir = TempDir::new().unwrap();
-        let store = Store::open(dir.path(), 200_000, *NOW).unwrap();
+        let store = Store::open(dir.path(), 200_000, *NOW, |_| None).unwrap();
         let old = vec![1; 150_000];
         put(&store, &key("/old"), head(), &[&old]).await;
-        let mut reader = store.read(&key("/old"), *NOW).await.unwrap().unwrap();
+        let mut reader = store.read(&key("/old")).await.unwrap().unwrap();
         let begin = part(&mut reader).await.unwrap();
         let mut writer = store.write(&key("/new"), head()).await.unwrap();
         writer.write(vec![2; 100_000].into()).await.unwrap();
-        writer.end(after(1)).await.unwrap();
+        writer.end(after(1), || 0).await.unwrap();
         store.close().await;
         assert!(!path(&store, &key("/old")).exists());
         assert!(store.state(&key("/new")).is_some());
@@ -2661,20 +2798,26 @@ mod tests {
     /// Opens a store with room for so many of `SMALL`, and puts all of them
     /// into it without making room.
     fn open_with_all(dir: &TempDir, room: u64) -> Store {
-        let store = Store::open(dir.path(), room * small_size(), *NOW).unwrap();
+        let store = Store::open(dir.path(), room * small_size(), *NOW, |_| None).unwrap();
         for (i, name) in SMALL.iter().enumerate() {
-            let path = path(&store, &key(name));
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, file(&key(name), &head())).unwrap();
-            let object = Object {
-                size: small_size(),
-                state: state(head().times),
-                last_used: after(i),
-            };
-            let id = id(key(name).as_str().as_bytes());
-            store.files.index.insert(id, object);
+            add(&store, name, after(i), 0);
         }
         store
+    }
+
+    /// Puts one like those of `SMALL` into the store without making room.
+    fn add(store: &Store, name: &str, last_used: SystemTime, eviction_order: i32) {
+        let path = path(store, &key(name));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, file(&key(name), &head())).unwrap();
+        let object = Object {
+            size: small_size(),
+            state: state(head().times),
+            last_used,
+            eviction_order: Some(eviction_order),
+        };
+        let id = id(key(name).as_str().as_bytes());
+        store.files.index.insert(id, object);
     }
 
     /// Removes one of `SMALL` for a test that holds the lock on the names.
@@ -2722,6 +2865,31 @@ mod tests {
     }
 
     #[test]
+    fn an_object_that_is_stored_while_room_is_made_goes_before_those_of_a_higher_number() {
+        let dir = TempDir::new().unwrap();
+        let store = open_with_all(&dir, 10);
+        let files = &store.files;
+        let (eviction, other) = (Waiter::default(), Waiter::default());
+        thread::scope(|scope| {
+            let names = files.lock_names();
+            scope.spawn(|| eviction.run(|| files.evict(after(11))));
+            eviction.sleeps();
+            let waiting = scope.spawn(|| other.run(|| files.lock_names()));
+            other.sleeps();
+            drop(names);
+            // The queue is made, and nothing is removed.
+            let names = waiting.join().unwrap();
+            eviction.sleeps();
+            for name in ["/low/0", "/low/1", "/low/2"] {
+                add(&store, name, after(12), -1);
+            }
+            drop(names);
+        });
+        // Two make the room that was needed before, and none goes for the three.
+        assert_eq!(left(&store), SMALL[2..]);
+    }
+
+    #[test]
     fn whoever_waits_for_the_names_gets_a_turn_after_each_object() {
         let dir = TempDir::new().unwrap();
         let store = open_with_all(&dir, 5);
@@ -2757,7 +2925,7 @@ mod tests {
             (&SMALL[..], &SMALL[..]),
         ] {
             let dir = TempDir::new().unwrap();
-            let store = Store::open(dir.path(), 10 * small_size(), *NOW).unwrap();
+            let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
             for (i, name) in SMALL.iter().enumerate() {
                 let path = path(&store, &key(name));
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2770,6 +2938,7 @@ mod tests {
                     size: small_size(),
                     state: state(head().times),
                     last_used: after(i),
+                    eviction_order: Some(0),
                 };
                 store
                     .files
@@ -2808,7 +2977,7 @@ mod tests {
     #[test]
     fn a_store_closes_after_a_removal_that_runs_and_removes_nothing_later() {
         let dir = TempDir::new().unwrap();
-        let store = Store::open(dir.path(), 10 * small_size(), *NOW).unwrap();
+        let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
         let files = store.files.clone();
         runtime_with_one_thread().block_on(async {
             for (i, name) in SMALL[..10].iter().enumerate() {
@@ -2834,7 +3003,7 @@ mod tests {
             let after_close = tree(&files.objects);
             assert_eq!(after_close.values().flatten().count(), 9);
             ending.join().unwrap();
-            assert!(late.end(after(11)).await.is_err());
+            assert!(late.end(after(11), || 0).await.is_err());
             assert!(store.remove(&key("/a")).await.is_err());
             assert!(tree(&files.objects) == after_close);
         });
@@ -2849,7 +3018,7 @@ mod tests {
     )]
     async fn an_end_does_not_wait_until_there_is_room() {
         let dir = TempDir::new().unwrap();
-        let store = Store::open(dir.path(), 10 * small_size(), *NOW).unwrap();
+        let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
         for (i, name) in SMALL[..10].iter().enumerate() {
             put_small(&store, name, head(), after(i)).await;
         }
@@ -2868,7 +3037,7 @@ mod tests {
         // With one thread, the room for an object is made before the next one.
         runtime_with_one_thread().block_on(async {
             let dir = TempDir::new().unwrap();
-            let store = Store::open(dir.path(), 10 * small_size(), *NOW).unwrap();
+            let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
             store.files.lock_eviction().is_running = true;
             for (i, name) in SMALL.iter().enumerate() {
                 put_small(&store, name, head(), after(i)).await;
@@ -2889,7 +3058,7 @@ mod tests {
         // With one thread, each asks for room before the next one.
         runtime_with_one_thread().block_on(async {
             let dir = TempDir::new().unwrap();
-            let store = Store::open(dir.path(), 10 * small_size(), *NOW).unwrap();
+            let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
             store.files.lock_eviction().is_running = true;
             for (i, name) in SMALL.iter().enumerate() {
                 let (head, now) = match *name {
@@ -2914,7 +3083,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let size = 10 * small_size();
         for round in 0..100 {
-            let store = Store::open(dir.path(), size, *NOW).unwrap();
+            let store = Store::open(dir.path(), size, *NOW, |_| None).unwrap();
             let mut ends = JoinSet::new();
             let barrier = Arc::new(Barrier::new(WRITERS));
             for i in 0..WRITERS {
@@ -2923,7 +3092,7 @@ mod tests {
                 let barrier = barrier.clone();
                 ends.spawn(async move {
                     barrier.wait().await;
-                    writer.end(after(round)).await
+                    writer.end(after(round), || 0).await
                 });
             }
             for ended in ends.join_all().await {

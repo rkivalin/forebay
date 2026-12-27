@@ -2,14 +2,25 @@
 
 use hyper::Uri;
 
-use crate::config::Route;
+use crate::{config::Route, policy::Key};
 
 /// The position of the first of `routes` that takes a request for `host` and
 /// `uri`.
 ///
 /// `host` is what the request says, with its port if it has one.
 pub fn find(routes: &[Route], host: &str, uri: &Uri) -> Option<usize> {
-    let (host, path) = (without_port(host), uri.path());
+    find_for(routes, host, uri.path())
+}
+
+/// The position of the first of `routes` that takes a request with the key that
+/// has this text. No route takes a text that no key has.
+pub fn find_of_key(routes: &[Route], key: &str) -> Option<usize> {
+    let (host, path) = Key::host_and_path(key)?;
+    find_for(routes, host, path)
+}
+
+fn find_for(routes: &[Route], host: &str, path: &str) -> Option<usize> {
+    let host = without_port(host);
     routes.iter().position(|route| {
         let host_matches = route
             .host
@@ -54,6 +65,7 @@ mod tests {
             head_timeout: None,
             body_timeout: None,
             late_after: None,
+            eviction_order: 0,
         }
     }
 
@@ -65,10 +77,14 @@ mod tests {
         }
     }
 
+    /// Checks which route takes a request, and that its key has the same one.
     #[track_caller]
     fn check(routes: &[Route], cases: &[(&str, &str, Option<&str>)]) {
         for &(host, uri, expected) in cases {
-            let found = find(routes, host, &uri.parse().unwrap());
+            let uri = uri.parse().unwrap();
+            let found = find(routes, host, &uri);
+            let key = Key::of_request(host, &uri);
+            assert_eq!(find_of_key(routes, key.as_str()), found, "{key:?}");
             let found = found.map(|at| routes[at].upstream[0].as_str());
             assert_eq!(found, expected, "{host:?} {uri:?}");
         }
@@ -141,6 +157,7 @@ mod tests {
                 ("files.example.com", "/pub/a", None),
                 ("files.example.com", "/a.zip", Some("suffix:1")),
                 ("other.example.com", "/pub/a.zip", Some("suffix:1")),
+                ("other.example.com", "/a.zip?b?c", Some("suffix:1")),
                 ("other.example.com", "/pub/a.tar.zst", None),
                 (
                     "other.example.com",
@@ -148,8 +165,22 @@ mod tests {
                     Some("suffix:1"),
                 ),
                 ("other.example.com", "http://other.example.zip", None),
+                (
+                    "other.example.com",
+                    "http://other.example.com?a.zip/b.zip",
+                    None,
+                ),
             ],
         );
+    }
+
+    #[test]
+    fn a_text_that_no_key_has_takes_no_route() {
+        let routes = [route(None, None, "every:1")];
+        assert_eq!(find_of_key(&routes, "www.example.com/"), Some(0));
+        for text in ["", "/", "/a", "www.example.com", "www.example.com?a"] {
+            assert_eq!(find_of_key(&routes, text), None, "{text:?}");
+        }
     }
 
     #[test]

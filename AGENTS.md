@@ -33,7 +33,8 @@ from them, it says so, and the design holds.
   hands over, the connections of clients and the shutdown. It checks a
   configuration, and reads that of a forebay that runs again. A test starts
   forebay with its `start`.
-- `src/route.rs` finds the route of a request.
+- `src/route.rs` finds the route of a request, and that of the key of an
+  object.
 - `src/token.rs` reads the token of a purge from its file, and says whether a
   request has it.
 - `src/policy.rs` decides whether a request is looked up, and under what
@@ -46,8 +47,8 @@ from them, it says so, and the design holds.
   from a response or with the body of another, those who read it or a part of
   it, what a start finds and removes, and the eviction.
 - `src/index.rs` keeps in memory what is stored: the size of each object,
-  its times, when it was last used and when a fetch for it last failed, and
-  the order in which they are evicted.
+  its times, its `eviction_order`, when it was last used and when a fetch for
+  it last failed, and the order in which they are evicted.
 - `src/upstream.rs` has the addresses of the upstreams. It keeps which of them
   are down, and tries to connect to those until it can.
 - `src/fetch.rs` sends the requests to the upstreams, and has the fetch: one

@@ -118,6 +118,15 @@ impl Key {
         Self::new(host, path_and_query)
     }
 
+    /// The host, with its port if it has one, and the path of the text of a key,
+    /// or `None` when no key has this text.
+    pub fn host_and_path(text: &str) -> Option<(&str, &str)> {
+        let (host, path_and_query) = text.split_at(text.find('/')?);
+        let path = path_and_query.split_once('?');
+        let path = path.map_or(path_and_query, |(path, _)| path);
+        (!host.is_empty()).then_some((host, path))
+    }
+
     /// The host and the path, for the log, which has no query.
     pub fn without_query(&self) -> &str {
         self.0.split_once('?').map_or(&self.0, |(start, _)| start)

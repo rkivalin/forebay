@@ -29,6 +29,7 @@ use crate::{
     Clock,
     config::{Cache, Config},
     handler::Handler,
+    route,
     store::Store,
     token::Token,
 };
@@ -124,7 +125,13 @@ pub async fn start(
     let now = clock();
     let of_start = (config.listen, config.cache.clone());
     let cache = config.cache;
-    let store = spawn_blocking(move || Store::open(&cache.dir, cache.size, now))
+    let routes = config.routes.clone();
+    let open = move || {
+        Store::open(&cache.dir, cache.size, now, |key| {
+            route::find_of_key(&routes, key).map(|at| routes[at].eviction_order)
+        })
+    };
+    let store = spawn_blocking(open)
         .await
         .unwrap_or_else(|error| Err(io::Error::other(error)))?;
     let (listener, first) = place.listen().await?;

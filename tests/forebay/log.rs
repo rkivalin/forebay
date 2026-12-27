@@ -392,7 +392,7 @@ async fn write_object(store: &Store, path: &str, now: SystemTime) -> Writer {
 /// Stores an object with this path in its key and no body.
 async fn store_object(store: &Store, path: &str, now: SystemTime) {
     let writer = write_object(store, path, now).await;
-    writer.end(now).await.unwrap();
+    writer.end(now, || 0).await.unwrap();
 }
 
 #[tokio::test]
@@ -401,7 +401,12 @@ async fn a_start_names_a_file_that_it_cannot_read_and_leaves_it_alone() {
     let dir = TempDir::new().unwrap();
     let now = SystemTime::now();
     let key = Key::new("www.example.com", "/");
-    store_object(&Store::open(dir.path(), u64::MAX, now).unwrap(), "/", now).await;
+    store_object(
+        &Store::open(dir.path(), u64::MAX, now, |_| None).unwrap(),
+        "/",
+        now,
+    )
+    .await;
     let files = object_files(dir.path());
     fs::set_permissions(&files[0], Permissions::from_mode(0o000)).unwrap();
     if File::open(&files[0]).is_ok() {
@@ -409,7 +414,7 @@ async fn a_start_names_a_file_that_it_cannot_read_and_leaves_it_alone() {
         return;
     }
 
-    let store = Store::open(dir.path(), u64::MAX, now).unwrap();
+    let store = Store::open(dir.path(), u64::MAX, now, |_| None).unwrap();
     assert_eq!(store.state(&key), None);
     assert_eq!(object_files(dir.path()), files);
     let expected = format!(
@@ -424,7 +429,7 @@ async fn a_start_names_a_file_that_it_cannot_read_and_leaves_it_alone() {
 
     fs::set_permissions(&files[0], Permissions::from_mode(0o600)).unwrap();
     drop(store);
-    let store = Store::open(dir.path(), u64::MAX, now).unwrap();
+    let store = Store::open(dir.path(), u64::MAX, now, |_| None).unwrap();
     assert!(store.state(&key).is_some());
 }
 
@@ -433,7 +438,7 @@ async fn a_start_says_what_it_found() {
     collect();
     let dir = TempDir::new().unwrap();
     let now = SystemTime::now();
-    let store = Store::open(dir.path(), u64::MAX, now).unwrap();
+    let store = Store::open(dir.path(), u64::MAX, now, |_| None).unwrap();
     store_object(&store, "/", now).await;
     store_object(&store, "/longer", now).await;
     let files = object_files(dir.path());
@@ -447,7 +452,7 @@ async fn a_start_says_what_it_found() {
     }
 
     drop(store);
-    Store::open(dir.path(), u64::MAX, now).unwrap();
+    Store::open(dir.path(), u64::MAX, now, |_| None).unwrap();
     let lines = lines();
     let expected = [
         "INFO forebay::store: opened the store objects=0 bytes=0 removed=0".to_owned(),
@@ -464,15 +469,15 @@ async fn a_removal_that_makes_room_says_how_much_it_made() {
     collect();
     let dir = TempDir::new().unwrap();
     let now = SystemTime::now();
-    let store = Store::open(dir.path(), u64::MAX, now).unwrap();
+    let store = Store::open(dir.path(), u64::MAX, now, |_| None).unwrap();
     for (age, path) in ["/0", "/1", "/2", "/3", "/4"].into_iter().enumerate() {
         store_object(&store, path, now - Duration::from_millis(age as u64)).await;
     }
     drop(store);
     let objects = object_files(dir.path());
     let object = objects[0].metadata().unwrap().len();
-    drop(Store::open(dir.path(), 5 * object, now).unwrap());
-    drop(Store::open(dir.path(), 4 * object, now).unwrap());
+    drop(Store::open(dir.path(), 5 * object, now, |_| None).unwrap());
+    drop(Store::open(dir.path(), 4 * object, now, |_| None).unwrap());
     let lines = lines();
     let opened = format!("opened the store objects=5 bytes={} removed=0", 5 * object);
     let expected = [
@@ -498,13 +503,13 @@ fn a_file_that_cannot_be_removed_to_make_room_is_named() {
     let dir = TempDir::new().unwrap();
     let now = SystemTime::now();
     let runtime = Runtime::new().unwrap();
-    let store = Store::open(dir.path(), u64::MAX, now).unwrap();
+    let store = Store::open(dir.path(), u64::MAX, now, |_| None).unwrap();
     runtime.block_on(store_object(&store, "/", now));
     drop(store);
     let file = object_files(dir.path()).remove(0);
     let parent = file.parent().unwrap();
     fs::set_permissions(parent, Permissions::from_mode(0o500)).unwrap();
-    let store = Store::open(dir.path(), 1, now).unwrap();
+    let store = Store::open(dir.path(), 1, now, |_| None).unwrap();
     fs::set_permissions(parent, Permissions::from_mode(0o700)).unwrap();
     if !file.exists() {
         eprintln!("nothing is checked: this user may remove every file");
@@ -525,7 +530,7 @@ fn an_unfinished_file_that_is_gone_already_is_no_warning() {
     let dir = TempDir::new().unwrap();
     let tmp = dir.path().join("tmp");
     let now = SystemTime::now();
-    let store = Store::open(dir.path(), u64::MAX, now).unwrap();
+    let store = Store::open(dir.path(), u64::MAX, now, |_| None).unwrap();
     for is_gone in [true, false] {
         let runtime = Runtime::new().unwrap();
         let writer = runtime.block_on(write_object(&store, "/", now));

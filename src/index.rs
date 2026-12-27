@@ -3,8 +3,9 @@
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
+    mem,
     sync::{
-        PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicI64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -22,6 +23,9 @@ pub struct Object {
     /// When it was last used. The index holds the years 1678 to 2261, and
     /// counts a time outside them as the nearest that it holds.
     pub last_used: SystemTime,
+    /// That of the route of the last request for it, or `None` when no route
+    /// takes its key.
+    pub eviction_order: Option<i32>,
 }
 
 /// The objects by 128 bits of the hash of their keys, and the sum of their
@@ -29,6 +33,10 @@ pub struct Object {
 #[derive(Default)]
 pub struct Index {
     objects: RwLock<Objects>,
+    /// The objects whose turn may have come to be before the one that they
+    /// have in the queue, since that was last asked. `None` while there is no
+    /// queue.
+    moved_up: Mutex<Option<Vec<u128>>>,
 }
 
 #[derive(Default)]
@@ -40,6 +48,9 @@ struct Objects {
 /// The time of the last failure where there was none.
 const NEVER: i64 = i64::MIN;
 
+/// The `eviction_order` where there is no route. It is below every other.
+const NO_ROUTE: i64 = i64::MIN;
+
 struct Entry {
     size: u64,
     times: Times,
@@ -47,6 +58,8 @@ struct Entry {
     failed: AtomicI64,
     /// In nanoseconds from 1970.
     last_used: AtomicI64,
+    /// An `i32`, or `NO_ROUTE`.
+    eviction_order: AtomicI64,
 }
 
 impl Entry {
@@ -59,12 +72,14 @@ impl Entry {
                 failed: (failed != NEVER).then(|| time(failed)),
             },
             last_used: time(self.last_used.load(Ordering::Relaxed)),
+            eviction_order: self.eviction_order.load(Ordering::Relaxed).try_into().ok(),
         }
     }
 
     fn rank(&self, id: u128, now: SystemTime) -> Rank {
         Rank {
             is_kept: self.times.keep > now,
+            eviction_order: self.eviction_order.load(Ordering::Relaxed),
             last_used: self.last_used.load(Ordering::Relaxed),
             id,
         }
@@ -79,17 +94,27 @@ impl Index {
 
     /// Adds an object, in place of the one that `id` has.
     pub fn insert(&self, id: u128, object: Object) {
+        self.insert_with(id, || object);
+    }
+
+    /// Adds the object that `object` gives, in place of the one that `id` has.
+    /// No use is marked while `object` is called. So it sees what was written
+    /// before a use was marked, or that use is marked on the new object.
+    pub fn insert_with(&self, id: u128, object: impl FnOnce() -> Object) {
+        let mut objects = self.write();
+        let object = object();
         let entry = Entry {
             size: object.size,
             times: object.state.times,
             failed: object.state.failed.map_or(NEVER, failure).into(),
             last_used: nanoseconds(object.last_used).into(),
+            eviction_order: object.eviction_order.map_or(NO_ROUTE, i64::from).into(),
         };
-        let mut objects = self.write();
         objects.size += object.size;
         if let Some(replaced) = objects.entries.insert(id, entry) {
             objects.size -= replaced.size;
         }
+        self.move_up(id);
     }
 
     /// Forgets the object that `id` has, if it has one.
@@ -100,11 +125,20 @@ impl Index {
         }
     }
 
-    /// Marks the object that `id` has, if it has one, as used at `now`. Any
-    /// number of threads can do so at once, and next to a lookup.
-    pub fn mark_used(&self, id: u128, now: SystemTime) {
+    /// Marks the object that `id` has, if it has one, as used at `now` by a
+    /// request whose route has this `eviction_order`. Any number of threads can
+    /// do so at once, and next to a lookup.
+    pub fn mark_used(&self, id: u128, now: SystemTime, eviction_order: i32) {
         if let Some(entry) = self.read().entries.get(&id) {
+            let order = eviction_order.into();
             entry.last_used.store(nanoseconds(now), Ordering::Relaxed);
+            // Nearly every use is by the same route as the last, and is to
+            // wait for no other.
+            if entry.eviction_order.load(Ordering::Relaxed) != order
+                && entry.eviction_order.swap(order, Ordering::Relaxed) > order
+            {
+                self.move_up(id);
+            }
         }
     }
 
@@ -125,15 +159,39 @@ impl Index {
     /// first when room is needed at `now`.
     ///
     /// It reads the whole index. A lookup does not wait for it, unless a
-    /// change to the index does: whoever calls this holds those back.
-    pub fn ranks(&self, now: SystemTime) -> Ranks {
+    /// change to the index does: whoever calls this holds those back. What
+    /// the last call gave has to be dropped before.
+    pub fn ranks(&self, now: SystemTime) -> Ranks<'_> {
         let objects = self.read();
+        // Before the entries are read, so that no change is missed.
+        *self.moved_up() = Some(Vec::new());
         let entries = objects.entries.iter();
         let ranks = entries.map(|(&id, entry)| Reverse(entry.rank(id, now)));
         Ranks {
             ranks: ranks.collect(),
             now,
+            following: Following(self),
         }
+    }
+
+    /// Has the queue, if there is one, look at an object again.
+    fn move_up(&self, id: u128) {
+        if let Some(moved_up) = &mut *self.moved_up() {
+            moved_up.push(id);
+        }
+    }
+
+    fn moved_up(&self) -> MutexGuard<'_, Option<Vec<u128>>> {
+        self.moved_up.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether nobody can look anything up now.
+    #[cfg(test)]
+    pub fn is_locked(&self) -> bool {
+        matches!(
+            self.objects.try_read(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Objects> {
@@ -150,36 +208,62 @@ fn failure(time: SystemTime) -> i64 {
     nanoseconds(time).max(NEVER + 1)
 }
 
-/// The objects of an index at one moment, in no order.
-pub struct Ranks {
-    ranks: Vec<Reverse<Rank>>,
-    now: SystemTime,
+/// An index that says which objects move up in the queue until this is dropped.
+struct Following<'a>(&'a Index);
+
+impl Drop for Following<'_> {
+    fn drop(&mut self) {
+        *self.0.moved_up() = None;
+    }
 }
 
-impl Ranks {
+/// The objects of an index at one moment, in no order.
+pub struct Ranks<'a> {
+    ranks: Vec<Reverse<Rank>>,
+    now: SystemTime,
+    following: Following<'a>,
+}
+
+impl<'a> Ranks<'a> {
     /// Puts the objects in the order in which they are to be removed: first
-    /// those past their keep time, then the ones that were used longest ago.
-    pub fn queue(self) -> Queue {
+    /// those past their keep time, then those that no route takes, then those
+    /// with the lowest `eviction_order`, and among these the ones that were used
+    /// longest ago.
+    pub fn queue(self) -> Queue<'a> {
         Queue {
             ranks: self.ranks.into(),
             now: self.now,
+            following: self.following,
         }
     }
 }
 
 /// The objects of an index in the order in which they are to be removed.
-pub struct Queue {
+pub struct Queue<'a> {
+    /// Has each object at the turn that it has now or an earlier one, but for
+    /// those that have moved up.
     ranks: BinaryHeap<Reverse<Rank>>,
     now: SystemTime,
+    following: Following<'a>,
 }
 
-impl Queue {
-    /// Takes the object that is the next to go, with its id and its size,
-    /// where `index` is the one that the queue was made from. It passes over
-    /// those that `index` has no more, and one that was used or replaced since
-    /// then gets the turn that it has now. One that is new is not in the
-    /// queue.
-    pub fn next(&mut self, index: &Index) -> Option<(u128, u64)> {
+impl Queue<'_> {
+    /// Takes the object that is the next to go, with its id and its size. An
+    /// object that was used, stored or replaced since the queue was made has
+    /// the turn that it has now, and one that was removed has none. One that
+    /// was given and is still there may be given again when it was used or
+    /// replaced.
+    pub fn pop(&mut self) -> Option<(u128, u64)> {
+        let index = self.following.0;
+        let moved_up = index.moved_up().as_mut().map(mem::take);
+        {
+            let objects = index.read();
+            for id in moved_up.into_iter().flatten() {
+                if let Some(entry) = objects.entries.get(&id) {
+                    self.ranks.push(Reverse(entry.rank(id, self.now)));
+                }
+            }
+        }
         while let Some(Reverse(rank)) = self.ranks.pop() {
             let objects = index.read();
             let Some(entry) = objects.entries.get(&rank.id) else {
@@ -199,6 +283,7 @@ impl Queue {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Rank {
     is_kept: bool,
+    eviction_order: i64,
     last_used: i64,
     id: u128,
 }
@@ -241,6 +326,7 @@ mod tests {
                 failed: None,
             },
             last_used,
+            eviction_order: Some(0),
         }
     }
 
@@ -257,6 +343,16 @@ mod tests {
         index.remove(1);
         assert_eq!(index.get(1), None);
         assert_eq!(index.get(2), Some(object(20, 200)));
+    }
+
+    #[test]
+    fn no_use_is_marked_while_an_object_is_made() {
+        let index = Index::default();
+        index.insert_with(1, || {
+            assert!(index.is_locked());
+            object(10, 100)
+        });
+        assert_eq!(index.get(1), Some(object(10, 100)));
     }
 
     #[test]
@@ -287,15 +383,16 @@ mod tests {
             UNIX_EPOCH + Duration::new(1_800_000_000, 123_456_789),
             UNIX_EPOCH - Duration::new(1, 1),
         ] {
-            index.mark_used(1, now);
+            index.mark_used(1, now, -7);
             let used = Object {
                 last_used: now,
+                eviction_order: Some(-7),
                 ..object(10, 100)
             };
             assert_eq!(index.get(1), Some(used));
         }
         assert_eq!(index.get(2), Some(object(20, 200)));
-        index.mark_used(3, UNIX_EPOCH);
+        index.mark_used(3, UNIX_EPOCH, 0);
         assert_eq!(index.get(3), None);
         assert_eq!(index.size(), 30);
     }
@@ -325,7 +422,7 @@ mod tests {
             let reading = index.read();
             let (done, is_done) = mpsc::channel();
             scope.spawn(move || {
-                index.mark_used(1, UNIX_EPOCH);
+                index.mark_used(1, UNIX_EPOCH, 0);
                 index.mark_failed(1, UNIX_EPOCH);
                 done.send(())
             });
@@ -339,26 +436,45 @@ mod tests {
     }
 
     #[test]
+    fn a_use_that_changes_no_number_does_not_wait_for_a_queue() {
+        let index = &Index::default();
+        index.insert(1, object(10, 100));
+        let ranks = index.ranks(UNIX_EPOCH);
+        thread::scope(|scope| {
+            let moved_up = index.moved_up();
+            let (done, is_done) = mpsc::channel();
+            scope.spawn(move || {
+                index.mark_used(1, UNIX_EPOCH, 0);
+                done.send(())
+            });
+            let marked = is_done.recv_timeout(Duration::from_secs(10));
+            drop(moved_up);
+            marked.expect("the mark does not wait for the list of a queue");
+        });
+        drop(ranks);
+        assert_eq!(index.get(1).unwrap().last_used, UNIX_EPOCH);
+    }
+
+    #[test]
     fn a_use_beyond_what_the_index_holds_counts_as_the_nearest() {
         let index = Index::default();
         index.insert(1, object(10, 100));
         let far = Duration::from_secs(1 << 40);
         let limit = Duration::from_nanos(1 << 63);
-        index.mark_used(1, UNIX_EPOCH + far);
+        index.mark_used(1, UNIX_EPOCH + far, 0);
         let nearest = UNIX_EPOCH + (limit - Duration::from_nanos(1));
         assert_eq!(index.get(1).unwrap().last_used, nearest);
-        index.mark_used(1, UNIX_EPOCH - far);
+        index.mark_used(1, UNIX_EPOCH - far, 0);
         assert_eq!(index.get(1).unwrap().last_used, UNIX_EPOCH - limit);
         index.mark_failed(1, UNIX_EPOCH - far);
         let nearest = UNIX_EPOCH - (limit - Duration::from_nanos(1));
         assert_eq!(index.get(1).unwrap().state.failed, Some(nearest));
     }
 
-    /// The ids of what is left in `queue`, in its order.
-    fn rest(mut queue: Queue, index: &Index) -> Vec<u128> {
-        iter::from_fn(|| queue.next(index))
-            .map(|(id, _)| id)
-            .collect()
+    /// The ids of the objects, in the order in which they go at `now`.
+    fn order(index: &Index, now: SystemTime) -> Vec<u128> {
+        let mut queue = index.ranks(now).queue();
+        iter::from_fn(|| queue.pop()).map(|(id, _)| id).collect()
     }
 
     #[test]
@@ -376,10 +492,43 @@ mod tests {
             object.state.times.keep = UNIX_EPOCH + Duration::from_secs(keep);
             index.insert(id, object);
         }
-        assert_eq!(rest(index.ranks(now).queue(), &index), [5, 3, 2, 4, 1]);
-        index.mark_used(2, now);
-        assert_eq!(rest(index.ranks(now).queue(), &index), [5, 3, 4, 1, 2]);
+        assert_eq!(order(&index, now), [5, 3, 2, 4, 1]);
+        index.mark_used(2, now, 0);
+        assert_eq!(order(&index, now), [5, 3, 4, 1, 2]);
         assert_eq!(index.size(), 50, "a queue removes nothing");
+    }
+
+    #[test]
+    fn those_of_no_route_and_of_the_lowest_number_go_before_one_used_longer_ago() {
+        let now = UNIX_EPOCH + Duration::from_secs(1000);
+        let index = Index::default();
+        for (id, order, used, keep) in [
+            (1, Some(i32::MAX), 100, 5000),
+            (2, Some(0), 900, 5000),
+            (3, Some(0), 200, 5000),
+            (4, Some(-1), 910, 5000),
+            (5, Some(i32::MIN), 920, 5000),
+            (6, None, 930, 5000),
+            (7, Some(i32::MAX), 940, 1000),
+        ] {
+            let mut object = object(10, used);
+            object.eviction_order = order;
+            object.state.times.keep = UNIX_EPOCH + Duration::from_secs(keep);
+            index.insert(id, object);
+            assert_eq!(index.get(id), Some(object));
+        }
+        assert_eq!(order(&index, now), [7, 6, 5, 4, 3, 2, 1]);
+        index.mark_used(6, now, 1);
+        index.mark_used(1, now, -2);
+        assert_eq!(order(&index, now), [7, 5, 1, 4, 3, 2, 6]);
+    }
+
+    /// Takes the next object of a queue and removes it.
+    fn take(queue: &mut Queue, index: &Index) -> Option<u128> {
+        let (id, size) = queue.pop()?;
+        assert_eq!(index.get(id).unwrap().size, size);
+        index.remove(id);
+        Some(id)
     }
 
     #[test]
@@ -390,14 +539,72 @@ mod tests {
             index.insert(id, object(10, 100 * id as u64));
         }
         let mut queue = index.ranks(now).queue();
-        assert_eq!(queue.next(&index), Some((1, 10)));
-        index.mark_used(2, UNIX_EPOCH + Duration::from_secs(450));
+        assert_eq!(take(&mut queue, &index), Some(1));
+        index.mark_used(2, UNIX_EPOCH + Duration::from_secs(450), 0);
         index.insert(3, object(30, 600));
         index.remove(4);
-        index.insert(6, object(10, 0));
-        assert_eq!(queue.next(&index), Some((2, 10)));
-        assert_eq!(queue.next(&index), Some((5, 10)));
-        assert_eq!(queue.next(&index), Some((3, 30)));
-        assert_eq!(queue.next(&index), None);
+        index.insert(6, object(10, 550));
+        let rest: Vec<_> = iter::from_fn(|| take(&mut queue, &index)).collect();
+        assert_eq!(rest, [2, 5, 6, 3]);
+    }
+
+    #[test]
+    fn an_object_that_is_stored_or_gets_another_number_takes_its_turn_in_the_queue() {
+        let now = UNIX_EPOCH + Duration::from_secs(1000);
+        let index = Index::default();
+        let object = |order, used| {
+            let mut object = object(10, used);
+            object.eviction_order = Some(order);
+            object.state.times.keep = UNIX_EPOCH + Duration::from_secs(5000);
+            object
+        };
+        for (id, order, used) in [
+            (1, 0, 100),
+            (2, 0, 200),
+            (3, 1, 300),
+            (4, 1, 400),
+            (5, 1, 500),
+        ] {
+            index.insert(id, object(order, used));
+        }
+        let ranks = index.ranks(now);
+        index.mark_used(5, now, -1);
+        let mut queue = ranks.queue();
+        assert_eq!(take(&mut queue, &index), Some(5), "marked before the queue");
+        assert_eq!(take(&mut queue, &index), Some(1));
+        index.insert(6, object(-1, 900));
+        assert_eq!(take(&mut queue, &index), Some(6), "stored");
+        index.mark_used(4, now, -1);
+        index.insert(3, object(-2, 900));
+        index.mark_used(2, now, 2);
+        let rest: Vec<_> = iter::from_fn(|| take(&mut queue, &index)).collect();
+        assert_eq!(rest, [3, 4, 2], "replaced, lowered and raised");
+    }
+
+    #[test]
+    fn nothing_is_kept_for_a_queue_when_there_is_none() {
+        let index = Index::default();
+        let change = |id| {
+            index.insert(id, object(10, 100));
+            index.mark_used(id, UNIX_EPOCH, -1);
+        };
+        let kept = || index.moved_up().as_ref().map(Vec::len);
+        change(1);
+        assert_eq!(kept(), None, "before the first");
+        let ranks = index.ranks(UNIX_EPOCH);
+        change(2);
+        assert_eq!(kept(), Some(2));
+        let mut queue = ranks.queue();
+        assert!(queue.pop().is_some());
+        assert_eq!(kept(), Some(0), "the queue has them");
+        index.mark_used(1, UNIX_EPOCH, -1);
+        index.mark_used(1, UNIX_EPOCH, 1);
+        assert_eq!(kept(), Some(0), "after uses that move nothing up");
+        drop(queue);
+        change(3);
+        assert_eq!(kept(), None, "after a queue");
+        drop(index.ranks(UNIX_EPOCH));
+        change(4);
+        assert_eq!(kept(), None, "after ranks alone");
     }
 }

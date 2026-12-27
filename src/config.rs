@@ -96,6 +96,10 @@ pub struct Route {
     /// default. It is above zero.
     #[serde(default, deserialize_with = "late_after")]
     pub late_after: Option<Duration>,
+    /// Whose objects go first when room is needed: those of the route with the
+    /// lowest number.
+    #[serde(default, deserialize_with = "eviction_order")]
+    pub eviction_order: i32,
 }
 
 /// What the upstream gets as `Host`.
@@ -366,6 +370,30 @@ fn upstream_host<'de, D: Deserializer<'de>>(deserializer: D) -> Result<UpstreamH
     }
 }
 
+fn eviction_order<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
+    deserializer.deserialize_any(EvictionOrder)
+}
+
+struct EvictionOrder;
+
+impl Visitor<'_> for EvictionOrder {
+    type Value = i32;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a whole number from {} to {}", i32::MIN, i32::MAX)
+    }
+
+    fn visit_i64<E: de::Error>(self, order: i64) -> Result<i32, E> {
+        i32::try_from(order).map_err(|_| {
+            E::custom(format!(
+                "`eviction_order` is {order}: it must be a whole number from {} to {}",
+                i32::MIN,
+                i32::MAX
+            ))
+        })
+    }
+}
+
 /// Takes one text or a list of them, which may be empty. It holds what an
 /// error says that it takes.
 struct OneOrList(&'static str);
@@ -454,6 +482,7 @@ suffix = [".tar.zst", ".tar.zst.sig"]
 upstream = ["mirror.example.net:80", "mirror.example.org:80"]
 upstream_host = "address"
 lifetime = "365d"
+eviction_order = -1
 
 [[route]]
 host = "mirror.example.com"
@@ -500,6 +529,7 @@ late_after = "8s"
                         head_timeout: None,
                         body_timeout: None,
                         late_after: None,
+                        eviction_order: 0,
                     },
                     Route {
                         host: Some("files.example.com".to_owned()),
@@ -513,6 +543,7 @@ late_after = "8s"
                         head_timeout: None,
                         body_timeout: None,
                         late_after: None,
+                        eviction_order: 0,
                     },
                     Route {
                         host: Some("mirror.example.com".to_owned()),
@@ -526,6 +557,7 @@ late_after = "8s"
                         head_timeout: None,
                         body_timeout: None,
                         late_after: None,
+                        eviction_order: -1,
                     },
                     Route {
                         host: Some("mirror.example.com".to_owned()),
@@ -539,6 +571,7 @@ late_after = "8s"
                         head_timeout: None,
                         body_timeout: None,
                         late_after: Some(Duration::from_secs(8)),
+                        eviction_order: 0,
                     },
                 ],
             }
@@ -565,6 +598,7 @@ late_after = "8s"
         assert_eq!(config.routes[0].head_timeout, None);
         assert_eq!(config.routes[0].body_timeout, None);
         assert_eq!(config.routes[0].late_after, None);
+        assert_eq!(config.routes[0].eviction_order, 0);
     }
 
     #[test]
@@ -688,6 +722,28 @@ late_after = "8s"
                 assert!(error.contains(expected), "{expected:?} is not in: {error}");
                 assert!(error.contains(key), "{key} is not in: {error}");
             }
+        }
+    }
+
+    #[test]
+    fn an_eviction_order_is_a_whole_number_of_32_bits() {
+        for order in [0, 7, -7, i32::MIN, i32::MAX] {
+            let config = with_key(&format!("eviction_order = {order}")).unwrap();
+            assert_eq!(config.routes[1].eviction_order, order);
+        }
+        let range = "a whole number from -2147483648 to 2147483647";
+        for (value, expected) in [
+            ("2147483648", "`eviction_order` is 2147483648: it must be"),
+            ("-2147483649", "`eviction_order` is -2147483649: it must be"),
+            ("\"1\"", "invalid type: string \"1\", expected"),
+            ("1.0", "invalid type: floating point `1.0`, expected"),
+            ("[1]", "invalid type: sequence, expected"),
+        ] {
+            let error = with_key(&format!("eviction_order = {value}"));
+            let error = error.unwrap_err().to_string();
+            let expected = format!("{expected} {range}");
+            assert!(error.contains(&expected), "{expected:?} is not in: {error}");
+            assert!(error.contains("eviction_order"), "{error}");
         }
     }
 

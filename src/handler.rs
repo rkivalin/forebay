@@ -143,7 +143,13 @@ impl Rules {
             late_after: route.late_after,
         };
         let upstream = self.upstreams[at].clone();
-        Some(Destination::new(host_for_all, upstream, times, timeouts))
+        Some(Destination::new(
+            host_for_all,
+            upstream,
+            times,
+            timeouts,
+            route.eviction_order,
+        ))
     }
 
     /// Whether a request with these headers may purge.
@@ -274,7 +280,8 @@ impl Handler {
             let object = self.store.state(key);
             let now = (self.clock)();
             if let Some(object) = object
-                && let Some((reader, decision)) = self.read(key, object, now).await
+                && let Some((reader, decision)) =
+                    self.read(key, object, now, to.eviction_order).await
             {
                 log.cache = Some("hit");
                 let mut member = Member {
@@ -400,15 +407,17 @@ impl Handler {
         key: &Key,
         state: ObjectState,
         now: SystemTime,
+        eviction_order: i32,
     ) -> Option<(Reader, ObjectDecision)> {
         if policy::decide_object(&state, now) == ObjectDecision::NeedsFetch {
             return None;
         }
-        let read = self.store.read(key, now).await;
+        let read = self.store.read(key).await;
         let reader = read.unwrap_or_else(|error| {
             tracing::warn!("cannot read the object of {}: {error}", key.without_query());
             None
         })?;
+        self.store.mark_used(key, now, eviction_order);
         // It may have been replaced since.
         let times = reader.head().times;
         let decision = policy::decide_object(&ObjectState { times, ..state }, now);
