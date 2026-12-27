@@ -9,6 +9,9 @@ Type=exec
 User=forebay
 Group=forebay
 ExecStart=/usr/bin/forebay --config /etc/forebay/forebay.toml
+# A file that forebay refuses fails the reload, and no signal is sent.
+ExecReload=/usr/bin/forebay --config /etc/forebay/forebay.toml --check
+ExecReload=kill -HUP $MAINPID
 Restart=on-failure
 # A request that never ends would otherwise hold a stop for 90 seconds.
 TimeoutStopSec=10

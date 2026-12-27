@@ -1,4 +1,4 @@
-//! The program: its signals and its log.
+//! The program: its command line, its signals and its log.
 //!
 //! It is a test binary of its own. For a moment a process that starts has the
 //! files that are open in the test, the lock of a cache directory among them,
@@ -7,7 +7,7 @@
 use std::{
     fs,
     io::{BufRead, BufReader},
-    net::SocketAddr,
+    net::{SocketAddr, TcpListener},
     path::Path,
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -28,6 +28,10 @@ fn program(file: &Path) -> Command {
     let mut program = Command::new(env!("CARGO_BIN_EXE_forebay"));
     program.arg("--config").arg(file);
     program
+}
+
+fn text(bytes: &[u8]) -> &str {
+    str::from_utf8(bytes).unwrap()
 }
 
 /// A program that runs. It is killed when the test is over.
@@ -70,6 +74,48 @@ impl Drop for Running {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+fn the_check_says_what_a_start_says_and_opens_nothing() {
+    let files = TempDir::new().unwrap();
+    let path = |name| files.path().join(name);
+    let (file, token, missing) = (path("forebay.toml"), path("token"), path("missing"));
+    fs::write(&token, "made-up").unwrap();
+    let with_token = |path: &Path| format!("purge = {{ token_file = {path:?} }}\n{ROUTE}");
+    // Another forebay has the directory, and another program the address.
+    let dir = path("cache");
+    let other = path("other.toml");
+    fs::write(&other, config("127.0.0.1:0".parse().unwrap(), &dir, ROUTE)).unwrap();
+    let _running = Running::start(&other);
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = taken.local_addr().unwrap();
+
+    let no_token = format!("cannot use the token file {}: ", missing.display());
+    let no_route = format!("{}: TOML parse error at line 1, ", file.display());
+    for (config, expected) in [
+        (config(listen, &dir, &with_token(&token)), None),
+        (config(listen, &path("new"), ROUTE), None),
+        (config(listen, &dir, &with_token(&missing)), Some(no_token)),
+        (config(listen, &dir, ""), Some(no_route)),
+    ] {
+        fs::write(&file, &config).unwrap();
+        let checked = program(&file).arg("--check").output().unwrap();
+        let said = (text(&checked.stdout), text(&checked.stderr));
+        let Some(expected) = expected else {
+            assert_eq!((checked.status.code(), said), (Some(0), ("", "")));
+            continue;
+        };
+        assert_eq!((checked.status.code(), said.0), (Some(1), ""), "{config}");
+        let expected = format!("forebay: {expected}");
+        assert!(
+            said.1.starts_with(&expected),
+            "{expected:?} is not in {said:?}"
+        );
+        let started = program(&file).output().unwrap();
+        assert_eq!(started, checked, "a start says the same");
+    }
+    assert!(!path("new").exists());
 }
 
 #[test]

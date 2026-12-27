@@ -79,6 +79,12 @@ fn has_socket(own: u32, pid: Option<OsString>, count: Option<OsString>) -> Resul
     }
 }
 
+/// Reads the configuration file at `path` and the token of a purge if it names
+/// its file. An error says why forebay cannot use them.
+pub fn check(path: &Path) -> io::Result<()> {
+    load(path).map(drop)
+}
+
 fn load(path: &Path) -> io::Result<(Config, Option<Token>)> {
     let config = Config::load(path).map_err(io::Error::other)?;
     let purge_token = purge_token(&config)?;

@@ -31,6 +31,9 @@ struct Options {
     /// The configuration file.
     #[arg(long, value_name = "FILE", default_value = "/etc/forebay/forebay.toml")]
     config: PathBuf,
+    /// Say whether forebay takes the configuration, and do nothing else.
+    #[arg(long)]
+    check: bool,
 }
 
 fn main() -> ExitCode {
@@ -41,10 +44,15 @@ fn main() -> ExitCode {
         // the middle of a response when standard error is what fails.
         .log_internal_errors(false)
         .init();
-    let runtime = Runtime::new().expect("a runtime starts");
-    let result = runtime.block_on(run(&options.config));
-    // A name that is still being looked up does not hold up the exit.
-    runtime.shutdown_background();
+    let result = if options.check {
+        server::check(&options.config)
+    } else {
+        let runtime = Runtime::new().expect("a runtime starts");
+        let result = runtime.block_on(run(&options.config));
+        // A name that is still being looked up does not hold up the exit.
+        runtime.shutdown_background();
+        result
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

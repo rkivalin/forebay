@@ -30,9 +30,9 @@ from them, it says so, and the design holds.
   holds everything else, and the type of the clock.
 - `src/config.rs` reads the configuration file.
 - `src/server.rs` has the listener, on an address or on a socket that systemd
-  hands over, the connections of clients and the shutdown. It reads the
-  configuration of a forebay that runs again. A test starts forebay with its
-  `start`.
+  hands over, the connections of clients and the shutdown. It checks a
+  configuration, and reads that of a forebay that runs again. A test starts
+  forebay with its `start`.
 - `src/route.rs` finds the route of a request.
 - `src/token.rs` reads the token of a purge from its file, and says whether a
   request has it.
