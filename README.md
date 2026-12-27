@@ -165,6 +165,30 @@ group `forebay` that it runs as. The unit expects
 A token file for the [purge](#purge) has to be readable by the group
 `forebay`: owned by `root:forebay`, with the mode 0640.
 
+### Change the configuration without a restart
+
+On SIGHUP forebay reads its configuration and the token of a purge again. As
+a service it gets the signal with
+
+```sh
+systemctl reload forebay
+```
+
+The routes and `[purge]` of the new file hold for every request from then on.
+What is in progress ends by the old ones, and a request that joins a fetch
+from before gets its response. Another `listen` or `[cache]` needs a restart:
+forebay refuses a file that has one, and all of it.
+
+Before the signal the unit checks the file:
+
+```sh
+forebay --check --config /etc/forebay/forebay.toml
+```
+
+So the reload fails, and nothing changes, when the file has an error or the
+token cannot be read. The check does not know with what forebay was started:
+that a file has another `listen` or `[cache]`, only the log says.
+
 ### Restart without refusing a connection
 
 With `listen` in the configuration, nothing listens between a stop of forebay
@@ -211,9 +235,11 @@ The configuration names the file, which forebay has to be allowed to read:
 token_file = "/etc/forebay/purge-token"
 ```
 
-forebay reads it once, when it starts, and does not start when it finds no
-token there. This then removes the object that a GET for the same host, path
-and query is answered from, and no other:
+forebay reads it when it starts and when it reads the configuration again. It
+does not start when it finds no token there.
+
+This removes the object that a GET for the same host, path and query is
+answered from, and no other:
 
 ```sh
 curl -i -X PURGE -H 'Host: www.example.com' \
