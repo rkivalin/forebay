@@ -27,7 +27,7 @@ use tokio::{
 
 use crate::{
     index::{Index, Object},
-    policy::{Key, ObjectState, Times},
+    policy::{Key, ObjectState, Part, Times},
 };
 
 // The header, with its numbers in little-endian order:
@@ -403,6 +403,7 @@ impl Source {
         Reader {
             source: self.clone(),
             position: 0,
+            end: u64::MAX,
         }
     }
 }
@@ -448,15 +449,28 @@ struct Progress {
     is_complete: bool,
 }
 
-/// Reads one object, also after it is replaced or removed.
+/// Reads one object, or a part of it, also after it is replaced or removed.
 pub struct Reader {
     source: Source,
     position: u64,
+    /// The position after the last byte that it gives, where the body has as
+    /// many.
+    end: u64,
 }
 
 impl Reader {
     pub fn head(&self) -> &Head {
         &self.source.head
+    }
+
+    /// A reader of this part of the body alone. The part may begin beyond what
+    /// is written.
+    pub fn of_part(self, part: Part) -> Self {
+        Self {
+            position: part.first,
+            end: part.last.saturating_add(1),
+            ..self
+        }
     }
 
     /// What gives other readers of the same object.
@@ -470,8 +484,14 @@ impl Reader {
         progress.is_complete.then_some(progress.written)
     }
 
-    /// The next part of the body, or `None` at its end. It waits for a part
-    /// that is not written yet, and gives an error when none will come.
+    /// How many bytes of the whole body are written.
+    pub fn written(&self) -> u64 {
+        self.source.progress.borrow().written
+    }
+
+    /// The next bytes of the body, or `None` at its end or at that of the part
+    /// that it reads. It waits for bytes that are not written yet, and gives an
+    /// error when none will come.
     ///
     /// No part is lost when this is dropped before it is done.
     pub async fn part(&mut self) -> io::Result<Option<Bytes>> {
@@ -492,10 +512,13 @@ impl Reader {
     }
 
     /// The length of the next part, which is `most` or less and zero at the
-    /// end of the body. It waits for a part that is not written yet, and
-    /// gives an error when none will come.
+    /// end. It waits for a part that is not written yet, and gives an error
+    /// when none will come.
     async fn next_length(&mut self, most: u64) -> io::Result<u64> {
         let position = self.position;
+        if position >= self.end {
+            return Ok(0);
+        }
         let progress = self
             .source
             .progress
@@ -508,7 +531,8 @@ impl Reader {
                 "the body was not written to its end",
             ));
         };
-        Ok((progress.written - position).min(most))
+        let end = progress.written.min(self.end);
+        Ok(end.saturating_sub(position).min(most))
     }
 }
 
@@ -1455,6 +1479,95 @@ mod tests {
         assert_eq!(part(&mut reader).await, None, "the end stays the end");
         assert_eq!(reader.body_length(), Some(6));
         assert_eq!(stored(&store, &key("/")).await.unwrap(), b"onetwo");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_gives_a_part_of_a_complete_object() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let long: Vec<u8> = (0..2 * MAX_PART_LENGTH + 5)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        put(&store, &key("/"), head(), &[&long]).await;
+        let end = long.len() as u64 - 1;
+        for (first, last) in [
+            (0, 0),
+            (0, end),
+            (3, 9),
+            (MAX_PART_LENGTH - 1, MAX_PART_LENGTH),
+            (1, end - 1),
+            (end, end),
+        ] {
+            let reader = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+            let mut reader = reader.of_part(Part { first, last });
+            assert_eq!(reader.written(), long.len() as u64);
+            assert_eq!(reader.body_length(), Some(long.len() as u64));
+            let (got, ended) = rest(&mut reader).await;
+            ended.unwrap();
+            let expected = &long[first as usize..=last as usize];
+            assert!(got == expected, "{first}-{last} has {} bytes", got.len());
+            assert_eq!(part(&mut reader).await, None);
+        }
+        let reader = store.read(&key("/"), *NOW).await.unwrap().unwrap();
+        let part = Part {
+            first: end + 2,
+            last: end + 3,
+        };
+        assert_eq!(body(reader.of_part(part)).await, b"");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_of_a_part_waits_for_it_and_ends_before_the_body_does() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let (first, last) = (4, 7);
+        let mut reader = writer.source().reader().of_part(Part { first, last });
+        assert_eq!(reader.written(), 0);
+        assert_waits(&mut reader).await;
+        for (text, written) in [("on", 2), ("et", 4)] {
+            writer.write(text.into()).await.unwrap();
+            assert_eq!(reader.written(), written);
+            assert_waits(&mut reader).await;
+        }
+        for (text, expected) in [("wo", "wo"), ("three", "th")] {
+            let (got, written) = tokio::join!(part(&mut reader), writer.write(text.into()));
+            written.unwrap();
+            assert_eq!(got.unwrap(), expected);
+        }
+        assert_eq!(reader.written(), 11);
+        // The writer goes on, and what becomes of it does not matter.
+        assert_eq!(part(&mut reader).await, None);
+        assert_eq!(reader.body_length(), None);
+        let source = writer.source();
+        drop(writer);
+        assert_given_up(&source).await;
+        assert_eq!(part(&mut reader).await, None);
+        let late = source.reader().of_part(Part { first, last });
+        assert_eq!(body(late).await, b"woth");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_beyond_what_is_written_learns_that_no_more_will_come() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        writer.write("one".into()).await.unwrap();
+        let source = writer.source();
+        let beyond = Part { first: 5, last: 6 };
+        let mut waiting = source.reader().of_part(beyond);
+        assert_waits(&mut waiting).await;
+        drop(writer);
+        let mut late = source.reader().of_part(beyond);
+        for reader in [&mut waiting, &mut late] {
+            let error = bounded(reader.part()).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        }
+        // A part that is cut in the middle fails after its beginning.
+        let mut cut = source.reader().of_part(Part { first: 1, last: 3 });
+        let (got, ended) = rest(&mut cut).await;
+        assert_eq!(got, b"ne");
+        assert!(ended.is_err());
     }
 
     #[tokio::test(start_paused = true)]
