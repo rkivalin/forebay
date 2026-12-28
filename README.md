@@ -72,8 +72,9 @@ It is a prototype and **not ready for use**. It has the eleven milestones of
   forebay also stores a response without an `ETag` or a `Last-Modified` that is
   stale as it arrives, such as one with `max-age=0`.
 - A change of these three holds for what is stored or refreshed after it. Give
-  them only to a route whose responses are the same for everyone: a page made
-  for the `Cookie` of one reader can be stored and served to the next.
+  them only to a route whose responses are the same for everyone, or whose
+  `Vary` names what they depend on: a page made for the `Cookie` of one reader
+  whose `Vary` does not name it can be stored and served to the next.
 - A route may have a `head_timeout` of more than 5 seconds, for how long the
   head of a response has to arrive, and a `body_timeout`, for how long a body
   may stand still. Each is 60 seconds otherwise, and holds for every request of
