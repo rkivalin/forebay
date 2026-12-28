@@ -30,7 +30,7 @@ use crate::{
     config::{Cache, Config},
     forms::{self, Forms},
     handler::Handler,
-    policy::{Coding, ObjectId},
+    policy::Coding,
     route,
     store::{Head, Store},
     token::Token,
@@ -138,12 +138,6 @@ pub async fn start(
     let (store, without_form) = spawn_blocking(open)
         .await
         .unwrap_or_else(|error| Err(io::Error::other(error)))?;
-    let without_names = |(id, next): (ObjectId, Coding)| {
-        // The queue has keys alone, and no variant is stored, until the second step
-        // of milestone 11.
-        id.variant.names().is_empty().then_some((id.key, next))
-    };
-    let without_form = without_form.into_iter().filter_map(without_names).collect();
     let (listener, first) = place.listen().await?;
     let address = listener.local_addr()?;
     let forms = Forms::start(store.clone(), clock.clone(), without_form);
@@ -353,7 +347,7 @@ mod tests {
         net::TcpSocket,
     };
 
-    use crate::policy::{Key, Times};
+    use crate::policy::{Key, ObjectId, Times};
 
     use super::*;
 
@@ -496,7 +490,7 @@ mod tests {
         let body = [b'a'; 1000];
         put(&server.store, &key, stale_at(now), Coding::Identity, &body).await;
         let object = server.store.read(&id(&key)).await.unwrap().unwrap();
-        let add = || queue.add(&key, &object);
+        let add = || queue.add(&id(&key), &object);
         add();
         assert_eq!(queue.waiting().len(), 1);
 

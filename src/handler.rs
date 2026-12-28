@@ -174,7 +174,7 @@ pub struct Handler {
 }
 
 impl Handler {
-    /// `forms` gets the keys of the objects that need a form more.
+    /// `forms` gets the objects that need a form more.
     pub fn new(
         routes: Vec<Route>,
         purge_token: Option<Token>,
@@ -305,7 +305,7 @@ impl Handler {
                 // ended, and when a purge runs, the object is as good as gone.
                 let start_fetch = || drop(self.fetcher.join(key, Some(object), &request, to));
                 let ttl = reader.head().times.ttl(now);
-                if let Some(object) = Answering::of(reader, key, request.headers(), &self.forms) {
+                if let Some(object) = Answering::of(reader, &id, request.headers(), &self.forms) {
                     log.cache = Some("hit");
                     let mut member = Member {
                         is_hit: true,
@@ -1139,7 +1139,7 @@ mod tests {
             let request = request.body(()).unwrap();
             let reader = writer.source().reader();
             let forms = Queue::default();
-            let answering = Answering::of(reader, &key, request.headers(), &forms).unwrap();
+            let answering = Answering::of(reader, &id(&key), request.headers(), &forms).unwrap();
             let response = object_response(&request, answering, NOW, &mut log());
             let headers = response.headers();
             let sent = headers.get(header::CONTENT_ENCODING);
@@ -1246,7 +1246,7 @@ mod tests {
             }
             let reader = store.read(&id(&key)).await.unwrap().unwrap();
             let forms = Queue::default();
-            let object = Answering::of(reader, &key, request.headers(), &forms).unwrap();
+            let object = Answering::of(reader, &id(&key), request.headers(), &forms).unwrap();
             let response = object_response(&request, object, NOW, &mut log());
             assert_eq!(response.status(), status, "{lines:?}");
             let line = |name| {

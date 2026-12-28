@@ -172,12 +172,12 @@ pub struct Answering {
 }
 
 impl Answering {
-    /// Gives `None` where no form of the object, which has this key, answers a
-    /// request with these headers. `forms` gets the key then, where the object
-    /// lacks a form that it is to have.
-    pub fn of(reader: Reader, key: &Key, request: &HeaderMap, forms: &Queue) -> Option<Self> {
+    /// Gives `None` where no form of the object, which is the one that `id` names,
+    /// answers a request with these headers. `forms` gets it then, where it lacks a
+    /// form that it is to have.
+    pub fn of(reader: Reader, id: &ObjectId, request: &HeaderMap, forms: &Queue) -> Option<Self> {
         let Some(coding) = policy::decide_form(request, &reader.forms()) else {
-            forms.add(key, &reader);
+            forms.add(id, &reader);
             return None;
         };
         Some(Self { reader, coding })
@@ -238,7 +238,7 @@ pub struct Fetcher {
 }
 
 impl Fetcher {
-    /// `forms` gets the keys of the objects that need a form more.
+    /// `forms` gets the objects that need a form more.
     pub fn new(store: Store, clock: Clock, forms: Queue) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
@@ -544,6 +544,7 @@ impl Fetcher {
     async fn end(&self, place: &Place, writer: Writer) {
         let ended = match place.link.change().await {
             Some(_change) => {
+                let id = ObjectId::without_names(place.key.clone());
                 let link = place.link.clone();
                 let order = move || link.eviction_order.load(Ordering::Relaxed);
                 let object = writer.source().reader();
@@ -551,7 +552,7 @@ impl Fetcher {
                 if ended.is_ok() {
                     // Those of this file. The object before may have got one
                     // more while a 304 was waited for.
-                    self.forms.add(&place.key, &object);
+                    self.forms.add(&id, &object);
                 }
                 ended
             }
@@ -1125,8 +1126,9 @@ impl Waiting {
                 return Err(NoResponse::Broken);
             };
             let is_purged = self.link.is_cut();
+            let id = ObjectId::without_names(self.key.clone());
             let answering =
-                |object: Source| Answering::of(object.reader(), &self.key, request, &self.forms);
+                |object: Source| Answering::of(object.reader(), &id, request, &self.forms);
             let stored = |object, detail, from| {
                 answering(object).map_or(Fetched::Unanswered, |object| Fetched::Stored {
                     object,
@@ -1891,7 +1893,11 @@ mod tests {
                 store.close().await;
             }
             fetcher.end(&place, writer).await;
-            let expected = if is_queued { vec![key] } else { Vec::new() };
+            let expected = if is_queued {
+                vec![id(&key)]
+            } else {
+                Vec::new()
+            };
             let length = body.len();
             assert_eq!(forms.waiting(), expected, "{content_type}, {length} bytes");
         }
@@ -1943,7 +1949,11 @@ mod tests {
                 is_there && is_compressed,
                 "{name}"
             );
-            let expected = if is_queued { vec![key] } else { Vec::new() };
+            let expected = if is_queued {
+                vec![id(&key)]
+            } else {
+                Vec::new()
+            };
             assert_eq!(forms.waiting(), expected, "{name}");
         }
     }

@@ -74,12 +74,12 @@ from them, it says so, and the design holds.
   revalidates the object that is there, stores what comes, in the coding that it
   came with, or refreshes the object, and tells all who wait. What each of them
   gets goes by whether a form of the object answers it. It says whether the
-  fetch for a key has a file to read. It gives `forms` the keys of what it
-  stored and of an object that has no form for a request. It has the purge too,
+  fetch for a key has a file to read. It gives `forms` what it stored
+  and an object that has no form for a request. It has the purge too,
   which removes an object and cuts off the fetch for its key.
 - `src/forms.rs` makes the forms that the origin did not send: the queue of the
-  keys, with the objects that lack their identity form first, the job that
-  takes one at a time, the thread of the lowest priority, which decodes or
+  objects, with those that lack their identity form first, the job that takes
+  one at a time, the thread of the lowest priority, which decodes or
   compresses and does nothing else, and the memory of the bodies that gave no
   identity form.
 - `src/handler.rs` answers one request: from an object, fresh or stale, from

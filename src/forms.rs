@@ -25,7 +25,7 @@ use tokio::{
 
 use crate::{
     Clock,
-    policy::{self, Coding, Form, Key, ObjectId},
+    policy::{self, Coding, Form, ObjectId},
     store::{Addition, FormWriter, Head, Reader, Store},
 };
 
@@ -51,7 +51,8 @@ pub fn next_form(head: &Head, forms: &[Form]) -> Option<Coding> {
     policy::decide_next_form(head.status, &head.headers, forms)
 }
 
-/// The keys of the objects that wait for a form. A clone is the same queue.
+/// The objects that wait for a form. A clone is the same queue. A variant waits
+/// apart from the others of its key.
 ///
 /// The objects that lack their identity form go before those that lack only the
 /// Brotli form. Of each kind, those that a fetch or a request [brings](Self::add)
@@ -63,9 +64,9 @@ pub struct Queue(Arc<Shared>);
 #[derive(Default)]
 struct Shared {
     waiting: Mutex<Waiting>,
-    /// Told of each key that is added.
+    /// Told of each object that is added.
     added: Notify,
-    /// Told when no key waits and no form is made.
+    /// Told when no object waits and no form is made.
     done: Notify,
     #[cfg(test)]
     hold: Mutex<Option<tests::Hold>>,
@@ -73,9 +74,9 @@ struct Shared {
 
 #[derive(Default)]
 struct Waiting {
-    keys: BTreeMap<Place, Arc<Key>>,
+    objects: BTreeMap<Place, Arc<ObjectId>>,
     /// The place of each of them.
-    places: HashMap<Arc<Key>, Place>,
+    places: HashMap<Arc<ObjectId>, Place>,
     /// The number of the last place that was given.
     last_number: u64,
     /// Whether the job makes a form.
@@ -84,7 +85,7 @@ struct Waiting {
     without_identity: Bodies,
 }
 
-/// The place of a key in the queue. The least goes first.
+/// The place of an object in the queue. The least goes first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Place {
     group: Group,
@@ -127,13 +128,13 @@ enum Side {
 }
 
 impl Waiting {
-    /// Adds a key, unless the job is stopped. One that waits already moves only
+    /// Adds an object, unless the job is stopped. One that waits already moves only
     /// where its group or its side becomes an earlier one.
-    fn add(&mut self, new_key: &Key, mut group: Group, mut side: Side) {
+    fn add(&mut self, new: &ObjectId, mut group: Group, mut side: Side) {
         if self.is_stopped {
             return;
         }
-        let old = self.places.get(new_key).copied();
+        let old = self.places.get(new).copied();
         if let Some(old) = old {
             group = group.min(old.group);
             side = side.min(old.side);
@@ -141,20 +142,20 @@ impl Waiting {
                 return;
             }
         }
-        let key = old.and_then(|old| self.keys.remove(&old));
-        let key = key.unwrap_or_else(|| Arc::new(new_key.clone()));
+        let object = old.and_then(|old| self.objects.remove(&old));
+        let object = object.unwrap_or_else(|| Arc::new(new.clone()));
         self.last_number += 1;
         let place = Place {
             group,
             side,
             number: self.last_number,
         };
-        self.places.insert(key.clone(), place);
-        self.keys.insert(place, key);
+        self.places.insert(object.clone(), place);
+        self.objects.insert(place, object);
     }
 
     fn is_done(&self) -> bool {
-        self.keys.is_empty() && !self.is_running
+        self.objects.is_empty() && !self.is_running
     }
 }
 
@@ -195,16 +196,16 @@ impl Bodies {
 }
 
 impl Queue {
-    /// Adds the key of an object that lacks a form that it is to have. It is for
-    /// a fetch that has stored or refreshed the object, and for a request that no
-    /// form of it answers.
+    /// Adds an object that lacks a form that it is to have. It is for a fetch that
+    /// has stored or refreshed the object, and for a request that no form of it
+    /// answers. `object` reads the one that `id` names.
     ///
     /// It reads no file, and does nothing where the object is to have no form
-    /// more, where its body has given no identity form, where the key waits
-    /// already and once the job is stopped. The body is known by its
+    /// more, where its body has given no identity form, where it waits already
+    /// and once the job is stopped. The body is known by its
     /// [number](Reader::body_number). For an object without one, which the writer
     /// of its file gave, the job finds out and does nothing then.
-    pub fn add(&self, key: &Key, object: &Reader) {
+    pub fn add(&self, id: &ObjectId, object: &Reader) {
         let Some(next) = next_form(object.head(), &object.forms()) else {
             return;
         };
@@ -213,7 +214,7 @@ impl Queue {
         if next == Coding::Identity && object.body_number().is_some_and(is_known) {
             return;
         }
-        waiting.add(key, Group::of(next), Side::Brought);
+        waiting.add(id, Group::of(next), Side::Brought);
         self.0.added.notify_one();
     }
 
@@ -230,9 +231,9 @@ impl Queue {
         }
     }
 
-    /// The next key with its place, whose form is made until this is called
+    /// The next object with its place, whose form is made until this is called
     /// again.
-    async fn next(&self) -> (Place, Arc<Key>) {
+    async fn next(&self) -> (Place, Arc<ObjectId>) {
         loop {
             if let Some(next) = self.take() {
                 return next;
@@ -241,11 +242,11 @@ impl Queue {
         }
     }
 
-    fn take(&self) -> Option<(Place, Arc<Key>)> {
+    fn take(&self) -> Option<(Place, Arc<ObjectId>)> {
         let mut waiting = self.lock();
-        let next = waiting.keys.pop_first();
-        if let Some((_, key)) = &next {
-            waiting.places.remove(key);
+        let next = waiting.objects.pop_first();
+        if let Some((_, id)) = &next {
+            waiting.places.remove(id);
         }
         waiting.is_running = next.is_some();
         self.tell_if_done(&waiting);
@@ -282,15 +283,15 @@ pub struct Forms {
 
 impl Forms {
     /// Starts the job, which adds the forms to the objects of `store`, at the
-    /// time that `clock` gives. `found` are the keys of the objects that a start
-    /// has found and that need a form, each with the [next](next_form) one. It
-    /// needs a tokio runtime.
-    pub fn start(store: Store, clock: Clock, found: Vec<(Key, Coding)>) -> Self {
+    /// time that `clock` gives. `found` are the objects that a start has found and
+    /// that need a form, each with the [next](next_form) one. It needs a tokio
+    /// runtime.
+    pub fn start(store: Store, clock: Clock, found: Vec<(ObjectId, Coding)>) -> Self {
         let queue = Queue::default();
         let mut missing = BTreeMap::new();
-        for (key, next) in found {
+        for (id, next) in found {
             let group = Group::of(next);
-            queue.lock().add(&key, group, Side::Found);
+            queue.lock().add(&id, group, Side::Found);
             missing.insert(group, 0);
         }
         let job = Job {
@@ -353,8 +354,8 @@ impl Job {
     async fn run(self, missing: BTreeMap<Group, u64>) {
         let mut made = (!missing.is_empty()).then_some(missing);
         loop {
-            let (place, key) = self.queue.next().await;
-            match self.make_form(&key, place).await {
+            let (place, id) = self.queue.next().await;
+            match self.make_form(&id, place).await {
                 Ok(false) => {}
                 Ok(true) => {
                     if let Some(made) = &mut made {
@@ -364,10 +365,10 @@ impl Job {
                 Err(error) => tracing::warn!(
                     "cannot make the {} form of {}: {error}",
                     place.group,
-                    key.without_query()
+                    id.key.without_query()
                 ),
             }
-            if self.queue.lock().keys.is_empty() {
+            if self.queue.lock().objects.is_empty() {
                 for (group, objects) in made.take().into_iter().flatten() {
                     tracing::info!(objects, "made the {group} forms that were missing");
                 }
@@ -375,12 +376,11 @@ impl Job {
         }
     }
 
-    /// Adds the form of the group of `place` to the object with this key, which
-    /// was taken from there, and says whether the object got it. One that needs
-    /// another form by now, or one more, goes back into the queue.
-    async fn make_form(&self, key: &Key, place: Place) -> io::Result<bool> {
-        let id = ObjectId::without_names(key.clone());
-        let Some(object) = self.store.read(&id).await? else {
+    /// Adds the form of the group of `place` to an object, which was taken from
+    /// there, and says whether the object got it. One that needs another form by
+    /// now, or one more, goes back into the queue.
+    async fn make_form(&self, id: &ObjectId, place: Place) -> io::Result<bool> {
+        let Some(object) = self.store.read(id).await? else {
             return Ok(false);
         };
         let Some(body) = object.body_number() else {
@@ -393,7 +393,7 @@ impl Job {
             return Ok(false);
         }
         if Group::of(coding) != place.group {
-            self.put_back(key, coding, place.side);
+            self.put_back(id, coding, place.side);
             return Ok(false);
         }
         let form = match self.write_form(&object, coding).await {
@@ -412,18 +412,18 @@ impl Job {
         });
         let now = (self.clock)();
         let is_wanted = |head: &Head| policy::may_have_made(head.status, &head.headers, coding);
-        let added = self.store.add_form(&id, body, form, now, is_wanted).await?;
+        let added = self.store.add_form(id, body, form, now, is_wanted).await?;
         if added != Addition::Added {
             return Ok(false);
         }
         if let Some(next) = next_form(object.head(), &forms) {
-            self.put_back(key, next, place.side);
+            self.put_back(id, next, place.side);
         }
         Ok(true)
     }
 
-    fn put_back(&self, key: &Key, next: Coding, side: Side) {
-        self.queue.lock().add(key, Group::of(next), side);
+    fn put_back(&self, id: &ObjectId, next: Coding, side: Side) {
+        self.queue.lock().add(id, Group::of(next), side);
     }
 
     /// Writes the form with this coding: the identity form from the origin's, and
@@ -788,21 +788,19 @@ mod tests {
         HeaderMap, StatusCode,
         header::{
             ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, ETAG, HeaderName,
-            HeaderValue,
+            HeaderValue, ORIGIN, VARY,
         },
     };
     use tempfile::TempDir;
     use tokio::{runtime::Handle, sync::oneshot, task::yield_now, time::timeout};
     use tracing::subscriber::{self, DefaultGuard};
 
-    use crate::{fetch::Answering, policy::Times};
+    use crate::{
+        fetch::Answering,
+        policy::{Key, Names, Times},
+    };
 
     use super::*;
-
-    /// The object without names of a key.
-    fn id(key: &Key) -> ObjectId {
-        ObjectId::without_names(key.clone())
-    }
 
     const NOW: SystemTime = UNIX_EPOCH;
 
@@ -810,10 +808,10 @@ mod tests {
     pub(super) const PANIC: &[u8] = b"panic";
 
     impl Queue {
-        /// The keys that wait, in their order.
-        pub fn waiting(&self) -> Vec<Key> {
+        /// The objects that wait, in their order.
+        pub fn waiting(&self) -> Vec<ObjectId> {
             let waiting = self.lock();
-            waiting.keys.values().map(|key| (**key).clone()).collect()
+            waiting.objects.values().map(|id| (**id).clone()).collect()
         }
 
         /// Called when the thread asks for a part of a body or for its end.
@@ -870,31 +868,30 @@ mod tests {
         given.expect("it comes in time")
     }
 
-    fn open(dir: &TempDir) -> (Store, Vec<(Key, Coding)>) {
+    fn open(dir: &TempDir) -> (Store, Vec<(ObjectId, Coding)>) {
         open_sized(dir, u64::MAX)
     }
 
-    fn open_sized(dir: &TempDir, size: u64) -> (Store, Vec<(Key, Coding)>) {
+    fn open_sized(dir: &TempDir, size: u64) -> (Store, Vec<(ObjectId, Coding)>) {
         let coding = |head: &Head| Coding::of_body(&head.headers);
         let opened = Store::open(dir.path(), size, NOW, |_| None, coding, next_form);
-        let (store, found) = opened.unwrap();
-        let found = found.into_iter().map(|(id, next)| (id.key, next));
-        (store, found.collect())
+        opened.unwrap()
     }
 
-    /// Starts the job with these keys, as if a start had found that the objects
+    /// Starts the job with these objects, as if a start had found that they
     /// lack only the Brotli form.
-    fn start(store: &Store, found: Vec<Key>) -> Forms {
-        let found = found.into_iter().map(|key| (key, Coding::Brotli));
+    fn start(store: &Store, found: Vec<ObjectId>) -> Forms {
+        let found = found.into_iter().map(|id| (id, Coding::Brotli));
         start_with(store, found.collect())
     }
 
-    fn start_with(store: &Store, found: Vec<(Key, Coding)>) -> Forms {
+    fn start_with(store: &Store, found: Vec<(ObjectId, Coding)>) -> Forms {
         Forms::start(store.clone(), Arc::new(|| NOW), found)
     }
 
-    fn key(path: &str) -> Key {
-        Key::new("www.example.com", path)
+    /// The object without names of the key with this path.
+    fn id(path: &str) -> ObjectId {
+        ObjectId::without_names(Key::new("www.example.com", path))
     }
 
     /// A text of so many bytes, which is another for another `seed`.
@@ -928,24 +925,24 @@ mod tests {
     }
 
     /// Stores an object. The coding of its body is the one that its head says.
-    async fn put(store: &Store, key: &Key, head: Head, body: Bytes) {
+    async fn put(store: &Store, id: &ObjectId, head: Head, body: Bytes) {
         let coding = Coding::of_body(&head.headers).unwrap();
-        let mut writer = store.write(&id(key), head, coding).await.unwrap();
+        let mut writer = store.write(id, head, coding).await.unwrap();
         writer.write(body).await.unwrap();
         writer.end(NOW, || 0).await.unwrap();
     }
 
-    /// Stores the object with this key again with another head, as a 304 does.
+    /// Stores an object again with another head, as a 304 does.
     /// Gives the reader that its fetch has.
-    async fn refresh(store: &Store, key: &Key, head: Head) -> Reader {
-        let object = read(store, key).await;
-        refresh_from(store, key, head, &object).await
+    async fn refresh(store: &Store, id: &ObjectId, head: Head) -> Reader {
+        let object = read(store, id).await;
+        refresh_from(store, id, head, &object).await
     }
 
     /// The same for a fetch that has read the object before.
-    async fn refresh_from(store: &Store, key: &Key, head: Head, object: &Reader) -> Reader {
+    async fn refresh_from(store: &Store, id: &ObjectId, head: Head, object: &Reader) -> Reader {
         let kept = policy::decide_kept_forms(head.status, &head.headers, &object.forms());
-        let written = store.write_again(&id(key), head, object, &kept).await;
+        let written = store.write_again(id, head, object, &kept).await;
         let (mut writer, mut bodies) = written.unwrap();
         while writer.copy(&mut bodies).await.unwrap() {}
         let object = writer.source().reader();
@@ -953,13 +950,13 @@ mod tests {
         object
     }
 
-    /// Adds the object with this key to the queue as a fetch does.
-    async fn add(queue: &Queue, store: &Store, key: &Key) {
-        queue.add(key, &read(store, key).await);
+    /// Adds an object to the queue as a fetch does.
+    async fn add(queue: &Queue, store: &Store, id: &ObjectId) {
+        queue.add(id, &read(store, id).await);
     }
 
-    async fn read(store: &Store, key: &Key) -> Reader {
-        store.read(&id(key)).await.unwrap().unwrap()
+    async fn read(store: &Store, id: &ObjectId) -> Reader {
+        store.read(id).await.unwrap().unwrap()
     }
 
     async fn body(mut reader: Reader) -> Vec<u8> {
@@ -974,10 +971,10 @@ mod tests {
         object.forms().iter().map(|form| form.coding).collect()
     }
 
-    /// Checks that the object with this key has this head, this body and a
+    /// Checks that an object has this head, this body and a
     /// Brotli form of it.
-    async fn check_forms(store: &Store, key: &Key, head: &Head, expected: &[u8]) {
-        let object = read(store, key).await;
+    async fn check_forms(store: &Store, id: &ObjectId, head: &Head, expected: &[u8]) {
+        let object = read(store, id).await;
         assert_eq!(object.head(), head);
         assert_eq!(codings(&object), [Coding::Identity, Coding::Brotli]);
         let brotli = body(object.of_form(Coding::Brotli).unwrap()).await;
@@ -1002,10 +999,10 @@ mod tests {
         let forms = start(&store, Vec::new());
         // The last has more than two parts.
         for length in [1000, 64 << 10, 150_000] {
-            put(&store, &key("/"), head(), text(length, 0)).await;
-            add(&forms.queue(), &store, &key("/")).await;
+            put(&store, &id("/"), head(), text(length, 0)).await;
+            add(&forms.queue(), &store, &id("/")).await;
             in_time(forms.queue().is_done()).await;
-            check_forms(&store, &key("/"), &head(), &text(length, 0)).await;
+            check_forms(&store, &id("/"), &head(), &text(length, 0)).await;
             assert_eq!(tmp_files(dir.path()), 0);
         }
     }
@@ -1016,8 +1013,8 @@ mod tests {
         let (store, _) = open(&dir);
         // 137 parts and a bit.
         let text = Bytes::from(vec![b'a'; 9_000_000]);
-        put(&store, &key("/"), head(), text.clone()).await;
-        let forms = start(&store, vec![key("/")]);
+        put(&store, &id("/"), head(), text.clone()).await;
+        let forms = start(&store, vec![id("/")]);
         let release = forms.queue().hold_job_after(137).await;
         let files = fs::read_dir(dir.path().join("tmp")).unwrap();
         let lengths = files.map(|file| file.unwrap().metadata().unwrap().len());
@@ -1027,21 +1024,21 @@ mod tests {
         );
         drop(release);
         in_time(forms.queue().is_done()).await;
-        check_forms(&store, &key("/"), &head(), &text).await;
+        check_forms(&store, &id("/"), &head(), &text).await;
     }
 
     #[tokio::test]
     async fn room_for_a_form_is_made_at_the_time_of_the_clock() {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
-        put(&store, &key("/"), head(), text(100_000, 0)).await;
+        put(&store, &id("/"), head(), text(100_000, 0)).await;
         // At the time of the clock none is past its keep time, and the one that
         // was used longest ago goes. Later the other would.
         let far = NOW + Duration::from_secs(1 << 33);
         for (path, keep) in [("/old", far), ("/new", head().times.keep)] {
             let mut head = head_with(CONTENT_TYPE, "image/png");
             head.times.keep = keep;
-            put(&store, &key(path), head, text(100_000, 0)).await;
+            put(&store, &id(path), head, text(100_000, 0)).await;
         }
         let files = object_files(dir.path()).into_keys();
         let size = files.map(|file| fs::metadata(file).unwrap().len()).sum();
@@ -1049,13 +1046,13 @@ mod tests {
 
         let (store, found) = open_sized(&dir, size);
         for (path, used) in [("/old", 1), ("/new", 2), ("/", 3)] {
-            store.mark_used(&id(&key(path)), NOW + Duration::from_secs(used), 0);
+            store.mark_used(&id(path), NOW + Duration::from_secs(used), 0);
         }
         let forms = start_with(&store, found);
         in_time(forms.queue().is_done()).await;
         // The room is made after the form is added.
         store.close().await;
-        let is_there = |path| store.state(&id(&key(path))).is_some();
+        let is_there = |path| store.state(&id(path)).is_some();
         assert_eq!(["/old", "/new", "/"].map(is_there), [false, true, true]);
     }
 
@@ -1085,21 +1082,21 @@ mod tests {
             ("/gone", gone, 1000),
             ("/both", head(), 1000),
         ] {
-            put(&store, &key(path), head, text(length, 0)).await;
+            put(&store, &id(path), head, text(length, 0)).await;
         }
-        let forms = start(&store, vec![key("/both")]);
+        let forms = start(&store, vec![id("/both")]);
         in_time(forms.queue().is_done()).await;
-        check_forms(&store, &key("/both"), &head(), &text(1000, 0)).await;
+        check_forms(&store, &id("/both"), &head(), &text(1000, 0)).await;
 
         let before = object_files(dir.path());
         let paths = ["/small", "/image", "/fixed", "/gone", "/both"];
         for path in paths {
-            add(&forms.queue(), &store, &key(path)).await;
+            add(&forms.queue(), &store, &id(path)).await;
             assert_eq!(forms.queue().waiting(), [], "{path}");
         }
         // The job finds out by itself too, and that one has no object.
-        let keys = paths.into_iter().chain(["/absent"]).map(key);
-        let forms = start(&store, keys.collect());
+        let found = paths.into_iter().chain(["/absent"]).map(id);
+        let forms = start(&store, found.collect());
         in_time(forms.queue().is_done()).await;
         assert_eq!(object_files(dir.path()), before);
         assert_eq!(tmp_files(dir.path()), 0);
@@ -1109,39 +1106,72 @@ mod tests {
     async fn what_a_fetch_brings_goes_before_what_a_start_found_and_each_key_waits_once() {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
-        put(&store, &key("/"), head(), text(1000, 0)).await;
-        let object = read(&store, &key("/")).await;
-        let forms = start(&store, ["/a", "/b", "/c"].map(key).to_vec());
+        put(&store, &id("/"), head(), text(1000, 0)).await;
+        let object = read(&store, &id("/")).await;
+        let forms = start(&store, ["/a", "/b", "/c"].map(id).to_vec());
         let queue = forms.queue();
         // The job does not run before this waits for something.
         for path in ["/d", "/b", "/e", "/d", "/b"] {
-            queue.add(&key(path), &object);
+            queue.add(&id(path), &object);
         }
-        assert_eq!(queue.waiting(), ["/d", "/b", "/e", "/a", "/c"].map(key));
-        let taken: Vec<_> = iter::from_fn(|| queue.take()).map(|(_, key)| key).collect();
-        assert_eq!(taken, ["/d", "/b", "/e", "/a", "/c"].map(key).map(Arc::new));
-        queue.add(&key("/d"), &object);
-        assert_eq!(queue.waiting(), [key("/d")], "it does not wait any more");
+        assert_eq!(queue.waiting(), ["/d", "/b", "/e", "/a", "/c"].map(id));
+        let taken: Vec<_> = iter::from_fn(|| queue.take()).map(|(_, id)| id).collect();
+        assert_eq!(taken, ["/d", "/b", "/e", "/a", "/c"].map(id).map(Arc::new));
+        queue.add(&id("/d"), &object);
+        assert_eq!(queue.waiting(), [id("/d")], "it does not wait any more");
+    }
+
+    /// The variant of the key `/` for this value of `Origin`.
+    fn variant(value: &'static str) -> ObjectId {
+        let vary = HeaderMap::from_iter([(VARY, HeaderValue::from_static("origin"))]);
+        let request = HeaderMap::from_iter([(ORIGIN, HeaderValue::from_static(value))]);
+        let names = Names::of_vary(&vary).unwrap();
+        ObjectId::of_request(id("/").key, &names, &request)
+    }
+
+    #[tokio::test]
+    async fn the_variants_of_a_key_wait_side_by_side_and_each_gets_its_forms() {
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        let variants = ["https://a.example", "https://b.example"].map(variant);
+        let coded = |seed| gzip(&text(1000, seed));
+        let queue = Queue::default();
+        for (seed, id) in variants.iter().enumerate() {
+            put_coded(&store, id, Coding::Gzip, &coded(seed)).await;
+            add(&queue, &store, id).await;
+        }
+        assert_eq!(queue.waiting(), variants);
+        store.close().await;
+
+        let (store, found) = open(&dir);
+        assert_eq!(found.len(), 2);
+        let forms = start_with(&store, found);
+        in_time(forms.queue().is_done()).await;
+        for (seed, id) in variants.iter().enumerate() {
+            let all = [Coding::Gzip, Coding::Identity, Coding::Brotli];
+            assert_eq!(codings(&read(&store, id).await), all);
+            assert!(form_of(&store, id, Coding::Identity).await == text(1000, seed));
+        }
     }
 
     #[tokio::test]
     async fn a_response_that_replaces_the_object_meanwhile_gets_a_form_of_its_own() {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
-        put(&store, &key("/"), head(), text(100_000, 0)).await;
+        put(&store, &id("/"), head(), text(100_000, 0)).await;
         let forms = start(&store, Vec::new());
         let queue = forms.queue();
-        add(&queue, &store, &key("/")).await;
+        add(&queue, &store, &id("/")).await;
         let release = queue.hold_job().await;
         assert_eq!(queue.waiting(), []);
 
         let (new, new_text) = (head_with(ETAG, "\"b\""), text(90_000, 5000));
-        put(&store, &key("/"), new.clone(), new_text.clone()).await;
-        add(&queue, &store, &key("/")).await;
-        assert_eq!(queue.waiting(), [key("/")], "it waits again");
+        put(&store, &id("/"), new.clone(), new_text.clone()).await;
+        add(&queue, &store, &id("/")).await;
+        assert_eq!(queue.waiting(), [id("/")], "it waits again");
         drop(release);
         in_time(queue.is_done()).await;
-        check_forms(&store, &key("/"), &new, &new_text).await;
+        check_forms(&store, &id("/"), &new, &new_text).await;
         assert_eq!(tmp_files(dir.path()), 0);
     }
 
@@ -1149,13 +1179,13 @@ mod tests {
     async fn an_object_that_is_purged_meanwhile_stays_away() {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
-        put(&store, &key("/"), head(), text(100_000, 0)).await;
-        let forms = start(&store, vec![key("/")]);
+        put(&store, &id("/"), head(), text(100_000, 0)).await;
+        let forms = start(&store, vec![id("/")]);
         let release = forms.queue().hold_job().await;
-        store.remove(&id(&key("/"))).await.unwrap();
+        store.remove(&id("/")).await.unwrap();
         drop(release);
         in_time(forms.queue().is_done()).await;
-        assert!(store.read(&id(&key("/"))).await.unwrap().is_none());
+        assert!(store.read(&id("/")).await.unwrap().is_none());
         assert_eq!(object_files(dir.path()), BTreeMap::new());
         assert_eq!(tmp_files(dir.path()), 0);
     }
@@ -1168,17 +1198,17 @@ mod tests {
         ] {
             let dir = TempDir::new().unwrap();
             let (store, _) = open(&dir);
-            put(&store, &key("/"), head(), text(100_000, 0)).await;
-            let forms = start(&store, vec![key("/")]);
+            put(&store, &id("/"), head(), text(100_000, 0)).await;
+            let forms = start(&store, vec![id("/")]);
             let release = forms.queue().hold_job().await;
             // Not queued again, so that it is this form that the object gets.
-            refresh(&store, &key("/"), new.clone()).await;
+            refresh(&store, &id("/"), new.clone()).await;
             drop(release);
             in_time(forms.queue().is_done()).await;
             if is_compressed {
-                check_forms(&store, &key("/"), &new, &text(100_000, 0)).await;
+                check_forms(&store, &id("/"), &new, &text(100_000, 0)).await;
             } else {
-                let object = read(&store, &key("/")).await;
+                let object = read(&store, &id("/")).await;
                 assert_eq!(*object.head(), new);
                 assert_eq!(codings(&object), [Coding::Identity]);
                 assert!(body(object).await == text(100_000, 0));
@@ -1191,30 +1221,27 @@ mod tests {
     async fn a_stop_waits_for_no_form_and_the_next_start_finds_the_object_again() {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
-        put(&store, &key("/"), head(), text(100_000, 0)).await;
-        put(&store, &key("/next"), head(), text(1000, 0)).await;
+        put(&store, &id("/"), head(), text(100_000, 0)).await;
+        put(&store, &id("/next"), head(), text(1000, 0)).await;
         let before = object_files(dir.path());
-        let mut forms = start(&store, vec![key("/"), key("/next")]);
+        let mut forms = start(&store, vec![id("/"), id("/next")]);
         let queue = forms.queue();
         let release = queue.hold_job().await;
         forms.stop();
         // Nothing of it is waited for: the job is still held.
         in_time(store.close()).await;
         in_time(queue.is_done()).await;
-        add(&queue, &store, &key("/")).await;
+        add(&queue, &store, &id("/")).await;
         assert_eq!(queue.waiting(), [], "none is added after a stop");
 
         let (store, mut found) = open(&dir);
-        found.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-        assert_eq!(
-            found,
-            ["/", "/next"].map(|path| (key(path), Coding::Brotli))
-        );
+        found.sort_by(|(a, _), (b, _)| a.key.as_str().cmp(b.key.as_str()));
+        assert_eq!(found, ["/", "/next"].map(|path| (id(path), Coding::Brotli)));
         let ended = in_time(&mut forms.job).await;
         assert!(ended.unwrap_err().is_cancelled());
         assert!(release.is_closed(), "the job goes on");
         assert_eq!(object_files(dir.path()), before);
-        assert!(body(read(&store, &key("/")).await).await == text(100_000, 0));
+        assert!(body(read(&store, &id("/")).await).await == text(100_000, 0));
     }
 
     #[tokio::test]
@@ -1228,13 +1255,13 @@ mod tests {
             ("/fixed", head_with(CACHE_CONTROL, "no-transform"), 1000),
             ("/both", head(), 1000),
         ] {
-            put(&store, &key(path), head, text(length, 0)).await;
+            put(&store, &id(path), head, text(length, 0)).await;
         }
-        let forms = start(&store, vec![key("/both")]);
+        let forms = start(&store, vec![id("/both")]);
         in_time(forms.queue().is_done()).await;
         drop(forms);
         store.close().await;
-        assert_eq!(open(&dir).1, [(key("/needed"), Coding::Brotli)]);
+        assert_eq!(open(&dir).1, [(id("/needed"), Coding::Brotli)]);
     }
 
     /// The name and the nice value of the thread with this directory under
@@ -1258,8 +1285,8 @@ mod tests {
     async fn only_the_thread_that_compresses_has_the_lowest_priority() {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
-        put(&store, &key("/"), head(), text(100_000, 0)).await;
-        let forms = start(&store, vec![key("/")]);
+        put(&store, &id("/"), head(), text(100_000, 0)).await;
+        let forms = start(&store, vec![id("/")]);
         let release = forms.queue().hold_job().await;
         // That of this test is among them, and has compressed a part. One of
         // another test may have just started, so they are looked at again.
@@ -1288,32 +1315,32 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
         for path in ["/a?query", "/b", "/c"] {
-            put(&store, &key(path), head(), text(1000, 0)).await;
+            put(&store, &id(path), head(), text(1000, 0)).await;
         }
         let (tmp, gone) = (dir.path().join("tmp"), dir.path().join("gone"));
         fs::rename(&tmp, &gone).unwrap();
-        let forms = start(&store, vec![key("/a?query")]);
+        let forms = start(&store, vec![id("/a?query")]);
         in_time(forms.queue().is_done()).await;
         fs::rename(&gone, &tmp).unwrap();
-        add(&forms.queue(), &store, &key("/b")).await;
+        add(&forms.queue(), &store, &id("/b")).await;
         in_time(forms.queue().is_done()).await;
-        let object = read(&store, &key("/a?query")).await;
+        let object = read(&store, &id("/a?query")).await;
         assert_eq!(codings(&object), [Coding::Identity]);
-        check_forms(&store, &key("/b"), &head(), &text(1000, 0)).await;
-        let forms = start(&store, vec![key("/a?query"), key("/b"), key("/c")]);
+        check_forms(&store, &id("/b"), &head(), &text(1000, 0)).await;
+        let forms = start(&store, vec![id("/a?query"), id("/b"), id("/c")]);
         in_time(forms.queue().is_done()).await;
 
         // The thread that compresses panics.
         let parts = [&text(64 << 10, 0)[..], PANIC].concat();
-        put(&store, &key("/panic"), head(), parts.into()).await;
-        put(&store, &key("/d"), head(), text(1000, 0)).await;
+        put(&store, &id("/panic"), head(), parts.into()).await;
+        put(&store, &id("/d"), head(), text(1000, 0)).await;
         for path in ["/panic", "/d"] {
-            add(&forms.queue(), &store, &key(path)).await;
+            add(&forms.queue(), &store, &id(path)).await;
         }
         in_time(forms.queue().is_done()).await;
-        let object = read(&store, &key("/panic")).await;
+        let object = read(&store, &id("/panic")).await;
         assert_eq!(codings(&object), [Coding::Identity]);
-        check_forms(&store, &key("/d"), &head(), &text(1000, 0)).await;
+        check_forms(&store, &id("/d"), &head(), &text(1000, 0)).await;
         assert_eq!(tmp_files(dir.path()), 0);
 
         assert_eq!(
@@ -1379,23 +1406,23 @@ mod tests {
 
     /// Stores an object of a type that forebay compresses, whose origin's form
     /// has this coding and these bytes.
-    async fn put_coded(store: &Store, key: &Key, coding: Coding, body: &[u8]) {
+    async fn put_coded(store: &Store, id: &ObjectId, coding: Coding, body: &[u8]) {
         let head = in_coding(coding, head());
-        put(store, key, head, Bytes::copy_from_slice(body)).await;
+        put(store, id, head, Bytes::copy_from_slice(body)).await;
     }
 
-    /// Adds a form with these bytes to the object with this key.
-    async fn add_form(store: &Store, key: &Key, coding: Coding, body: &[u8]) {
-        let number = read(store, key).await.body_number().unwrap();
+    /// Adds a form with these bytes to an object.
+    async fn add_form(store: &Store, id: &ObjectId, coding: Coding, body: &[u8]) {
+        let number = read(store, id).await.body_number().unwrap();
         let mut form = store.write_form(coding).await.unwrap();
         form.write(Bytes::copy_from_slice(body)).await.unwrap();
-        let added = store.add_form(&id(key), number, form, NOW, |_| true).await;
+        let added = store.add_form(id, number, form, NOW, |_| true).await;
         assert_eq!(added.unwrap(), Addition::Added);
     }
 
     /// The bytes of the form with this coding.
-    async fn form_of(store: &Store, key: &Key, coding: Coding) -> Vec<u8> {
-        let object = read(store, key).await;
+    async fn form_of(store: &Store, id: &ObjectId, coding: Coding) -> Vec<u8> {
+        let object = read(store, id).await;
         body(object.of_form(coding).unwrap()).await
     }
 
@@ -1427,25 +1454,25 @@ mod tests {
             let (store, _) = open(&dir);
             let text = text(100_000, 0);
             let coded = encode(coding, &text);
-            put_coded(&store, &key("/"), coding, &coded).await;
+            put_coded(&store, &id("/"), coding, &coded).await;
             let forms = start(&store, Vec::new());
-            add(&forms.queue(), &store, &key("/")).await;
+            add(&forms.queue(), &store, &id("/")).await;
             if coding == Coding::Gzip {
                 // It asks for the one part of the gzip body, for its end, and for
                 // the two parts of the identity form.
                 let release = forms.queue().hold_job_after(3).await;
-                let object = read(&store, &key("/")).await;
+                let object = read(&store, &id("/")).await;
                 assert_eq!(codings(&object), [Coding::Gzip, Coding::Identity]);
                 drop(release);
             }
             in_time(forms.queue().is_done()).await;
-            let object = read(&store, &key("/")).await;
+            let object = read(&store, &id("/")).await;
             assert_eq!(*object.head(), in_coding(coding, head()));
             assert_eq!(codings(&object), expected);
-            assert!(form_of(&store, &key("/"), Coding::Identity).await == text);
-            let brotli = form_of(&store, &key("/"), Coding::Brotli).await;
+            assert!(form_of(&store, &id("/"), Coding::Identity).await == text);
+            let brotli = form_of(&store, &id("/"), Coding::Brotli).await;
             if coding == Coding::Gzip {
-                assert!(form_of(&store, &key("/"), Coding::Gzip).await == coded);
+                assert!(form_of(&store, &id("/"), Coding::Gzip).await == coded);
                 assert_eq!(brotli[0] & 0xf, 0xb, "the window has not 22 bits");
                 let mut decoded = Vec::new();
                 let mut decoder = brotli::Decompressor::new(&brotli[..], 4096);
@@ -1481,15 +1508,15 @@ mod tests {
             ] {
                 let coded = encode(coding, &text(length, 0));
                 let head = in_coding(coding, head);
-                put(&store, &key(path), head, coded.clone().into()).await;
-                add(&forms.queue(), &store, &key(path)).await;
+                put(&store, &id(path), head, coded.clone().into()).await;
+                add(&forms.queue(), &store, &id(path)).await;
                 assert_eq!(!forms.queue().waiting().is_empty(), is_made, "{path}");
                 in_time(forms.queue().is_done()).await;
-                assert!(form_of(&store, &key(path), coding).await == coded);
-                let object = read(&store, &key(path)).await;
+                assert!(form_of(&store, &id(path), coding).await == coded);
+                let object = read(&store, &id(path)).await;
                 if is_made {
                     assert_eq!(codings(&object), [coding, Coding::Identity], "{path}");
-                    let identity = form_of(&store, &key(path), Coding::Identity).await;
+                    let identity = form_of(&store, &id(path), Coding::Identity).await;
                     assert!(identity == text(length, 0), "{path}");
                 } else {
                     assert_eq!(codings(&object), [coding], "{path}");
@@ -1545,12 +1572,12 @@ mod tests {
         ] {
             let mut head = in_coding(coding, head_with(CONTENT_TYPE, "image/png"));
             head.headers.remove(ETAG);
-            put(&store, &key(path), head, coded.into()).await;
-            add(&forms.queue(), &store, &key(path)).await;
+            put(&store, &id(path), head, coded.into()).await;
+            add(&forms.queue(), &store, &id(path)).await;
             in_time(forms.queue().is_done()).await;
-            let object = read(&store, &key(path)).await;
+            let object = read(&store, &id(path)).await;
             assert_eq!(codings(&object), [coding, Coding::Identity], "{path}");
-            let identity = form_of(&store, &key(path), Coding::Identity).await;
+            let identity = form_of(&store, &id(path), Coding::Identity).await;
             assert!(identity == expected, "{path} is decoded to another body");
         }
     }
@@ -1663,10 +1690,10 @@ mod tests {
         let (store, _) = open(&dir);
         let forms = start(&store, Vec::new());
         for (path, coding, body, why) in bodies {
-            put_coded(&store, &key(path), coding, &body).await;
+            put_coded(&store, &id(path), coding, &body).await;
             let before = log.lines().len();
             for _ in 0..2 {
-                add(&forms.queue(), &store, &key(path)).await;
+                add(&forms.queue(), &store, &id(path)).await;
                 in_time(forms.queue().is_done()).await;
             }
             let lines = log.lines().split_off(before);
@@ -1678,8 +1705,8 @@ mod tests {
             } else {
                 assert_eq!(lines, [expected]);
             }
-            assert_eq!(codings(&read(&store, &key(path)).await), [coding], "{path}");
-            assert!(form_of(&store, &key(path), coding).await == body, "{path}");
+            assert_eq!(codings(&read(&store, &id(path)).await), [coding], "{path}");
+            assert!(form_of(&store, &id(path), coding).await == body, "{path}");
             tmp_is_empty(&dir).await;
         }
     }
@@ -1705,13 +1732,13 @@ mod tests {
         let (log, _logged) = log();
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
-        put_coded(&store, &key("/24"), Coding::Brotli, &coded(24, false)).await;
-        put_coded(&store, &key("/25"), Coding::Brotli, &coded(25, true)).await;
-        let forms = start(&store, vec![key("/24"), key("/25")]);
+        put_coded(&store, &id("/24"), Coding::Brotli, &coded(24, false)).await;
+        put_coded(&store, &id("/25"), Coding::Brotli, &coded(25, true)).await;
+        let forms = start(&store, vec![id("/24"), id("/25")]);
         in_time(forms.queue().is_done()).await;
-        let object = read(&store, &key("/24")).await;
+        let object = read(&store, &id("/24")).await;
         assert_eq!(codings(&object), [Coding::Brotli, Coding::Identity]);
-        let object = read(&store, &key("/25")).await;
+        let object = read(&store, &id("/25")).await;
         assert_eq!(codings(&object), [Coding::Brotli]);
         let why = "its Brotli body cannot be decoded: it is damaged";
         assert_eq!(log.lines()[0], cannot_make("/25", why));
@@ -1729,13 +1756,13 @@ mod tests {
                 let before = log.lines().len();
                 for (path, length) in [("/most", most), ("/more", most + 1)] {
                     let coded = encode(coding, &text(length, 0));
-                    put_coded(&store, &key(path), coding, &coded).await;
-                    add(&forms.queue(), &store, &key(path)).await;
+                    put_coded(&store, &id(path), coding, &coded).await;
+                    add(&forms.queue(), &store, &id(path)).await;
                     in_time(forms.queue().is_done()).await;
                 }
-                let identity = form_of(&store, &key("/most"), Coding::Identity).await;
+                let identity = form_of(&store, &id("/most"), Coding::Identity).await;
                 assert!(identity == text(most, 0));
-                let more = read(&store, &key("/more")).await;
+                let more = read(&store, &id("/more")).await;
                 assert_eq!(codings(&more), [coding]);
                 let name = if coding == Coding::Gzip {
                     "gzip"
@@ -1823,13 +1850,13 @@ mod tests {
 
             let dir = TempDir::new().unwrap();
             let (store, _) = open_sized(&dir, 10 * most);
-            put_coded(&store, &key("/"), coding, &body).await;
+            put_coded(&store, &id("/"), coding, &body).await;
             let before = log.lines().len();
             let forms = start(&store, Vec::new());
-            add(&forms.queue(), &store, &key("/")).await;
+            add(&forms.queue(), &store, &id("/")).await;
             in_time(forms.queue().is_done()).await;
             assert_eq!(log.lines()[before..], [cannot_make("/", &why)]);
-            assert_eq!(codings(&read(&store, &key("/")).await), [coding]);
+            assert_eq!(codings(&read(&store, &id("/")).await), [coding]);
             tmp_is_empty(&dir).await;
         }
     }
@@ -1866,16 +1893,16 @@ mod tests {
         };
         for coding in CODINGS {
             for head in [head(), moved.clone()] {
-                put(&store, &key("/"), in_coding(coding, head), Bytes::new()).await;
-                add(&forms.queue(), &store, &key("/")).await;
+                put(&store, &id("/"), in_coding(coding, head), Bytes::new()).await;
+                add(&forms.queue(), &store, &id("/")).await;
                 in_time(forms.queue().is_done()).await;
                 let empty = |coding| Form {
                     coding,
                     length: Some(0),
                 };
-                let object = read(&store, &key("/")).await;
+                let object = read(&store, &id("/")).await;
                 assert_eq!(object.forms(), [coding, Coding::Identity].map(empty));
-                assert_eq!(form_of(&store, &key("/"), Coding::Identity).await, b"");
+                assert_eq!(form_of(&store, &id("/"), Coding::Identity).await, b"");
             }
         }
         assert_eq!(log.lines(), [""; 0]);
@@ -1894,41 +1921,41 @@ mod tests {
         let bad = &gzip(b"body")[..5];
         let line = |path| cannot_make(path, why);
 
-        put_coded(&store, &key("/a"), Coding::Gzip, bad).await;
-        add(&queue, &store, &key("/a")).await;
-        assert_eq!(queue.waiting(), [key("/a")]);
+        put_coded(&store, &id("/a"), Coding::Gzip, bad).await;
+        add(&queue, &store, &id("/a")).await;
+        assert_eq!(queue.waiting(), [id("/a")]);
         in_time(queue.is_done()).await;
         let mut expected = vec![line("/a")];
         assert_eq!(log.lines(), expected);
-        add(&queue, &store, &key("/a")).await;
+        add(&queue, &store, &id("/a")).await;
         assert_eq!(queue.waiting(), [], "it is known when it is added");
 
         // The reader of a fetch does not know the number of the body.
         let head = in_coding(Coding::Gzip, head_with(ETAG, "\"b\""));
-        let refreshed = refresh(&store, &key("/a"), head).await;
-        queue.add(&key("/a"), &refreshed);
-        assert_eq!(queue.waiting(), [key("/a")]);
+        let refreshed = refresh(&store, &id("/a"), head).await;
+        queue.add(&id("/a"), &refreshed);
+        assert_eq!(queue.waiting(), [id("/a")]);
         in_time(queue.is_done()).await;
-        add(&queue, &store, &key("/a")).await;
+        add(&queue, &store, &id("/a")).await;
         assert_eq!(queue.waiting(), []);
         assert_eq!(log.lines(), expected, "it was tried after a 304");
 
         // The same bytes in a new response.
-        put_coded(&store, &key("/a"), Coding::Gzip, bad).await;
-        add(&queue, &store, &key("/a")).await;
+        put_coded(&store, &id("/a"), Coding::Gzip, bad).await;
+        add(&queue, &store, &id("/a")).await;
         in_time(queue.is_done()).await;
         expected.push(line("/a"));
         assert_eq!(log.lines(), expected);
 
         // Two others, and it is the one that is forgotten.
         for path in ["/b", "/c"] {
-            put_coded(&store, &key(path), Coding::Gzip, bad).await;
-            add(&queue, &store, &key(path)).await;
+            put_coded(&store, &id(path), Coding::Gzip, bad).await;
+            add(&queue, &store, &id(path)).await;
             expected.push(line(path));
         }
         in_time(queue.is_done()).await;
         for path in ["/b", "/c", "/a"] {
-            add(&queue, &store, &key(path)).await;
+            add(&queue, &store, &id(path)).await;
         }
         in_time(queue.is_done()).await;
         expected.push(line("/a"));
@@ -1942,28 +1969,28 @@ mod tests {
         let (log, _logged) = log();
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
-        put_coded(&store, &key("/"), Coding::Gzip, &gzip(b"body")).await;
+        put_coded(&store, &id("/"), Coding::Gzip, &gzip(b"body")).await;
         let (tmp, gone) = (dir.path().join("tmp"), dir.path().join("gone"));
         fs::rename(&tmp, &gone).unwrap();
         let forms = start(&store, Vec::new());
-        add(&forms.queue(), &store, &key("/")).await;
+        add(&forms.queue(), &store, &id("/")).await;
         in_time(forms.queue().is_done()).await;
         fs::rename(&gone, &tmp).unwrap();
         let why = "No such file or directory (os error 2)";
         assert_eq!(log.lines(), [cannot_make("/", why)]);
-        add(&forms.queue(), &store, &key("/")).await;
+        add(&forms.queue(), &store, &id("/")).await;
         in_time(forms.queue().is_done()).await;
-        assert_eq!(form_of(&store, &key("/"), Coding::Identity).await, b"body");
+        assert_eq!(form_of(&store, &id("/"), Coding::Identity).await, b"body");
     }
 
     #[tokio::test]
     async fn an_identity_form_goes_before_a_brotli_form_and_what_is_brought_before_the_rest() {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
-        put_coded(&store, &key("/gz"), Coding::Gzip, &gzip(&text(1000, 0))).await;
-        put(&store, &key("/css"), head(), text(1000, 0)).await;
-        let coded = read(&store, &key("/gz")).await;
-        let identity = read(&store, &key("/css")).await;
+        put_coded(&store, &id("/gz"), Coding::Gzip, &gzip(&text(1000, 0))).await;
+        put(&store, &id("/css"), head(), text(1000, 0)).await;
+        let coded = read(&store, &id("/gz")).await;
+        let identity = read(&store, &id("/css")).await;
         let found = [
             ("/1", Coding::Brotli),
             ("/2", Coding::Identity),
@@ -1971,37 +1998,37 @@ mod tests {
             ("/4", Coding::Identity),
             ("/5", Coding::Brotli),
         ];
-        let found = found.map(|(path, next)| (key(path), next));
+        let found = found.map(|(path, next)| (id(path), next));
         let forms = start_with(&store, found.to_vec());
         let queue = forms.queue();
         // The job does not run before this waits for something.
-        queue.add(&key("/6"), &identity);
-        queue.add(&key("/7"), &coded);
-        queue.add(&key("/8"), &identity);
-        queue.add(&key("/9"), &coded);
+        queue.add(&id("/6"), &identity);
+        queue.add(&id("/7"), &coded);
+        queue.add(&id("/8"), &identity);
+        queue.add(&id("/9"), &coded);
         let expected = ["/7", "/9", "/2", "/4", "/6", "/8", "/1", "/3", "/5"];
-        assert_eq!(queue.waiting(), expected.map(key));
+        assert_eq!(queue.waiting(), expected.map(id));
         // Each stays where it is, or moves up.
-        queue.add(&key("/7"), &coded);
-        queue.add(&key("/7"), &identity);
-        queue.add(&key("/4"), &coded);
-        queue.add(&key("/5"), &identity);
-        queue.add(&key("/6"), &coded);
+        queue.add(&id("/7"), &coded);
+        queue.add(&id("/7"), &identity);
+        queue.add(&id("/4"), &coded);
+        queue.add(&id("/5"), &identity);
+        queue.add(&id("/6"), &coded);
         let expected = ["/7", "/9", "/4", "/6", "/2", "/8", "/5", "/1", "/3"];
-        assert_eq!(queue.waiting(), expected.map(key));
+        assert_eq!(queue.waiting(), expected.map(id));
 
         let waiting = queue.lock();
         assert_eq!(waiting.places.len(), 9);
-        for (key, place) in &waiting.places {
+        for (id, place) in &waiting.places {
             assert!(
-                Arc::ptr_eq(key, &waiting.keys[place]),
-                "{key:?} is held twice"
+                Arc::ptr_eq(id, &waiting.objects[place]),
+                "{id:?} is held twice"
             );
-            assert_eq!(Arc::strong_count(key), 2);
+            assert_eq!(Arc::strong_count(id), 2);
         }
         drop(waiting);
-        let taken: Vec<_> = iter::from_fn(|| queue.take()).map(|(_, key)| key).collect();
-        assert_eq!(taken, expected.map(key).map(Arc::new));
+        let taken: Vec<_> = iter::from_fn(|| queue.take()).map(|(_, id)| id).collect();
+        assert_eq!(taken, expected.map(id).map(Arc::new));
         assert_eq!(queue.lock().places.len(), 0);
     }
 
@@ -2009,12 +2036,12 @@ mod tests {
     fn a_key_that_is_put_back_as_found_stays_among_those_that_were_brought_meanwhile() {
         let queue = Queue::default();
         for path in ["/a", "/b"] {
-            queue.lock().add(&key(path), Group::Identity, Side::Brought);
+            queue.lock().add(&id(path), Group::Identity, Side::Brought);
         }
         // The job made the identity form of `/a`, which a start had found, and
         // a request brought the object before that was done.
-        queue.lock().add(&key("/a"), Group::Brotli, Side::Found);
-        assert_eq!(queue.waiting(), ["/a", "/b"].map(key));
+        queue.lock().add(&id("/a"), Group::Brotli, Side::Found);
+        assert_eq!(queue.waiting(), ["/a", "/b"].map(id));
     }
 
     #[tokio::test]
@@ -2026,20 +2053,20 @@ mod tests {
             let dir = TempDir::new().unwrap();
             let (store, _) = open(&dir);
             for path in ["/brought", "/found"] {
-                put(&store, &key(path), head(), text(1000, 0)).await;
+                put(&store, &id(path), head(), text(1000, 0)).await;
             }
-            put_coded(&store, &key("/"), Coding::Gzip, &gzip(&text(1000, 0))).await;
-            let mut found = vec![(key("/found"), Coding::Brotli)];
+            put_coded(&store, &id("/"), Coding::Gzip, &gzip(&text(1000, 0))).await;
+            let mut found = vec![(id("/found"), Coding::Brotli)];
             if is_found {
-                found.push((key("/"), Coding::Identity));
+                found.push((id("/"), Coding::Identity));
             }
-            let brought = read(&store, &key("/brought")).await;
-            let object = read(&store, &key("/")).await;
+            let brought = read(&store, &id("/brought")).await;
+            let object = read(&store, &id("/")).await;
             let forms = start_with(&store, found);
             let queue = forms.queue();
-            queue.add(&key("/brought"), &brought);
+            queue.add(&id("/brought"), &brought);
             if !is_found {
-                queue.add(&key("/"), &object);
+                queue.add(&id("/"), &object);
             }
             // The gzip body and its end, and the first part of the next object.
             let release = queue.hold_job_after(3).await;
@@ -2047,14 +2074,14 @@ mod tests {
                 queue.waiting(),
                 expected[1..]
                     .iter()
-                    .map(|path| key(path))
+                    .map(|path| id(path))
                     .collect::<Vec<_>>()
             );
-            let object = read(&store, &key("/")).await;
+            let object = read(&store, &id("/")).await;
             assert_eq!(codings(&object), [Coding::Gzip, Coding::Identity]);
             drop(release);
             in_time(queue.is_done()).await;
-            let object = read(&store, &key("/")).await;
+            let object = read(&store, &id("/")).await;
             assert_eq!(object.forms().len(), 3);
         }
     }
@@ -2064,14 +2091,14 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
         for path in ["/first", "/css"] {
-            put(&store, &key(path), head(), text(1000, 0)).await;
+            put(&store, &id(path), head(), text(1000, 0)).await;
         }
-        put_coded(&store, &key("/gz"), Coding::Gzip, &gzip(&text(1000, 0))).await;
+        put_coded(&store, &id("/gz"), Coding::Gzip, &gzip(&text(1000, 0))).await;
         let forms = start(&store, Vec::new());
         let queue = forms.queue();
-        add(&queue, &store, &key("/first")).await;
+        add(&queue, &store, &id("/first")).await;
         let release = queue.hold_job().await;
-        add(&queue, &store, &key("/css")).await;
+        add(&queue, &store, &id("/css")).await;
         let mut accepts_gzip = HeaderMap::new();
         accepts_gzip.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
         for (request, waiting) in [
@@ -2079,24 +2106,20 @@ mod tests {
             (HeaderMap::new(), &["/gz", "/css"]),
             (HeaderMap::new(), &["/gz", "/css"]),
         ] {
-            let object = read(&store, &key("/gz")).await;
-            let answering = Answering::of(object, &key("/gz"), &request, &queue);
+            let object = read(&store, &id("/gz")).await;
+            let answering = Answering::of(object, &id("/gz"), &request, &queue);
             assert_eq!(answering.is_some(), waiting == ["/css"]);
-            let waiting: Vec<_> = waiting.iter().map(|path| key(path)).collect();
+            let waiting: Vec<_> = waiting.iter().map(|path| id(path)).collect();
             assert_eq!(queue.waiting(), waiting);
         }
         drop(release);
         // The gzip body and its end, and then the job asks for the next body.
         let release = queue.hold_job_after(2).await;
-        let object = read(&store, &key("/gz")).await;
+        let object = read(&store, &id("/gz")).await;
         assert_eq!(codings(&object), [Coding::Gzip, Coding::Identity]);
-        let object = read(&store, &key("/css")).await;
+        let object = read(&store, &id("/css")).await;
         assert_eq!(codings(&object), [Coding::Identity]);
-        assert_eq!(
-            queue.waiting(),
-            [key("/gz")],
-            "it waits for its Brotli form"
-        );
+        assert_eq!(queue.waiting(), [id("/gz")], "it waits for its Brotli form");
         drop(release);
         in_time(queue.is_done()).await;
     }
@@ -2106,27 +2129,23 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
         let (gz, css) = (gzip(&text(1000, 0)), text(1000, 0));
-        put_coded(&store, &key("/gz"), Coding::Gzip, &gz).await;
-        put_coded(&store, &key("/next"), Coding::Gzip, &gz).await;
-        put(&store, &key("/css"), head(), css).await;
+        put_coded(&store, &id("/gz"), Coding::Gzip, &gz).await;
+        put_coded(&store, &id("/next"), Coding::Gzip, &gz).await;
+        put(&store, &id("/css"), head(), css).await;
         let found = [
-            (key("/css"), Coding::Identity),
-            (key("/next"), Coding::Identity),
-            (key("/gz"), Coding::Brotli),
+            (id("/css"), Coding::Identity),
+            (id("/next"), Coding::Identity),
+            (id("/gz"), Coding::Brotli),
         ];
         let forms = start_with(&store, found.to_vec());
         let queue = forms.queue();
         let release = queue.hold_job().await;
         // It is `/next` that is decoded.
-        assert_eq!(queue.waiting(), ["/gz", "/css"].map(key));
+        assert_eq!(queue.waiting(), ["/gz", "/css"].map(id));
         drop(release);
         in_time(queue.is_done()).await;
         for (path, count) in [("/css", 2), ("/next", 3), ("/gz", 3)] {
-            assert_eq!(
-                read(&store, &key(path)).await.forms().len(),
-                count,
-                "{path}"
-            );
+            assert_eq!(read(&store, &id(path)).await.forms().len(), count, "{path}");
         }
     }
 
@@ -2151,13 +2170,13 @@ mod tests {
         async fn happen(self, store: &Store) {
             match self {
                 Self::NotModified | Self::NoTransform => {
-                    refresh(store, &key("/"), self.head()).await;
+                    refresh(store, &id("/"), self.head()).await;
                 }
                 Self::Response => {
                     let new = gzip(&text(2000, 5000)).into();
-                    put(store, &key("/"), self.head(), new).await;
+                    put(store, &id("/"), self.head(), new).await;
                 }
-                Self::Purge => store.remove(&id(&key("/"))).await.unwrap(),
+                Self::Purge => store.remove(&id("/")).await.unwrap(),
             }
         }
     }
@@ -2176,9 +2195,9 @@ mod tests {
                 let dir = TempDir::new().unwrap();
                 let (store, _) = open(&dir);
                 let old = text(100_000, 0);
-                put_coded(&store, &key("/"), Coding::Gzip, &gzip(&old)).await;
+                put_coded(&store, &id("/"), Coding::Gzip, &gzip(&old)).await;
                 let forms = start(&store, Vec::new());
-                add(&forms.queue(), &store, &key("/")).await;
+                add(&forms.queue(), &store, &id("/")).await;
                 if is_added {
                     let (runtime, own) = (Handle::current(), store.clone());
                     let mut event = Some(event);
@@ -2196,7 +2215,7 @@ mod tests {
                 in_time(forms.queue().is_done()).await;
                 tmp_is_empty(&dir).await;
                 store.before_addition(|| ());
-                let Some(object) = store.read(&id(&key("/"))).await.unwrap() else {
+                let Some(object) = store.read(&id("/")).await.unwrap() else {
                     assert_eq!(event, Event::Purge, "{name}");
                     assert_eq!(object_files(dir.path()), BTreeMap::new(), "{name}");
                     continue;
@@ -2206,18 +2225,18 @@ mod tests {
                 if event == Event::NotModified {
                     let all = [Coding::Gzip, Coding::Identity, Coding::Brotli];
                     assert_eq!(codings(&object), all, "{name}");
-                    let identity = form_of(&store, &key("/"), Coding::Identity).await;
+                    let identity = form_of(&store, &id("/"), Coding::Identity).await;
                     assert!(identity == old, "{name}");
                     continue;
                 }
                 assert_eq!(codings(&object), [Coding::Gzip], "{name}");
-                add(&forms.queue(), &store, &key("/")).await;
+                add(&forms.queue(), &store, &id("/")).await;
                 in_time(forms.queue().is_done()).await;
-                let object = read(&store, &key("/")).await;
+                let object = read(&store, &id("/")).await;
                 if event == Event::NoTransform {
                     assert_eq!(codings(&object), [Coding::Gzip], "{name}");
                 } else {
-                    let identity = form_of(&store, &key("/"), Coding::Identity).await;
+                    let identity = form_of(&store, &id("/"), Coding::Identity).await;
                     assert!(identity == text(2000, 5000), "{name}");
                 }
             }
@@ -2231,27 +2250,27 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
         let text = text(100_000, 0);
-        put_coded(&store, &key("/"), Coding::Gzip, &gzip(&text)).await;
+        put_coded(&store, &id("/"), Coding::Gzip, &gzip(&text)).await;
         // The fetch reads the object before the job adds the identity form.
-        let old = read(&store, &key("/")).await;
-        add_form(&store, &key("/"), Coding::Identity, &text).await;
+        let old = read(&store, &id("/")).await;
+        add_form(&store, &id("/"), Coding::Identity, &text).await;
         let forms = start(&store, Vec::new());
         let queue = forms.queue();
-        add(&queue, &store, &key("/")).await;
+        add(&queue, &store, &id("/")).await;
         let release = queue.hold_job().await;
         let head = in_coding(Coding::Gzip, head_with(ETAG, "\"b\""));
-        let refreshed = refresh_from(&store, &key("/"), head, &old).await;
+        let refreshed = refresh_from(&store, &id("/"), head, &old).await;
         drop(release);
         in_time(queue.is_done()).await;
-        let object = read(&store, &key("/")).await;
+        let object = read(&store, &id("/")).await;
         assert_eq!(codings(&object), [Coding::Gzip]);
         assert_eq!(tmp_files(dir.path()), 0);
         assert_eq!(log.lines(), [""; 0], "it is no failure");
 
         // The 304 queues the object.
-        queue.add(&key("/"), &refreshed);
+        queue.add(&id("/"), &refreshed);
         in_time(queue.is_done()).await;
-        let object = read(&store, &key("/")).await;
+        let object = read(&store, &id("/")).await;
         let all = [Coding::Gzip, Coding::Identity, Coding::Brotli];
         assert_eq!(codings(&object), all);
     }
@@ -2260,9 +2279,9 @@ mod tests {
     async fn a_stop_abandons_an_identity_form() {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
-        put_coded(&store, &key("/"), Coding::Gzip, &gzip(&noise(300_000))).await;
+        put_coded(&store, &id("/"), Coding::Gzip, &gzip(&noise(300_000))).await;
         let before = object_files(dir.path());
-        let mut forms = start(&store, vec![key("/")]);
+        let mut forms = start(&store, vec![id("/")]);
         let release = forms.queue().hold_job().await;
         forms.stop();
         in_time(store.close()).await;
@@ -2270,7 +2289,7 @@ mod tests {
         let ended = in_time(&mut forms.job).await;
         assert!(ended.unwrap_err().is_cancelled());
         assert!(release.is_closed(), "the job goes on");
-        assert_eq!(open(&dir).1, [(key("/"), Coding::Identity)]);
+        assert_eq!(open(&dir).1, [(id("/"), Coding::Identity)]);
         assert_eq!(object_files(dir.path()), before);
     }
 
@@ -2290,31 +2309,31 @@ mod tests {
         let (store, _) = open(&dir);
         let text = text(1000, 0);
         for (path, codings, _) in sequences {
-            put_coded(&store, &key(path), codings[0], &encode(codings[0], &text)).await;
+            put_coded(&store, &id(path), codings[0], &encode(codings[0], &text)).await;
             for &coding in &codings[1..] {
-                add_form(&store, &key(path), coding, &encode(coding, &text)).await;
+                add_form(&store, &id(path), coding, &encode(coding, &text)).await;
             }
         }
         store.close().await;
         let (store, mut found) = open(&dir);
-        found.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        found.sort_by(|(a, _), (b, _)| a.key.as_str().cmp(b.key.as_str()));
         let mut expected: Vec<_> = sequences
             .iter()
-            .filter_map(|(path, _, next)| Some((key(path), (*next)?)))
+            .filter_map(|(path, _, next)| Some((id(path), (*next)?)))
             .collect();
-        expected.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        expected.sort_by(|(a, _), (b, _)| a.key.as_str().cmp(b.key.as_str()));
         assert_eq!(found, expected);
 
         let (log, _logged) = log();
         let forms = start_with(&store, found);
-        let queued = ["/b", "/g", "/gi", "/i"].map(key);
+        let queued = ["/b", "/g", "/gi", "/i"].map(id);
         assert_eq!(forms.queue().waiting(), queued);
         in_time(forms.queue().is_done()).await;
         for (path, codings, _) in sequences {
             let count = if codings[0] == Gzip { 3 } else { 2 };
-            let object = read(&store, &key(path)).await;
+            let object = read(&store, &id(path)).await;
             assert_eq!(object.forms().len(), count, "{path}");
-            assert!(form_of(&store, &key(path), Identity).await == text);
+            assert!(form_of(&store, &id(path), Identity).await == text);
         }
         assert_eq!(
             log.lines(),
@@ -2335,21 +2354,21 @@ mod tests {
             // Five whole parts come first.
             let whole = encode(coding, &noise(400_000));
             let body = [&whole[..5 * (64 << 10)], PANIC].concat();
-            put_coded(&store, &key(path), coding, &body).await;
+            put_coded(&store, &id(path), coding, &body).await;
             let before = log.lines().len();
             for _ in 0..2 {
-                add(&forms.queue(), &store, &key(path)).await;
+                add(&forms.queue(), &store, &id(path)).await;
                 in_time(forms.queue().is_done()).await;
             }
             let why = "the thread that decodes is gone";
             assert_eq!(log.lines()[before..], [cannot_make(path, why)]);
-            assert_eq!(codings(&read(&store, &key(path)).await), [coding]);
+            assert_eq!(codings(&read(&store, &id(path)).await), [coding]);
             tmp_is_empty(&dir).await;
         }
-        put_coded(&store, &key("/"), Coding::Gzip, &gzip(b"body")).await;
-        add(&forms.queue(), &store, &key("/")).await;
+        put_coded(&store, &id("/"), Coding::Gzip, &gzip(b"body")).await;
+        add(&forms.queue(), &store, &id("/")).await;
         in_time(forms.queue().is_done()).await;
-        assert_eq!(form_of(&store, &key("/"), Coding::Identity).await, b"body");
+        assert_eq!(form_of(&store, &id("/"), Coding::Identity).await, b"body");
     }
 
     /// What is logged on this thread, until the second of the two is dropped.
