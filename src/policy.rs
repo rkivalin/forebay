@@ -447,13 +447,16 @@ pub enum LookedUpPass {
 
 /// Says what a request that was looked up asks the upstream for when it is
 /// passed. A GET with a `Range` counts its bytes in the identity form. Where it
-/// may hold bytes of another form, a date in its `If-Range` does not tell them
-/// apart, and it gets the whole.
+/// may hold bytes of another form, nothing but one strong tag in its `If-Range`
+/// tells them apart, and it gets the whole with anything else there. What cannot
+/// be read here may still be a date to the origin.
 pub fn decide_looked_up_pass(method: &Method, headers: &HeaderMap) -> LookedUpPass {
     if method != Method::GET || !headers.contains_key(header::RANGE) {
         return LookedUpPass::AsItCame;
     }
-    if accepts_some_coding(headers) && http_date(headers, header::IF_RANGE).is_some() {
+    let is_of_any_form = headers.contains_key(header::IF_RANGE)
+        && !only_line(headers, header::IF_RANGE).is_some_and(is_strong_tag);
+    if is_of_any_form && accepts_some_coding(headers) {
         return LookedUpPass::Whole;
     }
     LookedUpPass::PartOfIdentity
@@ -3012,6 +3015,7 @@ mod tests {
         let range = "range: bytes=0-4";
         let (brotli, identity) = ("accept-encoding: br", "accept-encoding: identity");
         let date = "if-range: Tue, 14 Nov 2023 22:13:20 GMT";
+        let tag = "if-range: \"a\"";
         let cases: &[(&[&str], LookedUpPass)] = &[
             (&[], AsItCame),
             (&[brotli], AsItCame),
@@ -3026,12 +3030,30 @@ mod tests {
                 &[range, brotli, "if-range: Tuesday, 14-Nov-23 22:13:20 GMT"],
                 Whole,
             ),
+            // Dates that cannot be read.
+            (
+                &[range, brotli, "if-range: Wed, 1 Nov 2023 22:13:20 GMT"],
+                Whole,
+            ),
+            (
+                &[range, brotli, "if-range: Tue, 14 Nov 2023 22:13:20 UTC"],
+                Whole,
+            ),
+            (&[range, brotli, tag], PartOfIdentity),
+            (&[range, brotli, "if-range: W/\"a\""], Whole),
+            (&[range, brotli, "if-range: a"], Whole),
+            (&[range, brotli, "if-range: \"a\", \"b\""], Whole),
+            (&[range, brotli, "if-range:"], Whole),
+            (&[range, brotli, tag, tag], Whole),
+            (&[range, brotli, tag, date], Whole),
+            (&[range, brotli, date, tag], Whole),
             (&[range, date], PartOfIdentity),
             (&[range, identity, date], PartOfIdentity),
             (&[range, "accept-encoding: br;q=0", date], PartOfIdentity),
-            (&[range, brotli, "if-range: \"a\""], PartOfIdentity),
-            (&[range, brotli, "if-range: W/\"a\""], PartOfIdentity),
-            (&[range, brotli, "if-range:"], PartOfIdentity),
+            (&[range, tag], PartOfIdentity),
+            (&[range, "if-range: W/\"a\""], PartOfIdentity),
+            (&[range, "if-range:"], PartOfIdentity),
+            (&[range, identity, tag, date], PartOfIdentity),
         ];
         for &(lines, expected) in cases {
             let found = decide_looked_up_pass(&Method::GET, &headers(lines));

@@ -365,9 +365,10 @@ what the fetch gives (§7).
 A GET that was looked up and is passed with a `Range` asks the upstream
 for `Accept-Encoding: identity`, as a fetch that it starts does (§6): the
 client counts its bytes in the identity form. Where it accepts a coding
-and its `If-Range` is a date, which does not hold then (above), it is
-passed without its `Range` and its `If-Range`, as it came otherwise, and
-gets the whole. Any other pass sends a `Range` on as it came.
+and its `If-Range` is anything but a strong tag, it is passed without its
+`Range` and its `If-Range`, as it came otherwise, and gets the whole: a
+date does not hold then (above), and one that forebay cannot read may
+still be one for the origin. Any other pass sends a `Range` on as it came.
 
 A GET with a `Range` and an `If-Match` or an `If-Unmodified-Since` is
 passed. With them a client asks whether the part that it has is still a
