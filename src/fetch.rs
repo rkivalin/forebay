@@ -535,11 +535,12 @@ impl Fetcher {
         }
     }
 
-    /// Stores an object again, in every form that it has, with new times and
-    /// with the headers of a 304 laid over its own, unless the fetch is cut off.
-    /// Its head says how long the body is while that is still copied. When a
-    /// form cannot be read, it is removed. When it cannot be stored for another reason, the
-    /// store stays as it was.
+    /// Stores an object again, with new times and with the headers of a 304 laid
+    /// over its own, unless the fetch is cut off. It has every form that it had,
+    /// or the first alone when it is one now that forebay does not compress. Its
+    /// head says how long the body is while that is still copied. When one of
+    /// its forms cannot be read, the object is removed. When it cannot be stored
+    /// for another reason, the store stays as it was.
     async fn refresh(
         &self,
         place: Place,
@@ -559,7 +560,11 @@ impl Fetcher {
             status: object.head().status,
             headers,
         };
-        let mut bodies = object.of_every_form();
+        let mut bodies = if policy::compresses(head.status, &head.headers) {
+            object.of_every_form()
+        } else {
+            object
+        };
         let written = self.store.write_again(&place.key, head, &bodies).await;
         let mut writer = match written {
             Ok(writer) => writer,
@@ -1528,29 +1533,50 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_304_keeps_every_form() {
+    fn header_map(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let pairs = pairs.iter().map(|&(name, value)| {
+            let name = HeaderName::from_static(name);
+            (name, HeaderValue::from_static(value))
+        });
+        pairs.collect()
+    }
+
+    /// Adds a Brotli form to the object with this key.
+    async fn add_brotli(store: &Store, key: &Key, now: SystemTime) {
+        let object = store.read(key).await.unwrap().unwrap();
+        let body = object.body_number().unwrap();
+        let mut form = store.write_form(Coding::Brotli).await.unwrap();
+        form.write("brotli".into()).await.unwrap();
+        let added = store.add_form(key, body, form, now, |_| true).await;
+        assert_eq!(added.unwrap(), Addition::Added);
+    }
+
+    /// Has a 304 with these headers refresh an HTML page that has two forms.
+    /// Gives the object as those who wait for the fetch learn of it, and as the
+    /// store has it then.
+    async fn refresh_two_forms(headers: HeaderMap) -> [Reader; 2] {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
         let store = Store::open(dir.path(), u64::MAX, now, |_| None).unwrap();
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
         let key = Key::new("www.example.com", "/");
-        put(&store, &key, over_at(now), "body").await;
-        let object = store.read(&key).await.unwrap().unwrap();
-        let body = object.body_number().unwrap();
-        let mut form = store.write_form(Coding::Brotli).await.unwrap();
-        form.write("brotli".into()).await.unwrap();
-        let added = store.add_form(&key, body, form, now, |_| true).await;
-        assert_eq!(added.unwrap(), Addition::Added);
+        let html = Head {
+            headers: header_map(&[("content-type", "text/html")]),
+            ..head(over_at(now))
+        };
+        let mut writer = store.write(&key, html).await.unwrap();
+        writer.write("body".into()).await.unwrap();
+        writer.end(now, || 0).await.unwrap();
+        add_brotli(&store, &key, now).await;
 
         let object = store.read(&key).await.unwrap().unwrap();
+        let body = object.body_number();
         let place = running_with(&fetcher, &key, Arc::default(), 0);
         let (outcome, mut told) = watch::channel(None);
         let (own, _) = oneshot::channel();
         let waiters = Waiters { outcome, own };
         let times = over_at(now + Duration::from_secs(1));
         let from = Authority::from_static("192.0.2.10:8080");
-        let headers = HeaderMap::new();
         let refresh = fetcher.refresh(place, object, times, &headers, from, waiters);
         refresh.await;
         let Some(Outcome::Refreshed { object, .. }) = told.borrow_and_update().clone() else {
@@ -1558,15 +1584,30 @@ mod tests {
         };
         let refreshed = store.read(&key).await.unwrap().unwrap();
         assert_eq!(refreshed.head().times, times);
-        assert_eq!(refreshed.body_number(), Some(body));
-        for object in [object.reader(), refreshed] {
-            let length = &object.head().headers[header::CONTENT_LENGTH];
-            assert_eq!(length, "4", "it is that of the first form");
-            let mut brotli = object.of_form(Coding::Brotli).unwrap();
-            assert_eq!(brotli.part().await.unwrap().unwrap(), "brotli");
-            let mut first = object;
-            assert_eq!(first.part().await.unwrap().unwrap(), "body");
-            assert_eq!(first.part().await.unwrap(), None);
+        assert_eq!(refreshed.body_number(), body);
+        [object.reader(), refreshed]
+    }
+
+    #[tokio::test]
+    async fn a_304_keeps_the_forms_unless_the_object_is_not_compressed_any_more() {
+        for (header, is_compressed) in [
+            (("cache-control", "max-age=60"), true),
+            (("cache-control", "max-age=60, no-transform"), false),
+            (("content-type", "image/png"), false),
+        ] {
+            for object in refresh_two_forms(header_map(&[header])).await {
+                let length = &object.head().headers[header::CONTENT_LENGTH];
+                assert_eq!(length, "4", "it is that of the first form");
+                let brotli = object.of_form(Coding::Brotli);
+                assert_eq!(brotli.is_some(), is_compressed, "{header:?}");
+                if let Some(mut brotli) = brotli {
+                    assert_eq!(brotli.part().await.unwrap().unwrap(), "brotli");
+                    assert_eq!(brotli.part().await.unwrap(), None);
+                }
+                let mut first = object;
+                assert_eq!(first.part().await.unwrap().unwrap(), "body");
+                assert_eq!(first.part().await.unwrap(), None);
+            }
         }
     }
 
