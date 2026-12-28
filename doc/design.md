@@ -581,7 +581,8 @@ When the head of the response has arrived, the fetch is one of these:
   The lengths of the forms are known from the old file, so a reader of any
   of them waits for its bytes. If it may not be stored, the object is
   removed and everyone who waits asks the upstream itself, as a pass.
-- **Not stored.** The response may not be stored. It goes, as it comes, to
+- **Not stored.** The response may not be stored. It goes, as it comes but
+  for what the conditions and the `Range` of the request change (below), to
   the request that started the fetch, if that one still waits. Every other
   request that waits asks the upstream itself, as a pass. The object that
   was there is removed: the origin gave another answer. That is the one that
@@ -641,8 +642,19 @@ strong and a weak tag count as the same departs from RFC 9111. nginx sends
 the tag of a response that it compressed weak, and that of the 304 strong.
 forebay asked with one tag, and the 304 answers it.
 
-A response that is not stored answers the `Range` of the request that
-started the fetch as an object does, by the same rules on `If-Range` (§5),
+A response that is not stored answers the conditions of the request that
+started the fetch as an object does, by the same rule (§5): where it is a
+200 and they match, the client gets a 304, whatever its `Range`. The body is
+dropped and not read, which closes the connection to the upstream unless it
+has arrived already. The 304 has those headers of the response that the 304
+of an object has, as they came, and every `Set-Cookie` of it: an origin
+sends that with its own 304 too, and a client that lost it could lose its
+session. `Cache-Status` and the log say of the upstream what they say with
+the 200. Whoever else waited is passed with its conditions, and the origin
+answers them.
+
+Without conditions that match, such a response answers the `Range` of
+the same request as an object does, by the same rules on `If-Range` (§5),
 where it is a 200 with a `Content-Length` and no `Content-Encoding`: with
 a 206, with a 416 or whole. For a 206 forebay drops the bytes before the
 part as they arrive and reads none after it, which closes the connection
