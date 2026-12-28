@@ -35,7 +35,7 @@ const IDENTITY: u8 = 0;
 const IN_GZIP: u8 = 1;
 const IN_BROTLI: u8 = 2;
 
-fn gzip(body: &str) -> Vec<u8> {
+pub fn gzip(body: &str) -> Vec<u8> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(body.as_bytes()).unwrap();
     encoder.finish().unwrap()

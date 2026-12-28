@@ -72,23 +72,26 @@ from them, it says so, and the design holds.
 - `src/fetch.rs` sends the requests to the upstreams, and has the fetch: one
   that the requests for an object share, next to those for other objects of the
   key. It asks for the codings that the request accepts and revalidates the
-  object that is there, stores what comes, in the coding that it came with, or
-  refreshes the object, and tells all who wait. What each of them gets goes by
-  whether a form of the object answers it. It says whether the fetch for an
-  object has a file to read. It gives `forms` what it stored and an object that
-  has no form for a request. It has the purge too, which removes all that a key
-  has and cuts off the fetches that run for it.
+  object that is there, stores what comes, in the coding that it came with and
+  as a variant by its `Vary`, or refreshes the object, and tells all who wait.
+  What each of them gets goes by whether it has the values of the object and
+  whether a form of the object answers it. It says by which names a request goes
+  that needs a fetch, and whether the fetch for an object has a file to read. It
+  gives `forms` what it stored and an object that has no form for a request. It
+  has the purge too, which removes all that a key has and cuts off the fetches
+  that run for it.
 - `src/forms.rs` makes the forms that the origin did not send: the queue of the
   objects, with those that lack their identity form first, the job that takes
   one at a time, the thread of the lowest priority, which decodes or
   compresses and does nothing else, and the memory of the bodies that gave no
   identity form.
-- `src/handler.rs` answers one request: from an object, fresh or stale, from
-  a fetch, with a pass, also where no form of the object answers it, or with a
-  refusal. It sends the form of an object that `policy` decides, or the part of
-  a body that the request asks for, adds `Cache-Status` and logs the request. It
-  has a purge carried out for one who has the token. It holds the routes and the
-  token, which a reload replaces.
+- `src/handler.rs` answers one request: from the object that its values for the
+  names of the key give, fresh or stale, from a fetch, with a pass, also where
+  no form of the object answers it, or with a refusal. It looks the key up again
+  when a fetch has stored an object for other values. It sends the form of an
+  object that `policy` decides, or the part of a body that the request asks for,
+  adds `Cache-Status` and logs the request. It has a purge carried out for one
+  who has the token. It holds the routes and the token, which a reload replaces.
 - `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is
   the origin that a test scripts, `client.rs` one connection of a client,
   and `main.rs` starts forebay between the two, with a clock that the test

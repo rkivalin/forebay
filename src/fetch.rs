@@ -35,7 +35,7 @@ use crate::{
     forms::Queue,
     policy::{
         self, Asked, AskedCodings, CONDITIONS, CONNECTION_HEADERS, Coding, FetchDecision, Key,
-        NotStoredReason, ObjectId, ObjectState, Revalidated, RouteTimes, Times, Variant,
+        Names, NotStoredReason, ObjectId, ObjectState, Revalidated, RouteTimes, Times, Variant,
     },
     store::{CopyError, Head, Reader, Source, Store, Writer},
     upstream::{CONNECT_TIMEOUT, Listed, Upstream},
@@ -211,6 +211,9 @@ pub enum Fetched {
     NotStored(NotStored),
     /// Nothing: there is an object, and no form of it answers this request.
     Unanswered,
+    /// Nothing: the object that the fetch stored is a variant for other values
+    /// than this request has. It is to look the key up again.
+    OfOtherValues,
     /// Nothing: there is neither an object nor a response for this request.
     Nothing,
 }
@@ -287,13 +290,37 @@ impl Fetcher {
         })
     }
 
+    /// The list of names that a request goes by where it needs a fetch, be it one
+    /// in the background. By it [`ObjectId::of_request`] gives the object to
+    /// [join](Self::join) a fetch for.
+    ///
+    /// From the head of a response that is stored until its fetch is over, that
+    /// is the list of the response, which may be empty. Where several such
+    /// fetches run for the key, the one whose head came last counts. A fetch that
+    /// was answered by a 304 gives no list, and neither does one that a purge has
+    /// cut off. Without such a fetch it is the list of the [store](Store::names).
+    ///
+    /// An object that the store has by another list counts as absent for a request
+    /// that has to wait for a fetch. One that may be served without waiting for a
+    /// fetch is found by the list of the store, whatever this gives.
+    pub fn names(&self, key: &Key) -> Names {
+        self.names_in(&self.running.lock(), key)
+    }
+
+    /// The same for what runs at a moment that the one who calls this holds.
+    fn names_in(&self, running: &Occupants, key: &Key) -> Names {
+        let of_head = running.names_of_head(key);
+        of_head.unwrap_or_else(|| self.store.names(key))
+    }
+
     /// Joins the fetch that runs for an object, or starts one, which goes on
     /// when nobody waits for it, also when what this gives is dropped at
     /// once. Those that run for other objects of the key do not matter.
     ///
     /// `state` is the one that the store gave for the object. When no fetch runs
-    /// for it and the store has another state by now, or while a purge runs for
-    /// the key, this gives `None`, and the store is to be asked again after
+    /// for it and the store has another state by now, or the request would go by
+    /// another list of [names](Self::names) by now, or while a purge runs for the
+    /// key, this gives `None`, and the key is to be looked up again after
     /// [`purge_is_over`](Self::purge_is_over). A fetch that starts sends a GET
     /// with what `request` has.
     ///
@@ -321,7 +348,8 @@ impl Fetcher {
             });
         }
         self.mark_used(id, to);
-        if self.store.state(id) != state {
+        if self.names_in(&running, &id.key) != *id.variant.names() || self.store.state(id) != state
+        {
             return None;
         }
         let (outcome, receiver) = watch::channel(None);
@@ -332,6 +360,7 @@ impl Fetcher {
             &id.key,
             Fetch {
                 variant: id.variant.clone(),
+                has_head: false,
                 outcome: receiver.clone(),
                 link: link.clone(),
             },
@@ -344,7 +373,7 @@ impl Fetcher {
         };
         let waiters = Waiters { outcome, own };
         let fetcher = self.clone();
-        let (request, to) = (fetch_request(request), to.clone());
+        let (request, to) = (without_body(request), to.clone());
         tokio::spawn(async move { fetcher.fetch(place, request, &to, waiters).await });
         Some(Waiting {
             id: id.clone(),
@@ -397,13 +426,9 @@ impl Fetcher {
             .unwrap_or_else(|error| Err(io::Error::other(error)))
     }
 
-    async fn fetch(
-        &self,
-        place: Place,
-        mut request: Request<()>,
-        to: &Destination,
-        waiters: Waiters,
-    ) {
+    /// Does what a fetch does. `client` is the request that started it, as the
+    /// client sent it.
+    async fn fetch(&self, place: Place, client: Request<()>, to: &Destination, waiters: Waiters) {
         let late = Instant::now() + to.late_after;
         let object = self.read(&place.id).await;
         let conditions = object.as_ref().map(|object| {
@@ -419,6 +444,7 @@ impl Fetcher {
                 names: place.id.variant.names(),
                 body_length: object.body_length(),
             });
+        let mut request = fetch_request(&client);
         request.headers_mut().extend(conditions);
         let sent = {
             let mut sent = pin!(self.send_repeatable(request, to, revalidated));
@@ -453,14 +479,24 @@ impl Fetcher {
             decision,
             from,
         } = answer;
-        if let FetchDecision::Stored { times, coding, .. } = decision {
-            if let Some(writer) = self.write_head(&place.id, times, coding, &response).await {
-                waiters.tell(Outcome::Stored {
+        if let FetchDecision::Stored {
+            times,
+            coding,
+            names,
+        } = &decision
+        {
+            let id = ObjectId::of_request(place.id.key.clone(), names, client.headers());
+            if let Some(writer) = self.write_head(&id, *times, *coding, &response).await {
+                let outcome = Outcome::Stored {
                     object: writer.source(),
+                    variant: id.variant.clone(),
                     from: from.clone(),
-                });
+                };
+                place.writes(&id.variant, || waiters.tell(outcome));
                 let body = response.into_body();
-                return self.write_body(place, writer, body, from, waiters).await;
+                return self
+                    .write_body(place, &id, writer, body, from, waiters)
+                    .await;
             }
             detail = Some("store-error");
         }
@@ -536,9 +572,10 @@ impl Fetcher {
         }
     }
 
-    /// Ends the body of an object, and puts the object into the store unless
-    /// the fetch is cut off. It waits for the form that it needs then.
-    async fn end(&self, place: &Place, writer: Writer) {
+    /// Ends the body of the object that `id` names, and puts the object into the
+    /// store unless the fetch is cut off. It waits for the form that it needs
+    /// then.
+    async fn end(&self, place: &Place, id: &ObjectId, writer: Writer) {
         let ended = match place.link.change().await {
             Some(_change) => {
                 let link = place.link.clone();
@@ -548,7 +585,7 @@ impl Fetcher {
                 if ended.is_ok() {
                     // Those of this file. The object before may have got one
                     // more while a 304 was waited for.
-                    self.forms.add(&place.id, &object);
+                    self.forms.add(id, &object);
                 }
                 ended
             }
@@ -619,7 +656,7 @@ impl Fetcher {
                 }
             }
         }
-        self.end(&place, writer).await;
+        self.end(&place, &place.id, writer).await;
     }
 
     /// Starts to store a response whose body has this coding, or gives `None`
@@ -651,13 +688,15 @@ impl Fetcher {
         }
     }
 
-    /// Writes the body as it arrives and puts the object into the store, unless
-    /// the fetch is cut off. When the body does not come to its end, the store
-    /// stays as it was. When it grows too large to be stored, `waiters` learn
-    /// so, and the object that was there is removed at the end.
+    /// Writes the body as it arrives and puts the object, which `id` names, into
+    /// the store, unless the fetch is cut off. When the body does not come to its
+    /// end, the store stays as it was. When it grows too large to be stored,
+    /// `waiters` learn so, and the object that the fetch was started for is
+    /// removed at the end.
     async fn write_body(
         &self,
         place: Place,
+        id: &ObjectId,
         mut writer: Writer,
         mut body: UpstreamBody,
         from: Authority,
@@ -673,6 +712,7 @@ impl Fetcher {
                         is_too_large = true;
                         waiters.tell(Outcome::TooLarge {
                             object: writer.source(),
+                            variant: id.variant.clone(),
                             from: from.clone(),
                         });
                     }
@@ -695,7 +735,7 @@ impl Fetcher {
             }
         }
         if !is_too_large {
-            return self.end(&place, writer).await;
+            return self.end(&place, id, writer).await;
         }
         // Before the readers learn of the end: a shutdown waits for them, and
         // not for a removal that comes after it.
@@ -861,14 +901,6 @@ impl Fetcher {
             to.times,
             self.largest_body,
         );
-        let decision = match decision {
-            // The second step of milestone 11, in which a fetch stores variants,
-            // removes this.
-            FetchDecision::Stored { names, .. } if !names.is_empty() => {
-                FetchDecision::NotStored(NotStoredReason::Vary)
-            }
-            decision => decision,
-        };
         *response.version_mut() = Version::HTTP_11;
         remove_connection_headers(response.headers_mut());
         add_date(response.headers_mut(), arrived);
@@ -887,7 +919,9 @@ impl Fetcher {
 
 /// What runs for a key.
 enum Occupant {
-    /// The fetches for its objects, of which there is at least one.
+    /// The fetches for its objects, of which there is at least one. Those with
+    /// the head of a response that is stored are in the order in which the heads
+    /// came.
     Fetches(Vec<Fetch>),
     /// A purge, next to which no fetch runs. Its sender is dropped when it is
     /// over.
@@ -896,8 +930,11 @@ enum Occupant {
 
 /// A fetch that a request may join.
 struct Fetch {
-    /// Which object of the key it is for.
+    /// Which object of the key it is for: the one that it was started for, and the
+    /// one that it writes once it has the head of a response that is stored.
     variant: Variant,
+    /// Whether it has such a head.
+    has_head: bool,
     outcome: watch::Receiver<Option<Outcome>>,
     link: Arc<Link>,
 }
@@ -914,10 +951,20 @@ impl Occupants {
         }
     }
 
-    /// The fetch that a request for this object joins.
+    /// The fetch that a request for this object joins. Where there are several,
+    /// that is one whose head has come, if there is one.
     fn fetch_for(&self, id: &ObjectId) -> Option<&Fetch> {
-        let mut fetches = self.fetches(&id.key).iter();
+        // A head puts its fetch at the end, and none starts for the object then.
+        let mut fetches = self.fetches(&id.key).iter().rev();
         fetches.find(|fetch| fetch.variant == id.variant)
+    }
+
+    /// The names of what is written by the fetch for `key` whose head came last,
+    /// or `None` where none has the head of a response that is stored.
+    fn names_of_head(&self, key: &Key) -> Option<Names> {
+        let mut fetches = self.fetches(key).iter().rev();
+        let last = fetches.find(|fetch| fetch.has_head)?;
+        Some(last.variant.names().clone())
     }
 
     /// Adds a fetch for an object of `key`, for which no purge runs.
@@ -983,12 +1030,37 @@ struct Place {
     running: Arc<Running>,
 }
 
+impl Place {
+    /// Makes the fetch the one for this object of its key, which it writes from
+    /// the head of a response on, and tells those who wait with `tell`. Both are
+    /// one moment for a request that joins: it learns nothing that the fetch has
+    /// told of the object that it was started for.
+    fn writes(&self, variant: &Variant, tell: impl FnOnce()) {
+        let mut running = self.running.lock();
+        if let Some(Occupant::Fetches(fetches)) = running.0.get_mut(&self.id.key)
+            && let Some(at) = fetches.iter().position(|fetch| self.is_of(fetch))
+        {
+            let fetch = fetches.remove(at);
+            fetches.push(Fetch {
+                variant: variant.clone(),
+                has_head: true,
+                ..fetch
+            });
+        }
+        tell();
+    }
+
+    fn is_of(&self, fetch: &Fetch) -> bool {
+        Arc::ptr_eq(&fetch.link, &self.link)
+    }
+}
+
 impl Drop for Place {
     fn drop(&mut self) {
         let mut running = self.running.lock();
         // Once it is cut, it is not among them.
         if let Some(Occupant::Fetches(fetches)) = running.0.get_mut(&self.id.key) {
-            fetches.retain(|fetch| !Arc::ptr_eq(&fetch.link, &self.link));
+            fetches.retain(|fetch| !self.is_of(fetch));
             if fetches.is_empty() {
                 running.0.remove(&self.id.key);
             }
@@ -1057,14 +1129,17 @@ impl Link {
 /// response of the upstream.
 #[derive(Clone)]
 enum Outcome {
-    /// The object is written, or it was.
+    /// The object is written, or it was. It is this one of its key, which some of
+    /// those who wait may not have asked for.
     Stored {
         object: Source,
+        variant: Variant,
         from: Authority,
     },
-    /// It is written, or it was, and its body is too large to be stored.
+    /// The same, and its body is too large to be stored.
     TooLarge {
         object: Source,
+        variant: Variant,
         from: Authority,
     },
     /// The object that a 304 refreshed is written, or it was.
@@ -1152,8 +1227,11 @@ impl Waiting {
     }
 
     /// Waits for what the fetch gives to the request that waits, which has these
-    /// headers. An object that was purged since is not given: what the upstream
-    /// sent for it is, and else nothing.
+    /// headers, as the client sent them. An object that was purged since is not
+    /// given: what the upstream sent for it is, and else nothing.
+    ///
+    /// An object that the fetch stores is given to a request that has the values
+    /// of it. Any other object is the one that all who wait have asked for.
     ///
     /// Where no form of an object answers the request, that one is given
     /// nothing if the fetch stored or refreshed the object. A stale object
@@ -1168,19 +1246,31 @@ impl Waiting {
             let is_purged = self.link.is_cut();
             let answering =
                 |object: Source| Answering::of(object.reader(), &self.id, request, &self.forms);
-            let stored = |object, detail, from| {
-                answering(object).map_or(Fetched::Unanswered, |object| Fetched::Stored {
+            let stored = |object: Source, variant: Variant, detail, from| {
+                let id = ObjectId::of_request(self.id.key.clone(), variant.names(), request);
+                if id.variant != variant {
+                    return Fetched::OfOtherValues;
+                }
+                let object = Answering::of(object.reader(), &id, request, &self.forms);
+                object.map_or(Fetched::Unanswered, |object| Fetched::Stored {
                     object,
                     detail,
                     from,
                 })
             };
             return Ok(match outcome {
-                Outcome::Stored { object, from } => {
-                    stored(object, is_purged.then_some("purged"), from)
-                }
-                Outcome::TooLarge { object, from } => {
-                    stored(object, Some(NotStoredReason::TooLarge.token()), from)
+                Outcome::Stored {
+                    object,
+                    variant,
+                    from,
+                } => stored(object, variant, is_purged.then_some("purged"), from),
+                Outcome::TooLarge {
+                    object,
+                    variant,
+                    from,
+                } => {
+                    let detail = Some(NotStoredReason::TooLarge.token());
+                    stored(object, variant, detail, from)
                 }
                 Outcome::Refreshed { .. } if is_purged => Fetched::Nothing,
                 Outcome::Refreshed { object, from } => {
@@ -1299,12 +1389,18 @@ impl HttpBody for UpstreamBody {
     }
 }
 
-/// The request that a fetch sends when `request` starts it. It asks for the
-/// codings that this accepts.
-fn fetch_request<B>(request: &Request<B>) -> Request<()> {
-    let mut fetch = Request::new(());
-    *fetch.uri_mut() = request.uri().clone();
-    *fetch.headers_mut() = request.headers().clone();
+/// A GET with the target and the headers of `request`.
+fn without_body<B>(request: &Request<B>) -> Request<()> {
+    let mut get = Request::new(());
+    *get.uri_mut() = request.uri().clone();
+    *get.headers_mut() = request.headers().clone();
+    get
+}
+
+/// The request that a fetch sends when the one of `client` starts it. It asks for
+/// the codings that this accepts.
+fn fetch_request(client: &Request<()>) -> Request<()> {
+    let mut fetch = client.clone();
     let headers = fetch.headers_mut();
     ask_for(headers, policy::decide_asked_codings(headers));
     for name in &CONDITIONS {
@@ -1417,7 +1513,7 @@ mod tests {
         task::{self, spawn_blocking},
     };
 
-    use crate::{policy::Names, store::Addition};
+    use crate::store::Addition;
 
     use super::*;
 
@@ -1487,6 +1583,7 @@ mod tests {
             (
                 Outcome::Stored {
                     object: object.clone(),
+                    variant: Variant::default(),
                     from: from.clone(),
                 },
                 "stored",
@@ -1495,6 +1592,7 @@ mod tests {
             (
                 Outcome::TooLarge {
                     object: object.clone(),
+                    variant: Variant::default(),
                     from: from.clone(),
                 },
                 "too-large",
@@ -1532,9 +1630,8 @@ mod tests {
                     Ok(Fetched::Refreshed { from, .. }) => ("refreshed", Some(from)),
                     Ok(Fetched::Stale { failure, .. }) => ("stale", failure.map(|by| by.from)),
                     Ok(Fetched::Nothing) => ("nothing", None),
-                    Ok(Fetched::NotStored(_) | Fetched::Unanswered) | Err(_) => {
-                        ("something else", None)
-                    }
+                    Ok(Fetched::NotStored(_) | Fetched::Unanswered | Fetched::OfOtherValues)
+                    | Err(_) => ("something else", None),
                 };
                 assert_eq!(got, expected, "{before}, purged: {is_cut}");
                 let expected = (got != "nothing").then_some(&from);
@@ -1577,10 +1674,12 @@ mod tests {
         };
         let stored = Outcome::Stored {
             object: object.clone(),
+            variant: Variant::default(),
             from: from.clone(),
         };
         let too_large = Outcome::TooLarge {
             object: object.clone(),
+            variant: Variant::default(),
             from: from.clone(),
         };
         let refreshed = Outcome::Refreshed {
@@ -1630,6 +1729,7 @@ mod tests {
                         Ok(Fetched::Stale { .. }) => "stale",
                         Ok(Fetched::NotStored(_)) => "the response",
                         Ok(Fetched::Unanswered) => "unanswered",
+                        Ok(Fetched::OfOtherValues) => "of other values",
                         Ok(Fetched::Nothing) => "nothing",
                         Err(NoResponse::NotInTime) => "no response",
                         Err(_) => "another reason",
@@ -1664,6 +1764,7 @@ mod tests {
             if is_told {
                 told.send_replace(Some(Outcome::Stored {
                     object: identity.as_ref().unwrap().source(),
+                    variant: Variant::default(),
                     from: Authority::from_static("192.0.2.10:8080"),
                 }));
             }
@@ -1697,6 +1798,7 @@ mod tests {
         let (told, outcome) = watch::channel(None);
         let fetch = Fetch {
             variant: id.variant.clone(),
+            has_head: false,
             outcome,
             link: Arc::default(),
         };
@@ -1706,6 +1808,7 @@ mod tests {
             (
                 Outcome::Stored {
                     object: object.clone(),
+                    variant: Variant::default(),
                     from: from.clone(),
                 },
                 true,
@@ -1713,6 +1816,7 @@ mod tests {
             (
                 Outcome::TooLarge {
                     object: object.clone(),
+                    variant: Variant::default(),
                     from: from.clone(),
                 },
                 true,
@@ -1948,7 +2052,7 @@ mod tests {
             if is_closed {
                 store.close().await;
             }
-            fetcher.end(&place, writer).await;
+            fetcher.end(&place, &id, writer).await;
             let expected = if is_queued { vec![id] } else { Vec::new() };
             let length = body.len();
             assert_eq!(forms.waiting(), expected, "{content_type}, {length} bytes");
@@ -2095,6 +2199,7 @@ mod tests {
         link.set_eviction_order(eviction_order);
         let fetch = Fetch {
             variant: id.variant.clone(),
+            has_head: false,
             outcome: watch::channel(None).1,
             link: link.clone(),
         };
@@ -2151,7 +2256,7 @@ mod tests {
             let place = running_with(&fetcher, &id, link, 1);
             let (release, released) = mpsc::channel::<()>();
             let busy = spawn_blocking(move || released.recv());
-            let mut end = pin!(fetcher.end(&place, writer));
+            let mut end = pin!(fetcher.end(&place, &id, writer));
             tokio::select! {
                 biased;
                 () = &mut end => panic!("the only thread is busy"),
@@ -2260,10 +2365,144 @@ mod tests {
             drop(change.take());
             purge.await.unwrap();
             assert!(store.state(&a).is_none() && store.state(&b).is_none());
-            let new = fetcher.join(&c, None, &Request::new(()), &to);
+            // The key has no names any more.
+            let new = fetcher.join(&id("/"), None, &Request::new(()), &to);
             assert!(new.is_some_and(|waiting| !waiting.has_joined()));
             drop(places);
             assert_eq!(fetcher.running(), 1, "it is not the place of these");
         });
+    }
+
+    #[tokio::test]
+    async fn an_object_that_is_stored_goes_to_those_who_have_its_values() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = open(&dir, now);
+        let ObjectId { variant, .. } = variant("a");
+        // Who waits has asked for the object without names.
+        let id = id("/");
+        let writer = store.write(&id, head(over_at(now)), Coding::Gzip).await;
+        let object = writer.unwrap().source();
+        let from = Authority::from_static("192.0.2.10:8080");
+        let stored = Outcome::Stored {
+            object: object.clone(),
+            variant: variant.clone(),
+            from: from.clone(),
+        };
+        let too_large = Outcome::TooLarge {
+            object,
+            variant,
+            from,
+        };
+        for outcome in [stored, too_large] {
+            for is_cut in [false, true] {
+                for (lines, expected) in [
+                    (
+                        &[("origin", "a"), ("accept-encoding", "gzip")][..],
+                        "stored",
+                    ),
+                    (&[("origin", " a "), ("accept-encoding", "gzip")], "stored"),
+                    (&[("origin", "a")], "unanswered"),
+                    (&[("origin", "b"), ("accept-encoding", "gzip")], "of others"),
+                    (&[("origin", "b")], "of others"),
+                    (&[("origin", "A"), ("accept-encoding", "gzip")], "of others"),
+                    (&[("origin", "")], "of others"),
+                    (&[], "of others"),
+                ] {
+                    let (_sender, receiver) = watch::channel(Some(outcome.clone()));
+                    let link = Arc::new(Link::default());
+                    if is_cut {
+                        link.cut();
+                    }
+                    let waiting = waiting(&id, receiver, link);
+                    let got = match waiting.fetched(&header_map(lines)).await {
+                        Ok(Fetched::Stored { .. }) => "stored",
+                        Ok(Fetched::Unanswered) => "unanswered",
+                        Ok(Fetched::OfOtherValues) => "of others",
+                        _ => "something else",
+                    };
+                    assert_eq!(got, expected, "{lines:?}, purged: {is_cut}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_list_of_the_head_that_came_last_counts_until_its_fetch_is_over() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = open(&dir, now);
+        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
+        let place = |id| running_with(&fetcher, id, Arc::default(), 0);
+        let (old, a, b) = (id("/"), variant("a"), variant("b"));
+        let of = |place: &Place| {
+            let running = fetcher.running.lock();
+            let fetch = running.fetch_for(&a);
+            fetch.is_some_and(|fetch| place.is_of(fetch))
+        };
+        let (none, origin) = (Names::default(), a.variant.names().clone());
+        put(&store, &old, over_at(now), "old").await;
+
+        let [first, second, third] = [&old, &b, &b].map(place);
+        assert_eq!(fetcher.names(&old.key), none, "none has a head");
+        first.writes(&a.variant, || {
+            let is_locked = fetcher.running.0.try_lock().is_err();
+            assert!(is_locked, "a request joins before those who wait are told");
+        });
+        assert_eq!(fetcher.names(&old.key), origin);
+        assert!(of(&first));
+        second.writes(&old.variant, || {});
+        assert_eq!(fetcher.names(&old.key), none);
+        assert!(of(&first), "it is still the one for its object");
+        third.writes(&a.variant, || {});
+        assert_eq!(fetcher.names(&old.key), origin);
+        drop(third);
+        assert_eq!(fetcher.names(&old.key), none);
+        drop(second);
+        assert_eq!(fetcher.names(&old.key), origin);
+        drop(first);
+        assert_eq!(fetcher.names(&old.key), none, "it is that of the store");
+        put(&store, &a, over_at(now), "new").await;
+        assert_eq!(fetcher.names(&old.key), origin, "it is that of the store");
+
+        // One that is cut off gives none, whenever its head comes.
+        for is_cut_first in [false, true] {
+            let place = place(&a);
+            let write = || place.writes(&old.variant, || {});
+            if !is_cut_first {
+                write();
+                assert_eq!(fetcher.names(&old.key), none);
+            }
+            let Ok((purge, _)) = fetcher.running.take_for_purge(&old.key) else {
+                panic!("no other purge runs");
+            };
+            if is_cut_first {
+                write();
+            }
+            assert_eq!(fetcher.names(&old.key), origin);
+            drop(purge);
+            assert_eq!(fetcher.names(&old.key), origin);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_fetch_starts_by_a_list_that_the_request_would_not_go_by() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = open(&dir, now);
+        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
+        let (old, a, b) = (id("/"), variant("a"), variant("b"));
+        let to = to_with(0);
+        let join = |id: &ObjectId| fetcher.join(id, store.state(id), &Request::new(()), &to);
+        let has_started = |waiting: Option<Waiting>| waiting.map(|waiting| !waiting.has_joined());
+
+        put(&store, &old, over_at(now), "old").await;
+        assert_eq!(has_started(join(&b)), None, "the store has no names");
+        let place = running_with(&fetcher, &old, Arc::default(), 0);
+        place.writes(&a.variant, || {});
+        assert_eq!(has_started(join(&old)), None, "the head has names");
+        assert_eq!(has_started(join(&a)), Some(false));
+        assert_eq!(has_started(join(&b)), Some(true));
+        assert_eq!(fetcher.running(), 2);
     }
 }

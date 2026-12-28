@@ -5,7 +5,7 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype and **not ready for use**. It has the ten milestones of
+It is a prototype and **not ready for use**. It has the eleven milestones of
 [doc/design.md](doc/design.md):
 
 - It stores the response to a GET where the headers of the origin allow it
@@ -40,6 +40,11 @@ It is a prototype and **not ready for use**. It has the ten milestones of
   `br` gets it if it is the smaller one, with the `ETag` of the origin made weak
   and, like everyone who gets the object, with `Vary: Accept-Encoding`. There is
   no setting for any of this. §5 and §8 of the design have the rest.
+- Where the `Vary` of a response names headers of the request, other than
+  `Accept-Encoding` and `Host`, each value of them has its own copy, which
+  answers only the requests with that value. forebay keeps at most 32 of them for
+  a URL, those that were used last, and a purge removes them all. It stores none
+  that could only be revalidated, such as one with `no-cache`.
 - It stores no response whose body is larger than a tenth of `size`. Such a
   body without a `Content-Length` is still written to the disk to its end,
   and removed then.
@@ -260,7 +265,7 @@ forebay reads it when it starts and when it reads the configuration again. It
 does not start when it finds no token there.
 
 This removes the object that a GET for the same host, path and query is
-answered from, and no other:
+answered from, or all of them where a `Vary` made several, and no other:
 
 ```sh
 curl -i -X PURGE -H 'Host: www.example.com' \

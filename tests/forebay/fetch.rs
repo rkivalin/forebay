@@ -310,7 +310,7 @@ async fn a_response_that_is_not_stored_goes_to_one_and_removes_the_object() {
         ),
         (
             200,
-            &[("cache-control", "max-age=60"), ("vary", "cookie")],
+            &[("cache-control", "max-age=60"), ("vary", "*")],
             "vary",
         ),
         (

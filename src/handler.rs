@@ -29,8 +29,9 @@ use crate::{
     },
     forms::Queue,
     policy::{
-        self, AskedCodings, Coding, Key, LookedUpPass, ObjectDecision, ObjectId, ObjectState, Part,
-        PartDecision, PassReason, RequestDecision, RouteTimes, StaleReason, UnansweredDecision,
+        self, AskedCodings, Coding, Key, LookedUpPass, Names, ObjectDecision, ObjectId,
+        ObjectState, Part, PartDecision, PassReason, RequestDecision, RouteTimes, StaleReason,
+        UnansweredDecision,
     },
     route,
     store::{Reader, Store},
@@ -93,6 +94,11 @@ const NOT_IN_TIME: OwnResponse = (
 /// Why the upstream is asked, as `Cache-Status` has it, when there is an object
 /// and no form of it answers the request.
 const NO_FORM: &str = "vary-miss";
+
+/// How often a request looks its key up again as the object that it has waited for
+/// is for other values than it has. An origin whose `Vary` changes with every
+/// response could have it do so forever.
+const MAX_AGAIN: usize = 3;
 
 /// Where the body of a response comes from.
 enum Content {
@@ -275,8 +281,9 @@ impl Handler {
         Ok(response)
     }
 
-    /// The response from the object with this key, from a fetch or, where that
-    /// gives none, from the upstream, with forebay's member of `Cache-Status`.
+    /// The response from the object that the request finds under this key, from a
+    /// fetch or, where that gives none, from the upstream, with forebay's member
+    /// of `Cache-Status`.
     async fn look_up(
         &self,
         request: Request<Incoming>,
@@ -284,26 +291,41 @@ impl Handler {
         to: &Destination,
         log: &mut LogLine,
     ) -> Result<(Response<Content>, Member), OwnResponse> {
-        let id = ObjectId::without_names(key.clone());
         let is_head = request.method() == Method::HEAD;
         let is_far = policy::asked_part(request.method(), request.headers())
             .is_some_and(|part| !part.is_near_the_start());
-        let (fwd, waiting) = loop {
+        let object_by = |names: &Names| ObjectId::of_request(key.clone(), names, request.headers());
+        // How often a fetch has told the request to look the key up again.
+        let mut again = 0;
+        let (fwd, has_joined, fetched) = loop {
             // Before the store is asked: the object of a fetch that ends in
             // between is found there.
-            let is_beyond_reach = is_far && !self.fetcher.has_file(&id, request.headers());
+            let is_beyond_reach = is_far && {
+                let id = object_by(&self.fetcher.names(key));
+                !self.fetcher.has_file(&id, request.headers())
+            };
+            let id = object_by(&self.store.names(key));
             // In this order: a failure that the state has is not after `now`.
             let object = self.store.state(&id);
             let now = (self.clock)();
-            // Why the upstream is asked when the object counts as absent.
-            let mut absence = "uri-miss";
+            // The object to fetch, with its state. One that the store has by
+            // another list than the request goes by then counts as absent.
+            let to_fetch = || match self.fetcher.names(key) {
+                names if names == *id.variant.names() => (id.clone(), object),
+                names => (object_by(&names), None),
+            };
+            let mut has_no_form = false;
             if let Some(object) = object
                 && let Some((reader, decision)) =
                     self.read(&id, object, now, to.eviction_order).await
             {
-                // When the store has changed, a fetch or a purge has just
-                // ended, and when a purge runs, the object is as good as gone.
-                let start_fetch = || drop(self.fetcher.join(&id, Some(object), &request, to));
+                // When the store or the list has changed, a fetch or a purge has
+                // just ended or a head has come, and when a purge runs, the object
+                // is as good as gone.
+                let start_fetch = || {
+                    let (id, object) = to_fetch();
+                    drop(self.fetcher.join(&id, object, &request, to));
+                };
                 let ttl = reader.head().times.ttl(now);
                 if let Some(object) = Answering::of(reader, &id, request.headers(), &self.forms) {
                     log.cache = Some("hit");
@@ -333,32 +355,41 @@ impl Handler {
                         log.cache = Some("miss");
                         return self.pass_unanswered(request, to, log).await;
                     }
-                    UnansweredDecision::AsIfAbsent => absence = NO_FORM,
+                    UnansweredDecision::AsIfAbsent => has_no_form = true,
                 }
             }
             log.cache = Some("miss");
+            let (id, object) = to_fetch();
             // An object that would be served and was not given, or has no form
             // for the request, counts as absent.
             let is_absent = object.is_none_or(|object| {
                 policy::decide_object(&object, now) != ObjectDecision::NeedsFetch
             });
+            let fwd = if has_no_form && object.is_some() {
+                NO_FORM
+            } else {
+                policy::decide_miss(id.variant.names(), is_absent).token()
+            };
             if is_head && is_absent {
                 let response = self.pass(request, to, log).await?.response;
-                let member = Member::forwarded(absence, response.status());
+                let member = Member::forwarded(fwd, response.status());
                 return Ok((response.map(Content::Upstream), member));
             }
             if is_absent && is_beyond_reach {
                 let answer = self.pass_looked_up(request, to, log).await?;
-                return Ok(from_upstream(answer.response, absence, Some("range")));
+                return Ok(from_upstream(answer.response, fwd, Some("range")));
             }
-            if let Some(waiting) = self.fetcher.join(&id, object, &request, to) {
-                break (if is_absent { absence } else { "stale" }, waiting);
+            let Some(waiting) = self.fetcher.join(&id, object, &request, to) else {
+                self.fetcher.purge_is_over(key).await;
+                continue;
+            };
+            let has_joined = waiting.has_joined();
+            match waiting.fetched(request.headers()).await {
+                Ok(Fetched::OfOtherValues) if again < MAX_AGAIN => again += 1,
+                fetched => break (fwd, has_joined, fetched),
             }
-            self.fetcher.purge_is_over(key).await;
         };
 
-        let has_joined = waiting.has_joined();
-        let fetched = waiting.fetched(request.headers()).await;
         let now = (self.clock)();
         let (object, member) = match fetched.map_err(no_response)? {
             Fetched::Stored {
@@ -424,7 +455,7 @@ impl Handler {
                 return Ok((upstream_response(response, decision, now), member));
             }
             Fetched::Unanswered => return self.pass_unanswered(request, to, log).await,
-            Fetched::Nothing => {
+            Fetched::OfOtherValues | Fetched::Nothing => {
                 return self.pass_after_a_fetch(request, to, fwd, log).await;
             }
         };
