@@ -2297,6 +2297,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_fetch_starts_when_the_key_has_got_names_since_it_was_looked_up() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = open(&dir, now);
+        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
+        // The request has found nothing, and a fetch stores its variant then.
+        let (found, state) = (id("/"), store.state(&id("/")));
+        let own = variant("a");
+        put(&store, &own, over_at(now), "new").await;
+        assert_eq!(store.state(&found), state, "the state alone tells nothing");
+        let join = |id, state| fetcher.join(id, state, &Request::new(()), &to_with(0));
+        assert!(join(&found, state).is_none());
+        assert_eq!(fetcher.running(), 0);
+        assert!(join(&own, store.state(&own)).is_some_and(|waiting| !waiting.has_joined()));
+    }
+
+    #[tokio::test]
     async fn a_fetch_that_ends_takes_its_own_place_away_and_no_other() {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
