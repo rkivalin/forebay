@@ -153,7 +153,11 @@ impl Store {
             size,
             index: Index::default(),
             #[cfg(test)]
+            before_opening: Mutex::default(),
+            #[cfg(test)]
             before_addition: Mutex::default(),
+            #[cfg(test)]
+            before_added_name: Mutex::default(),
             names: sync::Mutex::default(),
             eviction: Mutex::default(),
             changes: Mutex::new(Some(changes)),
@@ -248,6 +252,10 @@ impl Store {
         let files = self.files.clone();
         let key = key.clone();
         blocking(move || {
+            #[cfg(test)]
+            if let Some(work) = files.before_opening.lock().unwrap().take() {
+                work();
+            }
             let object = files.open(id)?;
             Ok(object
                 .filter(|object| object.key == key.as_str().as_bytes())
@@ -1015,9 +1023,17 @@ struct Files {
     /// What the sizes of the objects together may not pass.
     size: u64,
     index: Index,
+    /// What a test has done once, just before the file of an object that is read
+    /// is opened.
+    #[cfg(test)]
+    before_opening: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// What a test has done just before a form goes to its object.
     #[cfg(test)]
     before_addition: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// What a test has done once, just before the file with a form more gets the
+    /// name of its object, when it is known that it may.
+    #[cfg(test)]
+    before_added_name: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Held to give a file its name or to take the name away, and to tell
     /// the index, so that the index always learns of these in their order.
     /// This mutex, unlike that of `std`, serves those who wait in turn, so
@@ -1348,6 +1364,10 @@ impl UnfinishedFile {
         let names = files.lock_names();
         let addition = match files.index.version(self.id) {
             Some(current) if current == version => {
+                #[cfg(test)]
+                if let Some(work) = files.before_added_name.lock().unwrap().take() {
+                    work();
+                }
                 self.rename()?;
                 files.index.resize(self.id, size);
                 return Ok(Addition::Added);
@@ -2776,22 +2796,30 @@ mod tests {
         }
     }
 
+    /// Has an event happen in a thread where that may block. The store may have
+    /// it, as it does not keep the store open.
+    fn happening(store: &Store) -> impl Fn(Event) + Send + 'static {
+        let (files, closer) = (Arc::downgrade(&store.files), Arc::downgrade(&store._closer));
+        let runtime = Handle::current();
+        move |event| {
+            let store = Store {
+                files: files.upgrade().unwrap(),
+                _closer: closer.upgrade().unwrap(),
+            };
+            runtime.block_on(event.happen(&store));
+        }
+    }
+
     /// Has each of `events` happen just before the next form goes to its object,
     /// and says how many are left.
     fn before_additions(store: &Store, events: &[Event]) -> Arc<Mutex<Vec<Event>>> {
         let left = Arc::new(Mutex::new(events.to_vec()));
         let events = left.clone();
-        // The store has the work, which is not to keep it open.
-        let (files, closer) = (Arc::downgrade(&store.files), Arc::downgrade(&store._closer));
-        let runtime = Handle::current();
+        let happen = happening(store);
         let work = move || {
             let mut events = events.lock().unwrap();
             if !events.is_empty() {
-                let store = Store {
-                    files: files.upgrade().unwrap(),
-                    _closer: closer.upgrade().unwrap(),
-                };
-                runtime.block_on(events.remove(0).happen(&store));
+                happen(events.remove(0));
             }
         };
         *store.files.before_addition.lock().unwrap() = Some(Box::new(work));
@@ -2853,6 +2881,45 @@ mod tests {
             };
             assert_eq!(store.files.index.size(), size, "{name}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_never_says_the_number_of_a_newer_body_than_it_reads() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"old"]).await;
+        let happen = happening(&store);
+        let replace = move || happen(Event::Response);
+        *store.files.before_opening.lock().unwrap() = Some(Box::new(replace));
+        let object = store.read(&key("/")).await.unwrap().unwrap();
+        assert!(store.files.before_opening.lock().unwrap().is_none());
+        // As if it was made from what the reader gives.
+        let form = brotli_form(&store, b"brotli").await;
+        let number = object.body_number().unwrap();
+        let added = store
+            .add_form(&key("/"), number, form, *NOW, |_| true)
+            .await;
+        assert_eq!(added.unwrap(), Addition::OtherBody);
+        assert_eq!(
+            stored(&store, &key("/")).await.as_deref(),
+            Some(&b"new"[..])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_object_changes_between_the_look_at_it_and_the_name_of_its_new_file() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"body"]).await;
+        let (say, said) = mpsc::channel();
+        let files = Arc::downgrade(&store.files);
+        let look = move || {
+            let files = files.upgrade().unwrap();
+            say.send(files.names.try_lock().is_err()).unwrap();
+        };
+        *store.files.before_added_name.lock().unwrap() = Some(Box::new(look));
+        add_brotli(&store, &key("/"), b"brotli").await;
+        assert_eq!(said.try_recv(), Ok(true), "another can change the names");
     }
 
     #[tokio::test(start_paused = true)]
