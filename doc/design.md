@@ -279,11 +279,14 @@ passed as it came, but for what is said of a GET with a `Range` below, and
 its response is not stored.
 
 Where a fetch has failed or is late (§7), the object counts as absent for
-such a request, which gets what a request gets that found no object. In
-every case it queues the object for its identity form, unless it is to
-have none or its body gave none (§8). So an object whose job has failed,
-as on a full disk, does not cost the origin a request for each such client
-until the next 304 or the next start.
+such a request, which gets what a request gets that found no object. That
+holds as well where a failure holds back the next fetch (§7), also when the
+object may be served while it is revalidated: the request starts a fetch or
+joins one where a request that found no object would. In every case it
+queues the object for its identity form, unless it is to have none or its
+body gave none (§8). So an object whose job has failed, as on a full disk,
+does not cost the origin a request for each such client until the next 304
+or the next start.
 
 The stored headers are the origin's, and what a form changes is made when
 it is sent:
@@ -840,7 +843,12 @@ upstream was asked for as the file was far from it, and whether the
 request joined a fetch of another. A request that is passed as no form of
 the object answers it (§5) has `fwd=vary-miss` and the status of its own
 pass, and neither `stored` nor `collapsed`, also where it waited for a
-fetch, and the log says a miss. A response that forebay makes itself, such
+fetch, and the log says a miss. While a failure holds back the next fetch
+(§7), a request that no form answers has `fwd=vary-miss` too when it gets
+the response of the fetch that it starts or joins, with `stored` and
+`collapsed` as any request has them. Otherwise a request that gets the
+response of the fetch for a stale object has `fwd=stale`, whether or not a
+form of the object answered it. A response that forebay makes itself, such
 as the 404 without a route, has none.
 
 forebay logs one line for each request on standard error: the method,
