@@ -785,3 +785,26 @@ async fn a_part_is_asked_for_in_the_identity_form_where_the_object_has_none() {
     check_stays(&forebay, HIT).await;
     origin.got_nothing();
 }
+
+#[tokio::test]
+async fn a_response_with_a_coding_is_there_after_a_restart() {
+    for (accepted, coding) in [(GZIP, "gzip"), (BROTLI, "br")] {
+        let mut origin = Origin::start().await;
+        let forebay = start_for(origin.address()).await;
+        let mut client = Client::connect(forebay.address()).await;
+        let lines = with(IN_GZIP, &[("content-encoding", coding)]);
+        let answer = response(200, &lines, "old");
+        let stored = exchange(&mut client, &mut origin, asks(&[accepted]), answer).await;
+        status_and_text(stored).await;
+        forebay.no_fetch_runs().await;
+        let (_socket, upstream) = no_upstream();
+        let forebay = forebay.restart(&route_to(upstream)).await;
+        forebay.clock.advance(50);
+        let hit = send(&forebay, asks(&[accepted])).await;
+        assert_eq!(hit.headers()["content-encoding"], coding);
+        assert_eq!(hit.headers()["etag"], "\"a\"");
+        assert_eq!(hit.headers()["age"], "50");
+        check(hit, "forebay; hit; ttl=10", "old").await;
+        origin.got_nothing();
+    }
+}
