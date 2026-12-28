@@ -5,7 +5,7 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype and **not ready for use**. It has the eight milestones of
+It is a prototype and **not ready for use**. It has the nine milestones of
 [doc/design.md](doc/design.md):
 
 - It stores the response to a GET where the headers of the origin allow it
@@ -27,6 +27,13 @@ It is a prototype and **not ready for use**. It has the eight milestones of
   than 8 MB beyond what is there, or when it is counted from the end and
   nothing is there, forebay asks the origin for that part alone and does not
   store it. A request for several ranges gets the whole.
+- It compresses what it stores with Brotli where that is worth it: a 200 of
+  1 kB to 100 MB that is text, JavaScript, JSON, XML, SVG, WebAssembly or a TTF
+  or OTF font, unless its `Cache-Control` has `no-transform`. The Brotli form is
+  made after the response is stored, and once it is there a client that accepts
+  `br` gets it if it is the smaller one, with the `ETag` of the origin made weak
+  and, like everyone who gets the object, with `Vary: Accept-Encoding`. There is
+  no setting for any of this. §5 and §8 of the design have the rest.
 - It stores no response whose body is larger than a tenth of `size`. Such a
   body without a `Content-Length` is still written to the disk to its end,
   and removed then.
