@@ -104,6 +104,10 @@ const COMPRESSED_SUFFIXES: [&str; 2] = ["+json", "+xml"];
 /// The lengths of an identity form that gets a Brotli form: 1 kB to 100 MB.
 const COMPRESSED_LENGTHS: RangeInclusive<u64> = 1000..=100_000_000;
 
+/// The length of the longest identity form that forebay makes in a cache of any
+/// size: 100 MB.
+const LONGEST_MADE_IDENTITY: u64 = 100_000_000;
+
 /// The largest number of seconds that a header or a route may give. A larger
 /// one counts as this one.
 const MAX_SECONDS: u64 = 1 << 31;
@@ -185,6 +189,65 @@ impl Coding {
             Self::Gzip => Some("gzip"),
             Self::Brotli => Some("br"),
         }
+    }
+
+    /// The coding of the body that came with these headers, or `None` where
+    /// that is none of these: `Content-Encoding` has more than one line, or one
+    /// that is not the [`name`](Self::name) of a coding, in any case of letters.
+    /// For the headers of an object it is the coding of the origin's form.
+    pub fn of_body(headers: &HeaderMap) -> Option<Self> {
+        if !headers.contains_key(header::CONTENT_ENCODING) {
+            return Some(Self::Identity);
+        }
+        let line = only_line(headers, header::CONTENT_ENCODING)?;
+        [Self::Gzip, Self::Brotli].into_iter().find(|coding| {
+            coding
+                .name()
+                .is_some_and(|name| line.eq_ignore_ascii_case(name.as_bytes()))
+        })
+    }
+}
+
+/// The codings that a fetch asks the upstream for, next to the identity form,
+/// which it takes in any case. By default there are none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AskedCodings {
+    pub brotli: bool,
+    pub gzip: bool,
+}
+
+impl AskedCodings {
+    /// All that forebay stores.
+    const ALL: Self = Self {
+        brotli: true,
+        gzip: true,
+    };
+
+    /// The `Accept-Encoding` that asks for them.
+    pub fn accept_encoding(self) -> &'static str {
+        match (self.brotli, self.gzip) {
+            (true, true) => "br, gzip",
+            (true, false) => "br",
+            (false, true) => "gzip",
+            (false, false) => "identity",
+        }
+    }
+
+    fn has(self, coding: Coding) -> bool {
+        match coding {
+            Coding::Identity => true,
+            Coding::Gzip => self.gzip,
+            Coding::Brotli => self.brotli,
+        }
+    }
+}
+
+/// Says which codings a fetch asks for that this request starts: each one in
+/// which a form would [answer](decide_form) the request.
+pub fn decide_asked_codings(request: &HeaderMap) -> AskedCodings {
+    AskedCodings {
+        brotli: is_answered_by(request, Coding::Brotli),
+        gzip: is_answered_by(request, Coding::Gzip),
     }
 }
 
@@ -369,6 +432,33 @@ pub fn decide_request(
     RequestDecision::LookUp(Key::of_request(host, uri))
 }
 
+/// What a request that was looked up and is passed asks the upstream for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookedUpPass {
+    /// What it came for: it goes as it came.
+    AsItCame,
+    /// A part of the identity form: it goes with its `Range` and its `If-Range`,
+    /// and with `Accept-Encoding: identity`.
+    PartOfIdentity,
+    /// The whole: it goes without its `Range` and its `If-Range`, and as it came
+    /// otherwise.
+    Whole,
+}
+
+/// Says what a request that was looked up asks the upstream for when it is
+/// passed. A GET with a `Range` counts its bytes in the identity form. Where it
+/// may hold bytes of another form, a date in its `If-Range` does not tell them
+/// apart, and it gets the whole.
+pub fn decide_looked_up_pass(method: &Method, headers: &HeaderMap) -> LookedUpPass {
+    if method != Method::GET || !headers.contains_key(header::RANGE) {
+        return LookedUpPass::AsItCame;
+    }
+    if accepts_some_coding(headers) && http_date(headers, header::IF_RANGE).is_some() {
+        return LookedUpPass::Whole;
+    }
+    LookedUpPass::PartOfIdentity
+}
+
 /// Whether a request may reach the upstream twice: it is a GET or a HEAD
 /// without a body.
 ///
@@ -407,7 +497,11 @@ fn loses_a_header(headers: &HeaderMap) -> bool {
 /// What happens to a response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResponseDecision {
-    Stored(Times),
+    /// It is stored with these times, and its body is the form with this coding.
+    Stored {
+        times: Times,
+        coding: Coding,
+    },
     NotStored(NotStoredReason),
 }
 
@@ -425,7 +519,8 @@ pub enum NotStoredReason {
     Private,
     /// It has a `Set-Cookie`.
     SetCookie,
-    /// It has a `Content-Encoding`.
+    /// It has a `Content-Encoding` that is not one coding that the fetch asked
+    /// for.
     ContentEncoding,
     /// Its `Vary` names something other than `Accept-Encoding`.
     Vary,
@@ -463,6 +558,12 @@ pub fn largest_body(size: u64) -> u64 {
     size / 10
 }
 
+/// The length of the longest identity form that forebay makes, in bytes.
+/// `largest_body` is the [`largest_body`] of the cache.
+pub fn longest_made_identity(largest_body: u64) -> u64 {
+    largest_body.min(LONGEST_MADE_IDENTITY)
+}
+
 /// What a route says of the times of a response that does not say so itself.
 /// By default it says nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -484,22 +585,24 @@ pub struct RouteTimes {
 /// head of the response came. `headers` are those that came from the
 /// upstream, before the headers of the connection are removed: a response
 /// whose `Connection` names its `Cache-Control` would lose a `private` with
-/// it. `route` is what the route of the request says. `largest_body` is the
-/// [`largest_body`] of the cache. A body whose length the headers do not say
-/// may still turn out to be larger.
+/// it. `asked` are the codings that the fetch asked for. `route` is what the
+/// route of the request says. `largest_body` is the [`largest_body`] of the
+/// cache. A body whose length the headers do not say may still turn out to be
+/// larger.
 pub fn decide_response(
     sent: SystemTime,
     arrived: SystemTime,
     status: StatusCode,
     headers: &HeaderMap,
+    asked: AskedCodings,
     route: RouteTimes,
     largest_body: u64,
 ) -> ResponseDecision {
-    match times(sent, arrived, status, headers, route) {
+    match judge(sent, arrived, status, headers, asked, route) {
         Ok(_) if content_length(headers).is_some_and(|length| length > largest_body) => {
             ResponseDecision::NotStored(NotStoredReason::TooLarge)
         }
-        Ok(times) => ResponseDecision::Stored(times),
+        Ok((times, coding)) => ResponseDecision::Stored { times, coding },
         Err(reason) => ResponseDecision::NotStored(reason),
     }
 }
@@ -514,8 +617,9 @@ pub fn content_length(headers: &HeaderMap) -> Option<u64> {
 /// What a response means to a fetch, and to the object that is there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FetchDecision {
-    /// It is stored, in place of the object.
-    Stored(Times),
+    /// It is stored with these times, in place of the object, and its body is
+    /// the form with this coding.
+    Stored { times: Times, coding: Coding },
     /// It is a 304, and the object is stored again with the
     /// [`refreshed_headers`] and these times.
     Refreshed(Times),
@@ -531,19 +635,28 @@ pub enum FetchDecision {
 #[derive(Clone, Copy, Debug)]
 pub struct Revalidated<'a> {
     pub headers: &'a HeaderMap,
-    /// `None` while the body is written.
+    /// That of the origin's form. `None` while it is written.
     pub body_length: Option<u64>,
 }
 
-/// Says what a response means to a fetch. `revalidated` is the object that the
-/// fetch asked about with the [`revalidation_conditions`], or `None` when it
-/// had none. The other arguments are those of [`decide_response`].
+/// What a fetch asked the upstream for.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Asked<'a> {
+    /// Those of its `Accept-Encoding`.
+    pub codings: AskedCodings,
+    /// The object that it asked about with the [`revalidation_conditions`], or
+    /// `None` when it had none.
+    pub revalidated: Option<Revalidated<'a>>,
+}
+
+/// Says what a response means to a fetch that asked for `asked`. The other
+/// arguments are those of [`decide_response`].
 pub fn decide_fetch(
     sent: SystemTime,
     arrived: SystemTime,
     status: StatusCode,
     headers: &HeaderMap,
-    revalidated: Option<Revalidated>,
+    asked: Asked,
     route: RouteTimes,
     largest_body: u64,
 ) -> FetchDecision {
@@ -551,13 +664,14 @@ pub fn decide_fetch(
         return FetchDecision::Failed;
     }
     if status == StatusCode::NOT_MODIFIED
-        && let Some(object) = revalidated
+        && let Some(object) = asked.revalidated
     {
         return decide_refresh(sent, arrived, object, headers, route, largest_body)
             .map_or(FetchDecision::NotRefreshed, FetchDecision::Refreshed);
     }
-    match decide_response(sent, arrived, status, headers, route, largest_body) {
-        ResponseDecision::Stored(times) => FetchDecision::Stored(times),
+    let codings = asked.codings;
+    match decide_response(sent, arrived, status, headers, codings, route, largest_body) {
+        ResponseDecision::Stored { times, coding } => FetchDecision::Stored { times, coding },
         ResponseDecision::NotStored(reason) => FetchDecision::NotStored(reason),
     }
 }
@@ -586,7 +700,7 @@ pub fn revalidation_conditions(status: StatusCode, headers: &HeaderMap) -> Heade
 /// about another one, or the result may not be stored.
 ///
 /// The arguments but for `object` are those of [`decide_response`], for the
-/// 304.
+/// 304. The object may have another coding than the fetch asked for.
 fn decide_refresh(
     sent: SystemTime,
     arrived: SystemTime,
@@ -613,7 +727,9 @@ fn decide_refresh(
         return None;
     }
     let headers = refreshed_headers(object, headers);
-    times(sent, arrived, StatusCode::OK, &headers, route).ok()
+    let codings = AskedCodings::ALL;
+    let judged = judge(sent, arrived, StatusCode::OK, &headers, codings, route);
+    judged.ok().map(|(times, _)| times)
 }
 
 /// The headers of an object once a 304 has refreshed it: those of the 304
@@ -643,45 +759,79 @@ pub fn refreshed_headers(object: &HeaderMap, headers: &HeaderMap) -> HeaderMap {
 /// `no-transform`. One whose type or whose `Cache-Control` cannot be read is
 /// not compressed.
 pub fn compresses(status: StatusCode, headers: &HeaderMap) -> bool {
-    status == StatusCode::OK
-        && has_compressed_type(headers)
-        && CacheControl::of(headers).is_some_and(|directives| !directives.has("no-transform"))
+    status == StatusCode::OK && has_compressed_type(headers) && !forbids_forms(headers)
 }
 
-/// Whether an object is to get a Brotli form. `status` and `headers` are those
-/// of the object, and `forms` are the forms that it has.
-pub fn needs_brotli_form(status: StatusCode, headers: &HeaderMap, forms: &[Form]) -> bool {
-    length_of_form(forms, Coding::Identity)
-        .is_some_and(|length| COMPRESSED_LENGTHS.contains(&length))
-        && forms.iter().all(|form| form.coding != Coding::Brotli)
-        && compresses(status, headers)
+/// Whether an object with this status and these headers may have a form with
+/// this coding that forebay made. The size of the object says nothing here: a
+/// form that is made or that is there already fits it.
+pub fn may_have_made(status: StatusCode, headers: &HeaderMap, coding: Coding) -> bool {
+    match coding {
+        Coding::Identity => !forbids_forms(headers),
+        Coding::Gzip => false,
+        Coding::Brotli => compresses(status, headers),
+    }
 }
 
-/// Says which form of an object a request gets, by its coding: the smallest
-/// that it accepts where that is smaller than the identity form, and the
-/// identity form otherwise. A request with a `Range` gets the identity form.
+/// Says which form forebay makes next for an object, by its coding, or gives
+/// `None` where the object lacks none that it is to have. `status` and `headers`
+/// are those of the object, and `forms` are the forms that it has, the origin's
+/// first. An object whose body is still written gets none.
 ///
-/// `forms` are the forms that the object has. One whose length is not known is
-/// the only one, and is what the request gets.
-pub fn decide_form(request: &HeaderMap, forms: &[Form]) -> Coding {
-    let identity = length_of_form(forms, Coding::Identity);
-    let Some(identity) = identity.filter(|_| !request.contains_key(header::RANGE)) else {
-        return Coding::Identity;
+/// The identity form goes first, as the Brotli form is made from it. An origin's
+/// form may turn out to give none, or one that is longer than the
+/// [`longest_made_identity`].
+pub fn decide_next_form(status: StatusCode, headers: &HeaderMap, forms: &[Form]) -> Option<Coding> {
+    if forms.iter().any(|form| form.length.is_none()) {
+        return None;
+    }
+    let next = match length_of_form(forms, Coding::Identity) {
+        None => Coding::Identity,
+        Some(length)
+            if COMPRESSED_LENGTHS.contains(&length)
+                && forms.iter().all(|form| form.coding != Coding::Brotli) =>
+        {
+            Coding::Brotli
+        }
+        Some(_) => return None,
     };
+    may_have_made(status, headers, next).then_some(next)
+}
+
+/// Says which forms an object keeps that a 304 has refreshed, by their codings.
+/// `status` is that of the object, `headers` are its [`refreshed_headers`], and
+/// `forms` are the forms that it had, the origin's first.
+pub fn decide_kept_forms(status: StatusCode, headers: &HeaderMap, forms: &[Form]) -> Vec<Coding> {
     forms
         .iter()
-        .filter_map(|form| Some((form.coding, form.length?)))
-        .filter(|&(coding, length)| length < identity && accepts(request, coding))
-        .min_by_key(|&(_, length)| length)
-        .map_or(Coding::Identity, |(coding, _)| coding)
+        .enumerate()
+        .filter(|&(at, form)| at == 0 || may_have_made(status, headers, form.coding))
+        .map(|(_, form)| form.coding)
+        .collect()
+}
+
+/// Says which form of an object a request gets, by its coding, or gives `None`
+/// where no form answers it. The identity form answers every request, and one
+/// with a coding a request that accepts the coding and has no `Range`. The
+/// request gets the smallest of those that answer it, and the identity form
+/// where none is smaller than that.
+///
+/// `forms` are the forms that the object has. One whose length is not known is
+/// the only one.
+pub fn decide_form(request: &HeaderMap, forms: &[Form]) -> Option<Coding> {
+    forms
+        .iter()
+        .filter(|form| is_answered_by(request, form.coding))
+        .min_by_key(|form| (form.length, form.coding != Coding::Identity))
+        .map(|form| form.coding)
 }
 
 /// The headers that a form of an object is sent with, whole or in part.
 /// `status` and `object` are the status and the headers of the object, and
 /// `is_made` is whether forebay made the form, and not the origin.
 ///
-/// `Content-Length` is the one that the object has, which is that of the form
-/// that the origin sent, if any.
+/// `Content-Length` is the one that the object has, which is that of the
+/// origin's form, if any.
 pub fn form_headers(
     status: StatusCode,
     object: &HeaderMap,
@@ -689,10 +839,11 @@ pub fn form_headers(
     is_made: bool,
 ) -> HeaderMap {
     let mut headers = object.clone();
-    if let Some(name) = coding.name() {
-        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(name));
-    }
     if is_made {
+        headers.remove(header::CONTENT_ENCODING);
+        if let Some(name) = coding.name() {
+            headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(name));
+        }
         for name in DIGEST_HEADERS {
             headers.remove(name);
         }
@@ -700,7 +851,7 @@ pub fn form_headers(
             headers.insert(header::ETAG, weak(etag));
         }
     }
-    if compresses(status, object) {
+    if compresses(status, object) || object.contains_key(header::CONTENT_ENCODING) {
         headers.insert(header::VARY, vary_on_encoding(object));
     }
     headers.remove(header::ACCEPT_RANGES);
@@ -916,6 +1067,12 @@ fn if_range_holds(request: &HeaderMap, object: &HeaderMap) -> bool {
     asked == modified && since(modified, date) >= Duration::from_secs(1)
 }
 
+/// Whether the headers of an object keep forebay from making a form of it. A
+/// `Cache-Control` that cannot be read does.
+fn forbids_forms(headers: &HeaderMap) -> bool {
+    CacheControl::of(headers).is_none_or(|directives| directives.has("no-transform"))
+}
+
 /// Whether the `Content-Type` is one that forebay compresses.
 fn has_compressed_type(headers: &HeaderMap) -> bool {
     let line = only_line(headers, header::CONTENT_TYPE);
@@ -942,6 +1099,11 @@ fn media_type(value: &[u8]) -> Option<(String, String)> {
 /// its length is not known.
 fn length_of_form(forms: &[Form], coding: Coding) -> Option<u64> {
     forms.iter().find(|form| form.coding == coding)?.length
+}
+
+/// Whether a form with this coding answers a request.
+fn is_answered_by(request: &HeaderMap, coding: Coding) -> bool {
+    coding == Coding::Identity || (!request.contains_key(header::RANGE) && accepts(request, coding))
 }
 
 /// Whether a request accepts a form with a coding: its `Accept-Encoding` names
@@ -1080,13 +1242,17 @@ fn is_weak(tag: &[u8]) -> bool {
     tag.starts_with(b"W/")
 }
 
-fn times(
+/// The times and the coding of a response that may be stored as far as its body
+/// is not too large, or why it may not. The arguments are those of
+/// [`decide_response`].
+fn judge(
     sent: SystemTime,
     arrived: SystemTime,
     status: StatusCode,
     headers: &HeaderMap,
+    asked: AskedCodings,
     route: RouteTimes,
-) -> Result<Times, NotStoredReason> {
+) -> Result<(Times, Coding), NotStoredReason> {
     if !STORED_STATUSES.contains(&status) {
         return Err(NotStoredReason::Status);
     }
@@ -1100,9 +1266,9 @@ fn times(
     if headers.contains_key(header::SET_COOKIE) {
         return Err(NotStoredReason::SetCookie);
     }
-    if headers.contains_key(header::CONTENT_ENCODING) {
-        return Err(NotStoredReason::ContentEncoding);
-    }
+    let coding = Coding::of_body(headers)
+        .filter(|&coding| asked.has(coding))
+        .ok_or(NotStoredReason::ContentEncoding)?;
     if !members(headers, header::VARY)
         .all(|name| name.eq_ignore_ascii_case(header::ACCEPT_ENCODING.as_ref()))
     {
@@ -1139,13 +1305,14 @@ fn times(
     if keep <= arrived {
         return Err(NotStoredReason::NotReusable);
     }
-    Ok(Times {
+    let times = Times {
         born,
         fresh,
         while_revalidate,
         if_error,
         keep,
-    })
+    };
+    Ok((times, coding))
 }
 
 /// How long a response is fresh from when it was born, or `None` when it
@@ -1713,6 +1880,23 @@ mod tests {
         }
     }
 
+    /// The decision that stores a response without a coding, with these
+    /// [`times`].
+    fn stored(distances: [i64; 5]) -> ResponseDecision {
+        ResponseDecision::Stored {
+            times: times(distances),
+            coding: Coding::Identity,
+        }
+    }
+
+    /// What a fetch without codings asked for.
+    fn asked(revalidated: Option<Revalidated>) -> Asked {
+        Asked {
+            revalidated,
+            ..Asked::default()
+        }
+    }
+
     /// Decides on a 200 that arrived in no time.
     fn decide(lines: &[&'static str]) -> ResponseDecision {
         decide_response(
@@ -1720,6 +1904,7 @@ mod tests {
             at(0),
             StatusCode::OK,
             &headers(lines),
+            AskedCodings::default(),
             RouteTimes::default(),
             LARGEST_BODY,
         )
@@ -1728,7 +1913,7 @@ mod tests {
     #[track_caller]
     fn check_stored(cases: &[(&[&'static str], [i64; 5])]) {
         for &(lines, expected) in cases {
-            let expected = ResponseDecision::Stored(times(expected));
+            let expected = stored(expected);
             assert_eq!(decide(lines), expected, "{lines:?}");
         }
     }
@@ -1793,7 +1978,7 @@ mod tests {
                     at(0),
                     status,
                     &headers,
-                    Some(object),
+                    asked(Some(object)),
                     RouteTimes::default(),
                     LARGEST_BODY,
                 );
@@ -1817,7 +2002,10 @@ mod tests {
 
     #[test]
     fn a_response_replaces_the_object_or_removes_it_or_is_a_failure() {
-        let stored = FetchDecision::Stored(times([0, 60, 60, 60, 60]));
+        let stored = FetchDecision::Stored {
+            times: times([0, 60, 60, 60, 60]),
+            coding: Coding::Identity,
+        };
         let not_stored = FetchDecision::NotStored;
         let cases = [
             (200, "max-age=60", stored),
@@ -1842,7 +2030,7 @@ mod tests {
                     at(0),
                     status,
                     &headers,
-                    revalidated,
+                    asked(revalidated),
                     RouteTimes::default(),
                     LARGEST_BODY,
                 );
@@ -1882,7 +2070,7 @@ mod tests {
                 at(0),
                 status,
                 &headers,
-                revalidated,
+                asked(revalidated),
                 RouteTimes::default(),
                 LARGEST_BODY,
             );
@@ -2004,7 +2192,7 @@ mod tests {
         for code in 100..600 {
             let status = StatusCode::from_u16(code).unwrap();
             let expected = if [200, 301, 308, 404, 410].contains(&code) {
-                ResponseDecision::Stored(times([0, 60, 60, 60, 60]))
+                stored([0, 60, 60, 60, 60])
             } else {
                 ResponseDecision::NotStored(NotStoredReason::Status)
             };
@@ -2013,6 +2201,7 @@ mod tests {
                 at(0),
                 status,
                 &headers,
+                AskedCodings::default(),
                 RouteTimes::default(),
                 LARGEST_BODY,
             );
@@ -2337,12 +2526,10 @@ mod tests {
         }
     }
 
-    /// The forms of an object: the identity form and those with these codings,
-    /// each with its length.
-    fn forms(identity: u64, others: &[(Coding, u64)]) -> Vec<Form> {
-        [(Coding::Identity, identity)]
+    /// The forms of an object by their codings and lengths, the origin's first.
+    fn forms(forms: &[(Coding, u64)]) -> Vec<Form> {
+        forms
             .iter()
-            .chain(others)
             .map(|&(coding, length)| Form {
                 coding,
                 length: Some(length),
@@ -2350,44 +2537,149 @@ mod tests {
             .collect()
     }
 
-    /// The only form of an object that is still written.
-    const UNFINISHED: Form = Form {
-        coding: Coding::Identity,
-        length: None,
-    };
+    /// The only form of an object whose body is still written.
+    fn unfinished(coding: Coding) -> Vec<Form> {
+        let length = None;
+        vec![Form { coding, length }]
+    }
+
+    const HTML: &str = "content-type: text/html";
+    const NO_TRANSFORM: &str = "cache-control: max-age=60, no-transform";
+
+    /// The status and the headers of objects that forebay compresses.
+    const COMPRESSED: &[(u16, &[&str])] =
+        &[(200, &[HTML]), (200, &[HTML, "cache-control: max-age=60"])];
+
+    /// Those of objects that it doesn't compress, and that may have an identity
+    /// form that it made.
+    const NOT_COMPRESSED: &[(u16, &[&str])] = &[
+        (200, &["content-type: image/png"]),
+        (200, &[]),
+        (301, &[]),
+        (404, &[HTML]),
+    ];
+
+    /// Those of objects that may have no form that forebay made.
+    const NOT_TRANSFORMED: &[(u16, &[&str])] = &[
+        (200, &[HTML, NO_TRANSFORM]),
+        (200, &["content-type: image/png", NO_TRANSFORM]),
+        (404, &[HTML, NO_TRANSFORM]),
+        (200, &[HTML, "cache-control: x=\"max-age=60"]),
+    ];
 
     #[test]
-    fn an_object_from_1_kb_to_100_mb_without_a_brotli_form_gets_one() {
-        let (gzip, brotli) = (Coding::Gzip, Coding::Brotli);
-        let html = headers(&["content-type: text/html"]);
-        for (forms, expected) in [
-            (forms(0, &[]), false),
-            (forms(999, &[]), false),
-            (forms(1000, &[]), true),
-            (forms(100_000_000, &[]), true),
-            (forms(100_000_001, &[]), false),
-            (forms(1000, &[(brotli, 10)]), false),
-            (forms(1000, &[(brotli, 2000)]), false),
-            (forms(1000, &[(gzip, 10)]), true),
-            (forms(1000, &[(gzip, 10), (brotli, 10)]), false),
-            (forms(999, &[(gzip, 1000)]), false),
-            (vec![UNFINISHED], false),
-        ] {
-            let found = needs_brotli_form(StatusCode::OK, &html, &forms);
-            assert_eq!(found, expected, "{forms:?}");
-        }
-        for (status, lines) in [
-            (404, &["content-type: text/html"][..]),
-            (200, &["content-type: image/png"]),
-            (200, &[]),
+    fn an_object_gets_the_identity_form_and_then_a_brotli_form() {
+        use Coding::{Brotli, Gzip, Identity};
+        // The next form of an object that forebay compresses, and of one that it
+        // doesn't.
+        for (forms, next_of_compressed, next_of_others) in [
+            (forms(&[(Identity, 1000)]), Some(Brotli), None),
+            (forms(&[(Identity, 1000), (Brotli, 10)]), None, None),
+            (forms(&[(Identity, 1000), (Brotli, 2000)]), None, None),
+            (forms(&[(Gzip, 10)]), Some(Identity), Some(Identity)),
+            (forms(&[(Gzip, 10), (Identity, 1000)]), Some(Brotli), None),
             (
-                200,
-                &["content-type: text/html", "cache-control: no-transform"],
+                forms(&[(Gzip, 10), (Identity, 1000), (Brotli, 9)]),
+                None,
+                None,
             ),
+            (forms(&[(Brotli, 10)]), Some(Identity), Some(Identity)),
+            (forms(&[(Brotli, 10), (Identity, 1000)]), None, None),
+            // The size of the identity form counts for the Brotli form alone.
+            (forms(&[(Identity, 0)]), None, None),
+            (forms(&[(Identity, 999)]), None, None),
+            (forms(&[(Identity, 100_000_000)]), Some(Brotli), None),
+            (forms(&[(Identity, 100_000_001)]), None, None),
+            (forms(&[(Gzip, 1000), (Identity, 999)]), None, None),
+            (forms(&[(Gzip, 1000), (Identity, 100_000_001)]), None, None),
+            (forms(&[(Gzip, 0)]), Some(Identity), Some(Identity)),
+            (
+                forms(&[(Gzip, 100_000_001)]),
+                Some(Identity),
+                Some(Identity),
+            ),
+            (unfinished(Identity), None, None),
+            (unfinished(Gzip), None, None),
+            (unfinished(Brotli), None, None),
         ] {
-            let status = StatusCode::from_u16(status).unwrap();
-            let found = needs_brotli_form(status, &headers(lines), &forms(1000, &[]));
-            assert!(!found, "{status} {lines:?}");
+            for (objects, expected) in [
+                (COMPRESSED, next_of_compressed),
+                (NOT_COMPRESSED, next_of_others),
+                (NOT_TRANSFORMED, None),
+            ] {
+                for &(status, lines) in objects {
+                    let status = StatusCode::from_u16(status).unwrap();
+                    let found = decide_next_form(status, &headers(lines), &forms);
+                    assert_eq!(found, expected, "{status} {lines:?} {forms:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_object_that_is_refreshed_keeps_the_forms_that_it_may_still_have() {
+        use Coding::{Brotli, Gzip, Identity};
+        type Codings = &'static [Coding];
+        let cases: &[(Codings, Codings, Codings)] = &[
+            // The forms, and which of them an object keeps that forebay doesn't
+            // compress, and one that may have no form that it made.
+            (&[Identity], &[Identity], &[Identity]),
+            (&[Identity, Brotli], &[Identity], &[Identity]),
+            (&[Gzip], &[Gzip], &[Gzip]),
+            (&[Gzip, Identity], &[Gzip, Identity], &[Gzip]),
+            (&[Gzip, Identity, Brotli], &[Gzip, Identity], &[Gzip]),
+            (&[Brotli], &[Brotli], &[Brotli]),
+            (&[Brotli, Identity], &[Brotli, Identity], &[Brotli]),
+        ];
+        for &(codings, of_not_compressed, of_not_transformed) in cases {
+            for (objects, expected) in [
+                (COMPRESSED, codings),
+                (NOT_COMPRESSED, of_not_compressed),
+                (NOT_TRANSFORMED, of_not_transformed),
+            ] {
+                for &(status, lines) in objects {
+                    // Whatever their lengths are.
+                    for length in [0, 999, 1000, 100_000_001] {
+                        let forms: Vec<_> = codings.iter().map(|&it| (it, length)).collect();
+                        let status = StatusCode::from_u16(status).unwrap();
+                        let kept = decide_kept_forms(status, &headers(lines), &self::forms(&forms));
+                        assert_eq!(kept, expected, "{status} {lines:?} {forms:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn forebay_makes_a_form_without_a_coding_or_with_brotli() {
+        for (objects, may_have_identity, may_have_brotli) in [
+            (COMPRESSED, true, true),
+            (NOT_COMPRESSED, true, false),
+            (NOT_TRANSFORMED, false, false),
+        ] {
+            for &(status, lines) in objects {
+                let status = StatusCode::from_u16(status).unwrap();
+                let codings = [Coding::Identity, Coding::Brotli, Coding::Gzip];
+                assert_eq!(
+                    codings.map(|coding| may_have_made(status, &headers(lines), coding)),
+                    [may_have_identity, may_have_brotli, false],
+                    "{status} {lines:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_identity_form_that_forebay_makes_has_no_more_than_100_mb_and_the_largest_body() {
+        for (largest_body, expected) in [
+            (0, 0),
+            (1000, 1000),
+            (99_999_999, 99_999_999),
+            (100_000_000, 100_000_000),
+            (100_000_001, 100_000_000),
+            (u64::MAX, 100_000_000),
+        ] {
+            assert_eq!(longest_made_identity(largest_body), expected);
         }
     }
 
@@ -2508,77 +2800,308 @@ mod tests {
 
     #[test]
     fn a_request_gets_a_form_that_it_accepts_and_that_is_smaller() {
-        let (gzip, brotli) = (Coding::Gzip, Coding::Brotli);
+        use Coding::{Brotli, Gzip, Identity};
         for &(lines, accepts_brotli, accepts_gzip) in ACCEPTED {
             let request = headers(lines);
-            let accepted = |is_accepted, coding| {
-                if is_accepted {
-                    coding
-                } else {
-                    Coding::Identity
-                }
-            };
             for (forms, expected) in [
-                (forms(9, &[(brotli, 8)]), accepted(accepts_brotli, brotli)),
-                (forms(9, &[(gzip, 8)]), accepted(accepts_gzip, gzip)),
-                (forms(9, &[(brotli, 9)]), Coding::Identity),
-                (forms(9, &[(brotli, 10)]), Coding::Identity),
-                (forms(0, &[(brotli, 1)]), Coding::Identity),
-                (forms(9, &[]), Coding::Identity),
-                (vec![UNFINISHED], Coding::Identity),
+                (
+                    [(Identity, 9), (Brotli, 8)],
+                    if accepts_brotli { Brotli } else { Identity },
+                ),
+                (
+                    [(Gzip, 8), (Identity, 9)],
+                    if accepts_gzip { Gzip } else { Identity },
+                ),
             ] {
-                let found = decide_form(&request, &forms);
-                assert_eq!(found, expected, "{lines:?} {forms:?}");
+                let found = decide_form(&request, &self::forms(&forms));
+                assert_eq!(found, Some(expected), "{lines:?} {forms:?}");
+            }
+            for (coding, is_accepted) in [(Brotli, accepts_brotli), (Gzip, accepts_gzip)] {
+                let found = decide_form(&request, &forms(&[(coding, 9)]));
+                assert_eq!(found, is_accepted.then_some(coding), "{lines:?} {coding:?}");
             }
         }
     }
 
     #[test]
-    fn a_request_gets_the_smallest_of_several_forms_whatever_their_weights() {
-        let (gzip, brotli) = (Coding::Gzip, Coding::Brotli);
-        for (line, [gzip_length, brotli_length], expected) in [
-            ("accept-encoding: gzip, br", [8, 7], brotli),
-            ("accept-encoding: gzip, br", [7, 8], gzip),
-            ("accept-encoding: gzip, br;q=0.1", [8, 7], brotli),
-            ("accept-encoding: gzip, br", [7, 9], gzip),
-            ("accept-encoding: gzip, br", [9, 7], brotli),
-            ("accept-encoding: gzip", [8, 7], gzip),
-            ("accept-encoding: gzip, br", [9, 9], Coding::Identity),
+    fn a_request_gets_the_smallest_form_that_answers_it_and_none_where_none_does() {
+        use Coding::{Brotli, Gzip, Identity};
+        let (identity, gzip, brotli) = (Some(Identity), Some(Gzip), Some(Brotli));
+        // What a request gets that accepts nothing, gzip, Brotli and both.
+        for (forms, expected) in [
+            (forms(&[(Identity, 9)]), [identity; 4]),
+            (
+                forms(&[(Identity, 9), (Brotli, 8)]),
+                [identity, identity, brotli, brotli],
+            ),
+            (forms(&[(Identity, 8), (Brotli, 9)]), [identity; 4]),
+            (forms(&[(Identity, 9), (Brotli, 9)]), [identity; 4]),
+            (forms(&[(Identity, 0), (Brotli, 1)]), [identity; 4]),
+            (forms(&[(Gzip, 9)]), [None, gzip, None, gzip]),
+            (
+                forms(&[(Gzip, 8), (Identity, 9)]),
+                [identity, gzip, identity, gzip],
+            ),
+            (forms(&[(Gzip, 9), (Identity, 8)]), [identity; 4]),
+            (forms(&[(Gzip, 9), (Identity, 9)]), [identity; 4]),
+            (
+                forms(&[(Gzip, 7), (Identity, 9), (Brotli, 8)]),
+                [identity, gzip, brotli, gzip],
+            ),
+            (
+                forms(&[(Gzip, 8), (Identity, 9), (Brotli, 7)]),
+                [identity, gzip, brotli, brotli],
+            ),
+            (
+                forms(&[(Gzip, 7), (Identity, 8), (Brotli, 9)]),
+                [identity, gzip, identity, gzip],
+            ),
+            (
+                forms(&[(Gzip, 9), (Identity, 8), (Brotli, 7)]),
+                [identity, identity, brotli, brotli],
+            ),
+            (
+                forms(&[(Gzip, 8), (Identity, 7), (Brotli, 9)]),
+                [identity; 4],
+            ),
+            (
+                forms(&[(Gzip, 9), (Identity, 9), (Brotli, 9)]),
+                [identity; 4],
+            ),
+            (forms(&[(Brotli, 9)]), [None, None, brotli, brotli]),
+            (
+                forms(&[(Brotli, 8), (Identity, 9)]),
+                [identity, identity, brotli, brotli],
+            ),
+            (forms(&[(Brotli, 9), (Identity, 8)]), [identity; 4]),
+            (unfinished(Identity), [identity; 4]),
+            (unfinished(Gzip), [None, gzip, None, gzip]),
+            (unfinished(Brotli), [None, None, brotli, brotli]),
         ] {
-            let forms = forms(9, &[(gzip, gzip_length), (brotli, brotli_length)]);
-            let found = decide_form(&headers(&[line]), &forms);
-            assert_eq!(found, expected, "{line} {forms:?}");
+            let has_identity = forms.iter().any(|form| form.coding == Identity);
+            for (accepted, expected) in [
+                "accept-encoding: identity",
+                "accept-encoding: gzip",
+                "accept-encoding: br",
+                // The weights choose nothing.
+                "accept-encoding: gzip, br;q=0.1",
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                let found = decide_form(&headers(&[accepted]), &forms);
+                assert_eq!(found, expected, "{accepted} {forms:?}");
+                for range in ["range: bytes=0-4", "range: bytes=0-1,3-4", "range:"] {
+                    let found = decide_form(&headers(&[accepted, range]), &forms);
+                    let expected = has_identity.then_some(Identity);
+                    assert_eq!(found, expected, "{accepted} {range} {forms:?}");
+                }
+            }
         }
     }
 
     #[test]
-    fn a_request_with_a_range_gets_the_identity_form() {
-        let forms = forms(9, &[(Coding::Gzip, 8), (Coding::Brotli, 7)]);
-        for &(lines, ..) in ACCEPTED {
+    fn a_fetch_asks_for_the_codings_that_its_request_accepts() {
+        for &(lines, brotli, gzip) in ACCEPTED {
+            let expected = AskedCodings { brotli, gzip };
+            assert_eq!(decide_asked_codings(&headers(lines)), expected, "{lines:?}");
+        }
+        let cases: &[(&[&str], &str)] = &[
+            (&[], "identity"),
+            (&["accept-encoding: br"], "br"),
+            (&["accept-encoding: gzip"], "gzip"),
+            (&["accept-encoding: br, gzip"], "br, gzip"),
+            (&["accept-encoding: gzip, br"], "br, gzip"),
+            (&["accept-encoding: *"], "br, gzip"),
+            (&["accept-encoding: br;q=0, *"], "gzip"),
+            (&["accept-encoding: zstd"], "identity"),
+        ];
+        for &(lines, expected) in cases {
+            let asked = decide_asked_codings(&headers(lines));
+            assert_eq!(asked.accept_encoding(), expected, "{lines:?}");
             for range in ["range: bytes=0-4", "range: bytes=0-1,3-4", "range:"] {
-                let request = headers(&[lines, &[range]].concat());
-                let found = decide_form(&request, &forms);
-                assert_eq!(found, Coding::Identity, "{lines:?} {range}");
+                let asked = decide_asked_codings(&headers(&[lines, &[range]].concat()));
+                assert_eq!(asked.accept_encoding(), "identity", "{lines:?} {range}");
             }
+        }
+    }
+
+    #[test]
+    fn a_response_is_stored_with_one_coding_that_the_fetch_asked_for() {
+        use Coding::{Brotli, Gzip, Identity};
+        let cases: &[(&[&str], Option<Coding>)] = &[
+            (&[], Some(Identity)),
+            (&["content-encoding: gzip"], Some(Gzip)),
+            (&["content-encoding: GZIP"], Some(Gzip)),
+            (&["content-encoding: br"], Some(Brotli)),
+            (&["content-encoding: Br"], Some(Brotli)),
+            (&["content-encoding: x-gzip"], None),
+            (&["content-encoding: deflate"], None),
+            (&["content-encoding: zstd"], None),
+            (&["content-encoding: identity"], None),
+            (&["content-encoding: brotli"], None),
+            (&["content-encoding: gzip, br"], None),
+            (&["content-encoding: gzip,"], None),
+            (&["content-encoding:"], None),
+            (&["content-encoding: gzip", "content-encoding: br"], None),
+            (&["content-encoding: gzip", "content-encoding: gzip"], None),
+            (&["content-encoding: gzip", "content-encoding:"], None),
+        ];
+        let times = times([0, 60, 60, 60, 60]);
+        for &(lines, of_body) in cases {
+            let headers = headers(&[lines, &["cache-control: max-age=60"]].concat());
+            assert_eq!(Coding::of_body(&headers), of_body, "{lines:?}");
+            for (brotli, gzip, codings) in [
+                (true, true, &[Identity, Gzip, Brotli][..]),
+                (false, true, &[Identity, Gzip]),
+                (true, false, &[Identity, Brotli]),
+                (false, false, &[Identity]),
+            ] {
+                let codings_asked = AskedCodings { brotli, gzip };
+                let decision = decide_fetch(
+                    at(0),
+                    at(0),
+                    StatusCode::OK,
+                    &headers,
+                    Asked {
+                        codings: codings_asked,
+                        revalidated: None,
+                    },
+                    RouteTimes::default(),
+                    LARGEST_BODY,
+                );
+                let expected = match of_body.filter(|coding| codings.contains(coding)) {
+                    Some(coding) => FetchDecision::Stored { times, coding },
+                    None => FetchDecision::NotStored(NotStoredReason::ContentEncoding),
+                };
+                assert_eq!(decision, expected, "{lines:?} {codings_asked:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_304_refreshes_an_object_whatever_coding_the_fetch_asked_for() {
+        let kept = 60 + 7 * DAY;
+        let refreshed = FetchDecision::Refreshed(times([0, 60, 60, 60, kept]));
+        for coding in ["content-encoding: gzip", "content-encoding: br"] {
+            let object = headers(&["cache-control: max-age=60", "etag: \"a\"", coding]);
+            for (brotli, gzip) in [(false, false), (false, true), (true, false), (true, true)] {
+                for lines in [&[][..], &["content-encoding: br"], &["content-encoding: x"]] {
+                    let decision = decide_fetch(
+                        at(0),
+                        at(0),
+                        StatusCode::NOT_MODIFIED,
+                        &headers(lines),
+                        Asked {
+                            codings: AskedCodings { brotli, gzip },
+                            revalidated: Some(whole(&object)),
+                        },
+                        RouteTimes::default(),
+                        LARGEST_BODY,
+                    );
+                    assert_eq!(decision, refreshed, "{coding} {brotli} {gzip} {lines:?}");
+                    assert_eq!(refreshed_headers(&object, &headers(lines)), object);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_looked_up_request_with_a_range_is_passed_for_the_identity_form_or_for_the_whole() {
+        use LookedUpPass::{AsItCame, PartOfIdentity, Whole};
+        let range = "range: bytes=0-4";
+        let (brotli, identity) = ("accept-encoding: br", "accept-encoding: identity");
+        let date = "if-range: Tue, 14 Nov 2023 22:13:20 GMT";
+        let cases: &[(&[&str], LookedUpPass)] = &[
+            (&[], AsItCame),
+            (&[brotli], AsItCame),
+            (&[brotli, date], AsItCame),
+            (&[range], PartOfIdentity),
+            (&["range: lines=0-4"], PartOfIdentity),
+            (&[range, brotli], PartOfIdentity),
+            (&[range, brotli, date], Whole),
+            (&[range, "accept-encoding: *", date], Whole),
+            (&[range, "accept-encoding: zstd", date], Whole),
+            (
+                &[range, brotli, "if-range: Tuesday, 14-Nov-23 22:13:20 GMT"],
+                Whole,
+            ),
+            (&[range, date], PartOfIdentity),
+            (&[range, identity, date], PartOfIdentity),
+            (&[range, "accept-encoding: br;q=0", date], PartOfIdentity),
+            (&[range, brotli, "if-range: \"a\""], PartOfIdentity),
+            (&[range, brotli, "if-range: W/\"a\""], PartOfIdentity),
+            (&[range, brotli, "if-range:"], PartOfIdentity),
+        ];
+        for &(lines, expected) in cases {
+            let found = decide_looked_up_pass(&Method::GET, &headers(lines));
+            assert_eq!(found, expected, "{lines:?}");
+            let found = decide_looked_up_pass(&Method::HEAD, &headers(lines));
+            assert_eq!(found, AsItCame, "a HEAD with {lines:?}");
         }
     }
 
     #[test]
     fn a_form_is_sent_with_its_coding() {
-        for (coding, name) in [
-            (Coding::Identity, None),
-            (Coding::Gzip, Some("gzip")),
-            (Coding::Brotli, Some("br")),
+        for (sent_by_the_origin, coding, is_made, expected) in [
+            (None, Coding::Identity, false, None),
+            (None, Coding::Brotli, true, Some("br")),
+            (Some("gzip"), Coding::Gzip, false, Some("gzip")),
+            (Some("GZIP"), Coding::Gzip, false, Some("GZIP")),
+            (Some("GZIP"), Coding::Identity, true, None),
+            (Some("GZIP"), Coding::Brotli, true, Some("br")),
+            (Some("br"), Coding::Brotli, false, Some("br")),
+            (Some("br"), Coding::Identity, true, None),
         ] {
-            assert_eq!(coding.name(), name);
-            for is_made in [false, true] {
-                let sent = form_headers(StatusCode::OK, &HeaderMap::new(), coding, is_made);
-                let mut expected = HeaderMap::new();
-                match name {
-                    Some(name) => expected.insert("content-encoding", name.parse().unwrap()),
-                    None => expected.insert("accept-ranges", "bytes".parse().unwrap()),
-                };
-                assert_eq!(sent, expected, "{coding:?} {is_made}");
+            let mut object = HeaderMap::new();
+            if let Some(coding) = sent_by_the_origin {
+                object.insert("content-encoding", coding.parse().unwrap());
+            }
+            let sent = form_headers(StatusCode::OK, &object, coding, is_made);
+            let found = sent.get("content-encoding");
+            let found = found.map(|value| value.to_str().unwrap());
+            assert_eq!(found, expected, "{sent_by_the_origin:?} {coding:?}");
+        }
+    }
+
+    #[test]
+    fn each_form_of_an_object_that_came_with_a_coding_has_headers_of_its_own() {
+        use Coding::{Brotli, Gzip, Identity};
+        let gzip: &[(Coding, bool)] = &[(Gzip, false), (Identity, true), (Brotli, true)];
+        let brotli: &[(Coding, bool)] = &[(Brotli, false), (Identity, true)];
+        for (encoding, forms) in [
+            ("content-encoding: gzip", gzip),
+            ("content-encoding: br", brotli),
+        ] {
+            let of_origin = [
+                encoding,
+                "etag: \"a\"",
+                "content-md5: a",
+                "content-digest: sha-256=:YQ==:",
+                "repr-digest: sha-256=:YQ==:",
+                "digest: sha-256=YQ==",
+            ];
+            // `Vary` is there whether forebay compresses the object or not.
+            for (status, of_object) in [COMPRESSED, NOT_COMPRESSED, NOT_TRANSFORMED].concat() {
+                let others = [of_object, &["last-modified: x", "x-a: 1"]].concat();
+                let object = headers(&[&others, &of_origin[..], &["accept-ranges: x"]].concat());
+                for &(coding, is_made) in forms {
+                    let mut expected = [&others[..], &["vary: Accept-Encoding"]].concat();
+                    match (is_made, coding) {
+                        (false, _) => expected.extend(of_origin),
+                        (true, Identity) => expected.push("etag: W/\"a\""),
+                        (true, _) => {
+                            expected.extend(["etag: W/\"a\"", "content-encoding: br"]);
+                        }
+                    }
+                    if status == 200 && coding == Identity {
+                        expected.push("accept-ranges: bytes");
+                    }
+                    let status = StatusCode::from_u16(status).unwrap();
+                    let sent = form_headers(status, &object, coding, is_made);
+                    let about = format!("{status} {of_object:?} {encoding} {coding:?}");
+                    assert_eq!(sent, headers(&expected), "{about}");
+                }
             }
         }
     }
@@ -2612,13 +3135,12 @@ mod tests {
             let of_form = |is_made| form_headers(StatusCode::OK, &object, Coding::Brotli, is_made);
             let made = headers(&[&others, &encoded[..], weak].concat());
             assert_eq!(of_form(true), made, "{etag:?}");
-            let sent_by_the_origin = [&others, &digests[..], &encoded, etag].concat();
-            assert_eq!(of_form(false), headers(&sent_by_the_origin), "{etag:?}");
+            assert_eq!(of_form(false), object, "{etag:?}");
         }
     }
 
     #[test]
-    fn a_response_names_accept_encoding_in_one_vary_where_forebay_compresses() {
+    fn a_response_names_accept_encoding_in_one_vary_where_the_next_may_have_a_coding() {
         let html = "content-type: text/html";
         let cases: &[(&[&str], &[&str])] = &[
             (&[], &["vary: Accept-Encoding"]),
@@ -2643,15 +3165,21 @@ mod tests {
                 let lines = sent.get_all("vary").iter();
                 HeaderMap::from_iter(lines.map(|line| (header::VARY, line.clone())))
             };
-            for (coding, is_made) in [
-                (Coding::Identity, false),
-                (Coding::Brotli, true),
-                (Coding::Brotli, false),
-            ] {
+            for (coding, is_made) in [(Coding::Identity, false), (Coding::Brotli, true)] {
                 let found = vary(StatusCode::OK, &[html], coding, is_made);
                 assert_eq!(found, headers(expected), "{stored:?} {coding:?}");
             }
-            // It stays as it is where forebay does not compress.
+            // The origin's form has a coding.
+            for (status, coding, is_made) in [
+                (200, Coding::Gzip, false),
+                (200, Coding::Identity, true),
+                (404, Coding::Gzip, false),
+            ] {
+                let status = StatusCode::from_u16(status).unwrap();
+                let found = vary(status, &["content-encoding: gzip"], coding, is_made);
+                assert_eq!(found, headers(expected), "{stored:?} {status} {coding:?}");
+            }
+            // It stays as it is where neither holds.
             for (status, more) in [
                 (404, &[html][..]),
                 (200, &["content-type: image/png"]),
@@ -2677,12 +3205,13 @@ mod tests {
                 (404, Coding::Brotli, None),
             ] {
                 let status = StatusCode::from_u16(status).unwrap();
-                let is_made = coding != Coding::Identity;
-                let sent = form_headers(status, &headers(lines), coding, is_made);
-                let found = sent
-                    .get("accept-ranges")
-                    .map(|value| value.to_str().unwrap());
-                assert_eq!(found, expected, "{lines:?} {status} {coding:?}");
+                for is_made in [false, true] {
+                    let sent = form_headers(status, &headers(lines), coding, is_made);
+                    let found = sent
+                        .get("accept-ranges")
+                        .map(|value| value.to_str().unwrap());
+                    assert_eq!(found, expected, "{lines:?} {status} {coding:?} {is_made}");
+                }
             }
         }
     }
@@ -2693,7 +3222,6 @@ mod tests {
         for (coding, is_made, etag) in [
             (Coding::Identity, false, "etag: \"a\""),
             (Coding::Brotli, true, "etag: W/\"a\""),
-            (Coding::Brotli, false, "etag: \"a\""),
         ] {
             let form = form_headers(StatusCode::OK, &headers(object), coding, is_made);
             let expected = headers(&[etag, "vary: Accept-Encoding"]);
@@ -3276,6 +3804,7 @@ mod tests {
             at(0),
             StatusCode::from_u16(status).unwrap(),
             &headers(lines),
+            AskedCodings::default(),
             route_times(route),
             LARGEST_BODY,
         )
@@ -3311,7 +3840,7 @@ mod tests {
             (&["age: 3600", etag], [-HOUR, 0, 0, 0, 7 * DAY]),
         ];
         for &(lines, expected) in cases {
-            let expected = ResponseDecision::Stored(times(expected));
+            let expected = stored(expected);
             assert_eq!(
                 decide_with_route(200, lines, [Some(3600), None, None]),
                 expected,
@@ -3375,7 +3904,6 @@ mod tests {
 
     #[test]
     fn a_lifetime_of_zero_needs_a_validator_or_a_stale_use() {
-        let stored = |times: [i64; 5]| ResponseDecision::Stored(self::times(times));
         let not_reusable = ResponseDecision::NotStored(NotStoredReason::NotReusable);
         let cases: &[(&[&str], ResponseDecision)] = &[
             (&["etag: \"a\""], stored([0, 0, 0, 0, 7 * DAY])),
@@ -3397,7 +3925,7 @@ mod tests {
 
     #[test]
     fn a_lifetime_of_a_route_is_bounded_as_a_max_age_is() {
-        let expected = ResponseDecision::Stored(times([0, MAX, MAX, MAX, MAX]));
+        let expected = stored([0, MAX, MAX, MAX, MAX]);
         for lifetime in [1 << 31, (1 << 31) + 1, u64::MAX] {
             assert_eq!(
                 decide_with_route(200, &[], [Some(lifetime), None, None]),
@@ -3416,7 +3944,7 @@ mod tests {
                 at(0),
                 StatusCode::NOT_MODIFIED,
                 &headers(lines),
-                Some(whole(&headers(object))),
+                asked(Some(whole(&headers(object)))),
                 route_times([lifetime, None, None]),
                 LARGEST_BODY,
             )
@@ -3501,7 +4029,7 @@ mod tests {
         ];
         for (lines, [while_revalidate, if_error], expected) in cases {
             let route = [None, while_revalidate, if_error];
-            let expected = ResponseDecision::Stored(times(expected));
+            let expected = stored(expected);
             let decision = decide_with_route(200, lines, route);
             assert_eq!(decision, expected, "{lines:?} {route:?}");
         }
@@ -3512,7 +4040,7 @@ mod tests {
         let route = [None, Some(10), Some(20)];
         for status in [200, 301, 308, 404, 410] {
             let decision = decide_with_route(status, &["cache-control: max-age=60"], route);
-            let expected = ResponseDecision::Stored(times([0, 60, 70, 80, 80]));
+            let expected = stored([0, 60, 70, 80, 80]);
             assert_eq!(decision, expected, "{status}");
         }
     }
@@ -3535,7 +4063,7 @@ mod tests {
             ),
         ] {
             let decision = decide_with_route(200, &[cache_control, etag], route);
-            let expected = ResponseDecision::Stored(times(expected));
+            let expected = stored(expected);
             assert_eq!(decision, expected, "{cache_control}");
         }
     }
@@ -3568,7 +4096,7 @@ mod tests {
             ([Some(0), Some(0), Some(0)], None),
         ] {
             let expected = expected.map_or(ResponseDecision::NotStored(NotReusable), |expected| {
-                ResponseDecision::Stored(times(expected))
+                stored(expected)
             });
             assert_eq!(decide_with_route(200, &[], route), expected, "{route:?}");
         }
@@ -3582,7 +4110,7 @@ mod tests {
                 ([None, Some(seconds), None], [0, 60, 60 + MAX, 60, 60 + MAX]),
                 ([None, None, Some(seconds)], [0, 60, 60, 60 + MAX, 60 + MAX]),
             ] {
-                let expected = ResponseDecision::Stored(times(expected));
+                let expected = stored(expected);
                 let decision = decide_with_route(200, lines, route);
                 assert_eq!(decision, expected, "{route:?}");
             }
@@ -3625,7 +4153,7 @@ mod tests {
                 at(0),
                 StatusCode::NOT_MODIFIED,
                 &headers(lines),
-                Some(whole(&object)),
+                asked(Some(whole(&object))),
                 route_times([None, Some(10), Some(20)]),
                 LARGEST_BODY,
             );
@@ -3931,11 +4459,12 @@ mod tests {
                 at(0),
                 StatusCode::OK,
                 &headers,
+                AskedCodings::default(),
                 RouteTimes::default(),
                 LARGEST_BODY,
             );
             let fresh = born + 100;
-            let expected = ResponseDecision::Stored(times([born, fresh, fresh, fresh, fresh]));
+            let expected = stored([born, fresh, fresh, fresh, fresh]);
             assert_eq!(decision, expected, "sent at {sent}, {lines:?}");
         }
     }
@@ -3948,10 +4477,11 @@ mod tests {
             at(0),
             StatusCode::OK,
             &headers,
+            AskedCodings::default(),
             RouteTimes::default(),
             LARGEST_BODY,
         );
-        let expected = ResponseDecision::Stored(times([-5, 55, 55, 55, 55]));
+        let expected = stored([-5, 55, 55, 55, 55]);
         assert_eq!(decision, expected);
     }
 

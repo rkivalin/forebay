@@ -39,12 +39,14 @@ from them, it says so, and the design holds.
 - `src/token.rs` reads the token of a purge from its file, and says whether a
   request has it.
 - `src/policy.rs` decides whether a request is looked up, and under what
-  key, whether a response is stored, and with which times, what an object is
-  at a given time, whether the conditions of a client match it, which objects
-  forebay compresses, which form of an object a request gets and with which
-  headers, which part of a body a request asks for and whether a file is near
-  enough to it, and what a response means to a fetch. It has the types of a
-  form and of its content coding, too.
+  key, which codings a fetch asks for, whether a response is stored, with
+  which times and as the form with which coding, what an object is at a given
+  time, whether the conditions of a client match it, which objects forebay
+  compresses, which form it makes next for one, which forms one keeps after a
+  304, which form of an object a request gets, if any, and with which headers,
+  which part of a body a request asks for and whether a file is near enough to
+  it, what a looked-up request that is passed asks for, and what a response
+  means to a fetch. It has the types of a form and of its content coding, too.
 - `src/store.rs` has the cache directory: the file that marks it and holds
   its lock, the format of the object files, each of which holds the forms of
   an object, the one who writes an object, from a response or with the forms

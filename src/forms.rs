@@ -34,10 +34,10 @@ const WINDOW_BITS: i32 = 22;
 #[cfg(target_os = "linux")]
 const LOWEST_PRIORITY: libc::c_int = 19;
 
-/// Whether an object with this head and these forms is to get a form from
-/// forebay.
+/// Whether an object with this head and these forms is to get a Brotli form
+/// from forebay.
 pub fn is_needed(head: &Head, forms: &[Form]) -> bool {
-    policy::needs_brotli_form(head.status, &head.headers, forms)
+    policy::decide_next_form(head.status, &head.headers, forms) == Some(Coding::Brotli)
 }
 
 /// The keys of the objects that wait for a form. A clone is the same queue.

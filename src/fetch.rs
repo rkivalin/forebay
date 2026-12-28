@@ -33,8 +33,8 @@ use crate::{
     Clock,
     forms::Queue,
     policy::{
-        self, CONNECTION_HEADERS, FetchDecision, Key, NotStoredReason, ObjectState, Revalidated,
-        RouteTimes, Times,
+        self, Asked, AskedCodings, CONNECTION_HEADERS, FetchDecision, Key, NotStoredReason,
+        ObjectState, Revalidated, RouteTimes, Times,
     },
     store::{CopyError, Head, Reader, Source, Store, Writer},
     upstream::{CONNECT_TIMEOUT, Listed, Upstream},
@@ -157,7 +157,7 @@ impl Answer {
     pub fn detail(&self) -> Option<&'static str> {
         match self.decision {
             FetchDecision::NotStored(reason) => Some(reason.token()),
-            FetchDecision::Stored(_)
+            FetchDecision::Stored { .. }
             | FetchDecision::Refreshed(_)
             | FetchDecision::NotRefreshed
             | FetchDecision::Failed => None,
@@ -426,7 +426,7 @@ impl Fetcher {
             decision,
             from,
         } = answer;
-        if let FetchDecision::Stored(times) = decision {
+        if let FetchDecision::Stored { times, .. } = decision {
             if let Some(writer) = self.write_head(key, times, &response).await {
                 waiters.tell(Outcome::Stored {
                     object: writer.source(),
@@ -833,12 +833,16 @@ impl Fetcher {
             return Err(NoResponse::UnknownCoding);
         }
         let (status, headers) = (response.status(), response.headers());
+        let asked = Asked {
+            codings: AskedCodings::default(),
+            revalidated,
+        };
         let decision = policy::decide_fetch(
             sent,
             arrived,
             status,
             headers,
-            revalidated,
+            asked,
             to.times,
             self.largest_body,
         );

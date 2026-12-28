@@ -29,8 +29,8 @@ use crate::{
     },
     forms::Queue,
     policy::{
-        self, Key, ObjectDecision, ObjectState, Part, PartDecision, PassReason, RequestDecision,
-        RouteTimes, StaleReason,
+        self, Coding, Key, ObjectDecision, ObjectState, Part, PartDecision, PassReason,
+        RequestDecision, RouteTimes, StaleReason,
     },
     route,
     store::{Reader, Store},
@@ -896,7 +896,7 @@ fn object_response<B>(
 ) -> Response<Content> {
     let head = reader.head();
     let forms = reader.forms();
-    let coding = policy::decide_form(request.headers(), &forms);
+    let coding = policy::decide_form(request.headers(), &forms).unwrap_or(Coding::Identity);
     let is_made = forms.first().is_none_or(|sent| sent.coding != coding);
     let mut headers = policy::form_headers(head.status, &head.headers, coding, is_made);
     let age = head.times.age(now).into();
@@ -1011,7 +1011,7 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::{
-        policy::{Coding, Times},
+        policy::Times,
         store::{Addition, Head},
     };
 
