@@ -1,17 +1,22 @@
 //! The forms that the origin did not send, and the job that makes them.
 
 use std::{
-    collections::{BTreeMap, HashMap},
-    io,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    fmt,
+    io::{self, BufRead, Read},
     pin::pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
 };
 
-use brotli::enc::{
-    BrotliEncoderParams, StandardAlloc,
-    encode::{BrotliEncoderOperation, BrotliEncoderStateStruct},
+use brotli::{
+    BrotliDecompressStream, BrotliResult, BrotliState,
+    enc::{
+        BrotliEncoderParams, StandardAlloc,
+        encode::{BrotliEncoderOperation, BrotliEncoderStateStruct},
+    },
 };
+use flate2::bufread::MultiGzDecoder;
 use hyper::body::Bytes;
 use tokio::{
     sync::{Notify, mpsc as replies},
@@ -21,7 +26,7 @@ use tokio::{
 use crate::{
     Clock,
     policy::{self, Coding, Form, Key},
-    store::{Addition, Head, Store},
+    store::{Addition, FormWriter, Head, Reader, Store},
 };
 
 /// The highest quality of Brotli, which gives the smallest form.
@@ -30,20 +35,28 @@ const QUALITY: i32 = 11;
 /// The window of Brotli, 4 MiB.
 const WINDOW_BITS: i32 = 22;
 
+/// The most that is decoded before it is handed on.
+const MAX_PIECE_LENGTH: u64 = 64 << 10;
+
+/// How many bodies that gave no identity form are remembered.
+const MAX_REMEMBERED: usize = 10_000;
+
 /// The lowest priority of a thread, as a nice value.
 #[cfg(target_os = "linux")]
 const LOWEST_PRIORITY: libc::c_int = 19;
 
-/// Whether an object with this head and these forms is to get a Brotli form
-/// from forebay.
-pub fn is_needed(head: &Head, forms: &[Form]) -> bool {
-    policy::decide_next_form(head.status, &head.headers, forms) == Some(Coding::Brotli)
+/// Which form an object with this head and these forms gets next from forebay,
+/// by its coding, or `None` when it needs none.
+pub fn next_form(head: &Head, forms: &[Form]) -> Option<Coding> {
+    policy::decide_next_form(head.status, &head.headers, forms)
 }
 
 /// The keys of the objects that wait for a form. A clone is the same queue.
 ///
-/// Those that a [fetch](Self::add) brings go first, in the order in which they
-/// came, and those that a [start](Forms::start) found go after them.
+/// The objects that lack their identity form go before those that lack only the
+/// Brotli form. Of each kind, those that a fetch or a request [brings](Self::add)
+/// go first, in the order in which they came, and those that a
+/// [start](Forms::start) found go after them.
 #[derive(Clone, Default)]
 pub struct Queue(Arc<Shared>);
 
@@ -68,29 +81,76 @@ struct Waiting {
     /// Whether the job makes a form.
     is_running: bool,
     is_stopped: bool,
+    without_identity: Bodies,
 }
 
 /// The place of a key in the queue. The least goes first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Place {
-    Fetched(u64),
-    Found(u64),
+struct Place {
+    group: Group,
+    side: Side,
+    number: u64,
+}
+
+/// The objects that get the same form next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Identity,
+    Brotli,
+}
+
+impl Group {
+    fn of(next: Coding) -> Self {
+        match next {
+            Coding::Identity => Self::Identity,
+            Coding::Gzip | Coding::Brotli => Self::Brotli,
+        }
+    }
+}
+
+impl fmt::Display for Group {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Identity => "identity",
+            Self::Brotli => "Brotli",
+        })
+    }
+}
+
+/// Who had an object queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Side {
+    /// A fetch or a request.
+    Brought,
+    /// A start.
+    Found,
 }
 
 impl Waiting {
-    /// Adds a key, unless it waits in this place or before it already.
-    fn add(&mut self, key: Key, place: impl FnOnce(u64) -> Place) {
-        self.last_number += 1;
-        let place = place(self.last_number);
-        if let Some(&other) = self.places.get(&key) {
-            if other < place {
+    /// Adds a key, unless the job is stopped. One that waits already moves only
+    /// where its group or its side becomes an earlier one.
+    fn add(&mut self, new_key: &Key, mut group: Group, mut side: Side) {
+        if self.is_stopped {
+            return;
+        }
+        let old = self.places.get(new_key).copied();
+        if let Some(old) = old {
+            group = group.min(old.group);
+            side = side.min(old.side);
+            if (group, side) == (old.group, old.side) {
                 return;
             }
-            self.keys.remove(&other);
         }
-        let key = Arc::new(key);
-        self.keys.insert(place, key.clone());
-        self.places.insert(key, place);
+        let key = old.and_then(|old| self.keys.remove(&old));
+        let key = key.unwrap_or_else(|| Arc::new(new_key.clone()));
+        self.last_number += 1;
+        let place = Place {
+            group,
+            side,
+            number: self.last_number,
+        };
+        self.places.insert(key.clone(), place);
+        self.keys.insert(place, key);
     }
 
     fn is_done(&self) -> bool {
@@ -98,19 +158,63 @@ impl Waiting {
     }
 }
 
+/// The numbers of the last bodies that gave no identity form.
+struct Bodies {
+    numbers: HashSet<u64>,
+    /// The same, from the oldest on.
+    order: VecDeque<u64>,
+    /// How many are remembered.
+    most: usize,
+}
+
+impl Default for Bodies {
+    fn default() -> Self {
+        Self {
+            numbers: HashSet::new(),
+            order: VecDeque::new(),
+            most: MAX_REMEMBERED,
+        }
+    }
+}
+
+impl Bodies {
+    fn add(&mut self, number: u64) {
+        if self.numbers.insert(number) {
+            self.order.push_back(number);
+        }
+        if self.order.len() > self.most
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.numbers.remove(&oldest);
+        }
+    }
+
+    fn has(&self, number: u64) -> bool {
+        self.numbers.contains(&number)
+    }
+}
+
 impl Queue {
-    /// Adds the key of an object that a fetch has stored or refreshed, where the
-    /// object with this head and these forms [needs](is_needed) one more. One
-    /// that waits already is not added again. Once the job is stopped, none is.
-    pub fn add(&self, key: &Key, head: &Head, forms: &[Form]) {
-        if !is_needed(head, forms) {
+    /// Adds the key of an object that lacks a form that it is to have. It is for
+    /// a fetch that has stored or refreshed the object, and for a request that no
+    /// form of it answers.
+    ///
+    /// It reads no file, and does nothing where the object is to have no form
+    /// more, where its body has given no identity form, where the key waits
+    /// already and once the job is stopped. The body is known by its
+    /// [number](Reader::body_number). For an object without one, which the writer
+    /// of its file gave, the job finds out and does nothing then.
+    pub fn add(&self, key: &Key, object: &Reader) {
+        let Some(next) = next_form(object.head(), &object.forms()) else {
+            return;
+        };
+        let mut waiting = self.lock();
+        let is_known = |body| waiting.without_identity.has(body);
+        if next == Coding::Identity && object.body_number().is_some_and(is_known) {
             return;
         }
-        let mut waiting = self.lock();
-        if !waiting.is_stopped {
-            waiting.add(key.clone(), Place::Fetched);
-            self.0.added.notify_one();
-        }
+        waiting.add(key, Group::of(next), Side::Brought);
+        self.0.added.notify_one();
     }
 
     /// Returns when no object waits for a form and none gets one.
@@ -126,25 +230,26 @@ impl Queue {
         }
     }
 
-    /// The next key, whose form is made until this is called again.
-    async fn next(&self) -> Arc<Key> {
+    /// The next key with its place, whose form is made until this is called
+    /// again.
+    async fn next(&self) -> (Place, Arc<Key>) {
         loop {
-            if let Some(key) = self.take() {
-                return key;
+            if let Some(next) = self.take() {
+                return next;
             }
             self.0.added.notified().await;
         }
     }
 
-    fn take(&self) -> Option<Arc<Key>> {
+    fn take(&self) -> Option<(Place, Arc<Key>)> {
         let mut waiting = self.lock();
-        let key = waiting.keys.pop_first().map(|(_, key)| key);
-        if let Some(key) = &key {
+        let next = waiting.keys.pop_first();
+        if let Some((_, key)) = &next {
             waiting.places.remove(key);
         }
-        waiting.is_running = key.is_some();
+        waiting.is_running = next.is_some();
         self.tell_if_done(&waiting);
-        key
+        next
     }
 
     fn tell_if_done(&self, waiting: &Waiting) {
@@ -168,8 +273,8 @@ impl Queue {
     }
 }
 
-/// The job that makes a Brotli form of each object in its queue, one at a time.
-/// It is stopped when this is dropped.
+/// The job that makes the forms that the objects in its queue lack, one at a
+/// time. It is stopped when this is dropped.
 pub struct Forms {
     queue: Queue,
     job: JoinHandle<()>,
@@ -178,12 +283,15 @@ pub struct Forms {
 impl Forms {
     /// Starts the job, which adds the forms to the objects of `store`, at the
     /// time that `clock` gives. `found` are the keys of the objects that a start
-    /// has found and that need a form. It needs a tokio runtime.
-    pub fn start(store: Store, clock: Clock, found: Vec<Key>) -> Self {
+    /// has found and that need a form, each with the [next](next_form) one. It
+    /// needs a tokio runtime.
+    pub fn start(store: Store, clock: Clock, found: Vec<(Key, Coding)>) -> Self {
         let queue = Queue::default();
-        let has_found = !found.is_empty();
-        for key in found {
-            queue.lock().add(key, Place::Found);
+        let mut missing = BTreeMap::new();
+        for (key, next) in found {
+            let group = Group::of(next);
+            queue.lock().add(&key, group, Side::Found);
+            missing.insert(group, 0);
         }
         let job = Job {
             queue: queue.clone(),
@@ -192,17 +300,17 @@ impl Forms {
         };
         Self {
             queue,
-            job: tokio::spawn(job.run(has_found)),
+            job: tokio::spawn(job.run(missing)),
         }
     }
 
-    /// Where a fetch adds what it brings.
+    /// Where a fetch and a request add what they bring.
     pub fn queue(&self) -> Queue {
         self.queue.clone()
     }
 
     /// Abandons the form that is made, and makes no other. This does not wait:
-    /// the thread that compresses ends when it is through with what it was given.
+    /// the thread that makes it ends when it is through with what it was given.
     /// The files of the form are removed unless the program ends before. Only a
     /// file that is complete may still get the name of its object.
     pub fn stop(&self) {
@@ -223,101 +331,367 @@ struct Job {
     clock: Clock,
 }
 
+/// Why a form was not made.
+struct Failure {
+    error: io::Error,
+    /// Whether it is the body that gives no identity form.
+    is_of_body: bool,
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Self {
+        Self {
+            error,
+            is_of_body: false,
+        }
+    }
+}
+
 impl Job {
-    /// `has_found` is whether a start has found an object that needs a form.
-    async fn run(self, mut has_found: bool) {
-        let mut objects = 0_u64;
+    /// `missing` has the groups of the objects that a start has found, each with
+    /// a zero.
+    async fn run(self, missing: BTreeMap<Group, u64>) {
+        let mut made = (!missing.is_empty()).then_some(missing);
         loop {
-            let key = self.queue.next().await;
-            match self.make_form(&key).await {
-                Ok(is_added) => objects += u64::from(is_added),
+            let (place, key) = self.queue.next().await;
+            match self.make_form(&key, place).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    if let Some(made) = &mut made {
+                        *made.entry(place.group).or_default() += 1;
+                    }
+                }
                 Err(error) => tracing::warn!(
-                    "cannot make the Brotli form of {}: {error}",
+                    "cannot make the {} form of {}: {error}",
+                    place.group,
                     key.without_query()
                 ),
             }
-            if has_found && self.queue.lock().keys.is_empty() {
-                has_found = false;
-                tracing::info!(objects, "made the Brotli forms that were missing");
+            if self.queue.lock().keys.is_empty() {
+                for (group, objects) in made.take().into_iter().flatten() {
+                    tracing::info!(objects, "made the {group} forms that were missing");
+                }
             }
         }
     }
 
-    /// Adds a Brotli form to the object with this key, if it needs one, and says
-    /// whether it got it.
-    async fn make_form(&self, key: &Key) -> io::Result<bool> {
+    /// Adds the form of the group of `place` to the object with this key, which
+    /// was taken from there, and says whether the object got it. One that needs
+    /// another form by now, or one more, goes back into the queue.
+    async fn make_form(&self, key: &Key, place: Place) -> io::Result<bool> {
         let Some(object) = self.store.read(key).await? else {
             return Ok(false);
         };
         let Some(body) = object.body_number() else {
             return Ok(false);
         };
-        if !is_needed(object.head(), &object.forms()) {
+        let Some(coding) = next_form(object.head(), &object.forms()) else {
+            return Ok(false);
+        };
+        if coding == Coding::Identity && self.queue.lock().without_identity.has(body) {
             return Ok(false);
         }
-        let mut form = self.store.write_form(Coding::Brotli).await?;
-        let mut encoder = Encoder::start(object.body_length().unwrap_or_default())?;
-        // The first form, which is the identity form.
-        let mut identity = object;
+        if Group::of(coding) != place.group {
+            self.put_back(key, coding, place.side);
+            return Ok(false);
+        }
+        let form = match self.write_form(&object, coding).await {
+            Ok(form) => form,
+            Err(failure) => {
+                if failure.is_of_body {
+                    self.queue.lock().without_identity.add(body);
+                }
+                return Err(failure.error);
+            }
+        };
+        let mut forms = object.forms();
+        forms.push(Form {
+            coding,
+            length: Some(form.length()),
+        });
+        let now = (self.clock)();
+        let is_wanted = |head: &Head| policy::may_have_made(head.status, &head.headers, coding);
+        let added = self.store.add_form(key, body, form, now, is_wanted).await?;
+        if added != Addition::Added {
+            return Ok(false);
+        }
+        if let Some(next) = next_form(object.head(), &forms) {
+            self.put_back(key, next, place.side);
+        }
+        Ok(true)
+    }
+
+    fn put_back(&self, key: &Key, next: Coding, side: Side) {
+        self.queue.lock().add(key, Group::of(next), side);
+    }
+
+    /// Writes the form with this coding: the identity form from the origin's, and
+    /// a Brotli form from the identity form.
+    async fn write_form(&self, object: &Reader, coding: Coding) -> Result<FormWriter, Failure> {
+        let is_identity = coding == Coding::Identity;
+        let from = match object.forms().first() {
+            Some(first) if is_identity => first.coding,
+            _ => Coding::Identity,
+        };
+        let source = object.of_form(from);
+        let mut source = source.ok_or_else(|| io::Error::other("the object lacks its source"))?;
+        let length = source.body_length().unwrap_or_default();
+        let mut form = self.store.write_form(coding).await?;
+        if is_identity && length == 0 {
+            return Ok(form);
+        }
+        let largest_body = policy::largest_body(self.store.size());
+        let most = policy::longest_made_identity(largest_body);
+        let work = if is_identity { "decodes" } else { "compresses" };
+        let mut maker = Maker::start(work, move |body, form| {
+            if is_identity {
+                decode(from, most, body, form)
+            } else {
+                compress(length, body, form)
+            }
+        })?;
         loop {
-            let part = identity.part().await?;
-            let is_last = part.is_none();
-            form.write(encoder.encode(part).await?).await?;
-            #[cfg(test)]
-            self.queue.wait_while_held().await;
-            if is_last {
-                break;
+            match maker.reply().await {
+                Ok(Reply::Ask) => {
+                    #[cfg(test)]
+                    self.queue.wait_while_held().await;
+                    maker.give(source.part().await?);
+                }
+                Ok(Reply::Piece(piece)) => form.write(piece).await?,
+                Ok(Reply::End) => return Ok(form),
+                Err(error) => {
+                    return Err(Failure {
+                        error,
+                        is_of_body: is_identity,
+                    });
+                }
             }
         }
-        let now = (self.clock)();
-        let is_wanted = |head: &Head| policy::compresses(head.status, &head.headers);
-        let added = self.store.add_form(key, body, form, now, is_wanted).await?;
-        Ok(added == Addition::Added)
     }
 }
 
-/// Compresses one body, on a thread of its own that has the lowest priority.
+/// Makes one form, on a thread of its own that has the lowest priority.
 ///
 /// The thread does nothing else. The work on files is left to the runtime,
 /// which starts a thread for it from the one that asks, and that would have the
-/// low priority too. Dropped before the end, this has the thread end after the
-/// part that it has. A panic there is an error of the next part.
-struct Encoder {
-    /// The parts of the body, and `None` after the last. Each waits for the
-    /// answer to the one before, so there is never more than one.
+/// low priority too. Dropped before the end, this has the thread end with the
+/// next part or piece. A panic there is an error of the next reply.
+struct Maker {
+    /// What the thread does, for the error that says that it is gone.
+    work: &'static str,
+    /// The parts of the body that the form is made from, and `None` after the
+    /// last. Each is the answer to an [`Ask`](Reply::Ask), so there is never more
+    /// than one.
     parts: mpsc::SyncSender<Option<Bytes>>,
-    /// What each of them adds to the form.
-    made: replies::Receiver<io::Result<Bytes>>,
+    /// There is room for one, and the thread waits for that.
+    replies: replies::Receiver<io::Result<Reply>>,
 }
 
-impl Encoder {
-    /// `length` is that of the body.
-    fn start(length: u64) -> io::Result<Self> {
+/// What the thread of a [`Maker`] says.
+enum Reply {
+    /// It needs the next part of the body.
+    Ask,
+    /// The next piece of the form.
+    Piece(Bytes),
+    /// The form is made.
+    End,
+}
+
+impl Maker {
+    /// `make` reads the body and hands on the pieces of the form.
+    fn start(
+        work: &'static str,
+        make: impl FnOnce(Body, &Pieces) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
         let (parts, given) = mpsc::sync_channel(1);
-        let (reply, made) = replies::channel(1);
+        let (sender, replies) = replies::channel(1);
         let thread = thread::Builder::new().name("forebay-forms".to_owned());
         thread.spawn(move || {
             lower_priority();
-            compress(length, &given, &reply);
+            let pieces = Pieces(sender.clone());
+            let body = Body {
+                asks: sender.clone(),
+                given,
+                part: Bytes::new(),
+                is_ended: false,
+            };
+            let ended = make(body, &pieces).map(|()| Reply::End);
+            let _ = sender.blocking_send(ended);
         })?;
-        Ok(Self { parts, made })
+        Ok(Self {
+            work,
+            parts,
+            replies,
+        })
     }
 
-    /// Gives what the next part of the body adds to the form, which may be
-    /// nothing. `None` is the end of the body, and gives the rest.
-    async fn encode(&mut self, part: Option<Bytes>) -> io::Result<Bytes> {
-        // When the thread is gone, it does not answer either.
+    /// The next thing that the thread says, or why it makes no form.
+    async fn reply(&mut self) -> io::Result<Reply> {
+        self.replies.recv().await.unwrap_or_else(|| {
+            let why = format!("the thread that {} is gone", self.work);
+            Err(io::Error::other(why))
+        })
+    }
+
+    /// Gives the next part of the body, or `None` at its end.
+    fn give(&self, part: Option<Bytes>) {
+        // When the thread is gone, it does not reply either.
         let _ = self.parts.send(part);
-        let made = self.made.recv().await;
-        made.unwrap_or_else(|| Err(io::Error::other("the thread that compresses is gone")))
     }
 }
 
-fn compress(
-    length: u64,
-    parts: &mpsc::Receiver<Option<Bytes>>,
-    made: &replies::Sender<io::Result<Bytes>>,
-) {
+/// The error of a thread that no one waits for any more.
+fn is_dropped() -> io::Error {
+    io::Error::other("the form is abandoned")
+}
+
+/// Takes the pieces of a form, on the thread that makes it.
+struct Pieces(replies::Sender<io::Result<Reply>>);
+
+impl Pieces {
+    /// Hands on the next piece, and waits until there is room for it.
+    fn give(&self, piece: Vec<u8>) -> io::Result<()> {
+        let sent = self.0.blocking_send(Ok(Reply::Piece(piece.into())));
+        sent.map_err(|_| is_dropped())
+    }
+}
+
+/// The body that a form is made from, on the thread that makes it.
+struct Body {
+    asks: replies::Sender<io::Result<Reply>>,
+    given: mpsc::Receiver<Option<Bytes>>,
+    /// What is left of the last part.
+    part: Bytes,
+    is_ended: bool,
+}
+
+impl Body {
+    /// Asks for the next part and waits for it. After the last this is `None`.
+    fn next(&mut self) -> io::Result<Option<Bytes>> {
+        if self.is_ended {
+            return Ok(None);
+        }
+        let asked = self.asks.blocking_send(Ok(Reply::Ask));
+        asked.map_err(|_| is_dropped())?;
+        let part = self.given.recv().map_err(|_| is_dropped())?;
+        #[cfg(test)]
+        assert_ne!(part.as_deref(), Some(tests::PANIC));
+        self.is_ended = part.is_none();
+        Ok(part)
+    }
+}
+
+impl BufRead for Body {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        while self.part.is_empty()
+            && let Some(part) = self.next()?
+        {
+            self.part = part;
+        }
+        Ok(&self.part)
+    }
+
+    fn consume(&mut self, amount: usize) {
+        drop(self.part.split_to(amount));
+    }
+}
+
+impl Read for Body {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let length = self.fill_buf()?.read(buffer)?;
+        self.consume(length);
+        Ok(length)
+    }
+}
+
+/// Decodes a body with this coding. It is an error when that cannot be decoded
+/// to its end, when anything comes after the end, and when it has more than
+/// `most` bytes then, of which no more than those are handed on.
+fn decode(coding: Coding, most: u64, body: Body, form: &Pieces) -> io::Result<()> {
+    // The drop of either frees memory and does nothing else. That of a decoder
+    // which is written to decodes on, which would end the process after a panic.
+    let (name, mut decoder): (_, Box<dyn Read>) = match coding {
+        Coding::Gzip => ("gzip", Box::new(MultiGzDecoder::new(body))),
+        Coding::Brotli => ("Brotli", Box::new(BrotliDecoder::new(body))),
+        Coding::Identity => ("identity", Box::new(body)),
+    };
+    let mut left = most;
+    loop {
+        // When none is left, one byte tells whether there are more.
+        let length = left.clamp(1, MAX_PIECE_LENGTH);
+        let mut piece = Vec::with_capacity(length as usize);
+        let decoded = (&mut decoder).take(length).read_to_end(&mut piece);
+        decoded.map_err(|error| {
+            io::Error::other(format!("its {name} body cannot be decoded: {error}"))
+        })?;
+        if piece.is_empty() {
+            return Ok(());
+        }
+        let Some(rest) = left.checked_sub(piece.len() as u64) else {
+            return Err(io::Error::other(format!(
+                "its {name} body has more than {most} bytes when it is decoded"
+            )));
+        };
+        left = rest;
+        form.give(piece)?;
+    }
+}
+
+/// Reads what a Brotli stream decodes to. It is an error when the stream has a
+/// larger window than the 16 MiB of RFC 7932, and when bytes come after its end.
+struct BrotliDecoder {
+    body: Body,
+    state: BrotliState<StandardAlloc, StandardAlloc, StandardAlloc>,
+}
+
+impl BrotliDecoder {
+    fn new(body: Body) -> Self {
+        let alloc = StandardAlloc::default;
+        Self {
+            body,
+            // Any other constructor lets a stream ask for a window of 1 GiB.
+            state: BrotliState::new_strict(alloc(), alloc(), alloc()),
+        }
+    }
+}
+
+impl Read for BrotliDecoder {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let part = self.body.fill_buf()?;
+            let is_ended = part.is_empty();
+            let (mut left, mut position) = (part.len(), 0);
+            let (mut room, mut length) = (buffer.len(), 0);
+            let result = BrotliDecompressStream(
+                &mut left,
+                &mut position,
+                part,
+                &mut room,
+                &mut length,
+                buffer,
+                &mut 0,
+                &mut self.state,
+            );
+            self.body.consume(position);
+            if length > 0 {
+                return Ok(length);
+            }
+            return Err(io::Error::other(match result {
+                BrotliResult::ResultSuccess if self.body.fill_buf()?.is_empty() => return Ok(0),
+                BrotliResult::ResultSuccess => "bytes come after its end",
+                BrotliResult::NeedsMoreInput if !is_ended => continue,
+                BrotliResult::NeedsMoreInput => "it is cut short",
+                BrotliResult::NeedsMoreOutput | BrotliResult::ResultFailure => "it is damaged",
+            }));
+        }
+    }
+}
+
+/// Compresses a body of this length with Brotli.
+fn compress(length: u64, mut body: Body, form: &Pieces) -> io::Result<()> {
     // Its drop frees memory and does nothing else. That of `CompressorWriter`
     // compresses what is left, which would end the process after a panic.
     let mut state = BrotliEncoderStateStruct::new(StandardAlloc::default());
@@ -327,12 +701,14 @@ fn compress(
         size_hint: usize::try_from(length).unwrap_or(usize::MAX),
         ..BrotliEncoderParams::default()
     };
-    while let Ok(part) = parts.recv() {
-        #[cfg(test)]
-        assert_ne!(part.as_deref(), Some(tests::PANIC));
-        let added = compress_part(&mut state, part.as_deref());
-        if made.blocking_send(added).is_err() || part.is_none() {
-            return;
+    loop {
+        let part = body.next()?;
+        let added = compress_part(&mut state, part.as_deref())?;
+        if !added.is_empty() {
+            form.give(added)?;
+        }
+        if part.is_none() {
+            return Ok(());
         }
     }
 }
@@ -342,7 +718,7 @@ fn compress(
 fn compress_part(
     state: &mut BrotliEncoderStateStruct<StandardAlloc>,
     part: Option<&[u8]>,
-) -> io::Result<Bytes> {
+) -> io::Result<Vec<u8>> {
     let operation = match part {
         Some(_) => BrotliEncoderOperation::BROTLI_OPERATION_PROCESS,
         None => BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
@@ -373,7 +749,7 @@ fn compress_part(
         if left == 0
             && (operation != BrotliEncoderOperation::BROTLI_OPERATION_FINISH || state.is_finished())
         {
-            return Ok(added.into());
+            return Ok(added);
         }
     }
 }
@@ -387,7 +763,7 @@ fn lower_priority() {
         let result = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, LOWEST_PRIORITY) };
         if result != 0 {
             let error = io::Error::last_os_error();
-            tracing::warn!("cannot lower the priority of the thread that compresses: {error}");
+            tracing::warn!("cannot lower the priority of the thread that makes forms: {error}");
         }
     }
 }
@@ -401,24 +777,27 @@ mod tests {
         iter,
         os::unix::fs::MetadataExt,
         path::{Path, PathBuf},
+        sync::atomic::{AtomicUsize, Ordering},
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
+    use brotli::CompressorWriter;
+    use flate2::{Compress, Compression, FlushCompress, GzBuilder};
     use hyper::{
         HeaderMap, StatusCode,
-        header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderName, HeaderValue},
+        header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, ETAG, HeaderName, HeaderValue},
     };
     use tempfile::TempDir;
-    use tokio::{sync::oneshot, task::yield_now, time::timeout};
-    use tracing::subscriber;
+    use tokio::{runtime::Handle, sync::oneshot, task::yield_now, time::timeout};
+    use tracing::subscriber::{self, DefaultGuard};
 
-    use crate::{policy::Times, store::Reader};
+    use crate::policy::Times;
 
     use super::*;
 
     const NOW: SystemTime = UNIX_EPOCH;
 
-    /// A part of a body that has the thread that compresses panic.
+    /// A part of a body that has the thread that gets it panic.
     pub(super) const PANIC: &[u8] = b"panic";
 
     impl Queue {
@@ -428,15 +807,15 @@ mod tests {
             waiting.keys.values().map(|key| (**key).clone()).collect()
         }
 
-        /// Called after each part of a body. Returns at once, unless a test
-        /// holds the job there.
+        /// Called when the thread asks for a part of a body or for its end.
+        /// Returns at once, unless a test holds the job there.
         pub(super) async fn wait_while_held(&self) {
             let hold = {
                 let mut hold = self.0.hold.lock().unwrap();
                 if let Some(hold) = &mut *hold {
-                    hold.parts -= 1;
+                    hold.asks -= 1;
                 }
-                hold.take_if(|hold| hold.parts == 0)
+                hold.take_if(|hold| hold.asks == 0)
             };
             if let Some(Hold {
                 reached, released, ..
@@ -448,8 +827,9 @@ mod tests {
             }
         }
 
-        /// Has the job wait once it has compressed the first part of a body, and
-        /// returns when it does, with what holds it until that is dropped.
+        /// Has the job wait once the first part of a body is compressed or
+        /// decoded, and returns when it does, with what holds it until that is
+        /// dropped.
         async fn hold_job(&self) -> oneshot::Sender<()> {
             self.hold_job_after(1).await
         }
@@ -459,7 +839,7 @@ mod tests {
             let (reached, is_reached) = oneshot::channel();
             let (release, released) = oneshot::channel();
             *self.0.hold.lock().unwrap() = Some(Hold {
-                parts,
+                asks: parts + 1,
                 reached,
                 released,
             });
@@ -469,8 +849,8 @@ mod tests {
     }
 
     pub(super) struct Hold {
-        /// How many parts are still compressed before.
-        parts: usize,
+        /// How often the thread still asks, with the time that is held.
+        asks: usize,
         reached: oneshot::Sender<()>,
         released: oneshot::Receiver<()>,
     }
@@ -481,19 +861,23 @@ mod tests {
         given.expect("it comes in time")
     }
 
-    fn open(dir: &TempDir) -> (Store, Vec<Key>) {
-        Store::open(
-            dir.path(),
-            u64::MAX,
-            NOW,
-            |_| None,
-            |_| Some(Coding::Identity),
-            is_needed,
-        )
-        .unwrap()
+    fn open(dir: &TempDir) -> (Store, Vec<(Key, Coding)>) {
+        open_sized(dir, u64::MAX)
     }
 
+    fn open_sized(dir: &TempDir, size: u64) -> (Store, Vec<(Key, Coding)>) {
+        let coding = |head: &Head| Coding::of_body(&head.headers);
+        Store::open(dir.path(), size, NOW, |_| None, coding, next_form).unwrap()
+    }
+
+    /// Starts the job with these keys, as if a start had found that the objects
+    /// lack only the Brotli form.
     fn start(store: &Store, found: Vec<Key>) -> Forms {
+        let found = found.into_iter().map(|key| (key, Coding::Brotli));
+        start_with(store, found.collect())
+    }
+
+    fn start_with(store: &Store, found: Vec<(Key, Coding)>) -> Forms {
         Forms::start(store.clone(), Arc::new(|| NOW), found)
     }
 
@@ -531,26 +915,35 @@ mod tests {
         head_with(ETAG, "\"a\"")
     }
 
+    /// Stores an object. The coding of its body is the one that its head says.
     async fn put(store: &Store, key: &Key, head: Head, body: Bytes) {
-        let mut writer = store.write(key, head, Coding::Identity).await.unwrap();
+        let coding = Coding::of_body(&head.headers).unwrap();
+        let mut writer = store.write(key, head, coding).await.unwrap();
         writer.write(body).await.unwrap();
         writer.end(NOW, || 0).await.unwrap();
     }
 
     /// Stores the object with this key again with another head, as a 304 does.
-    async fn refresh(store: &Store, key: &Key, head: Head) {
+    /// Gives the reader that its fetch has.
+    async fn refresh(store: &Store, key: &Key, head: Head) -> Reader {
         let object = read(store, key).await;
-        let first = [Coding::Identity];
-        let written = store.write_again(key, head, &object, &first).await;
+        refresh_from(store, key, head, &object).await
+    }
+
+    /// The same for a fetch that has read the object before.
+    async fn refresh_from(store: &Store, key: &Key, head: Head, object: &Reader) -> Reader {
+        let kept = policy::decide_kept_forms(head.status, &head.headers, &object.forms());
+        let written = store.write_again(key, head, object, &kept).await;
         let (mut writer, mut bodies) = written.unwrap();
         while writer.copy(&mut bodies).await.unwrap() {}
+        let object = writer.source().reader();
         writer.end(NOW, || 0).await.unwrap();
+        object
     }
 
     /// Adds the object with this key to the queue as a fetch does.
     async fn add(queue: &Queue, store: &Store, key: &Key) {
-        let object = read(store, key).await;
-        queue.add(key, object.head(), &object.forms());
+        queue.add(key, &read(store, key).await);
     }
 
     async fn read(store: &Store, key: &Key) -> Reader {
@@ -642,19 +1035,11 @@ mod tests {
         let size = files.map(|file| fs::metadata(file).unwrap().len()).sum();
         store.close().await;
 
-        let (store, found) = Store::open(
-            dir.path(),
-            size,
-            NOW,
-            |_| None,
-            |_| Some(Coding::Identity),
-            is_needed,
-        )
-        .unwrap();
+        let (store, found) = open_sized(&dir, size);
         for (path, used) in [("/old", 1), ("/new", 2), ("/", 3)] {
             store.mark_used(&key(path), NOW + Duration::from_secs(used), 0);
         }
-        let forms = start(&store, found);
+        let forms = start_with(&store, found);
         in_time(forms.queue().is_done()).await;
         // The room is made after the form is added.
         store.close().await;
@@ -712,24 +1097,19 @@ mod tests {
     async fn what_a_fetch_brings_goes_before_what_a_start_found_and_each_key_waits_once() {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
+        put(&store, &key("/"), head(), text(1000, 0)).await;
+        let object = read(&store, &key("/")).await;
         let forms = start(&store, ["/a", "/b", "/c"].map(key).to_vec());
         let queue = forms.queue();
         // The job does not run before this waits for something.
         for path in ["/d", "/b", "/e", "/d", "/b"] {
-            queue.add(&key(path), &head(), &[identity(1000)]);
+            queue.add(&key(path), &object);
         }
         assert_eq!(queue.waiting(), ["/d", "/b", "/e", "/a", "/c"].map(key));
-        let taken: Vec<_> = iter::from_fn(|| queue.take()).collect();
+        let taken: Vec<_> = iter::from_fn(|| queue.take()).map(|(_, key)| key).collect();
         assert_eq!(taken, ["/d", "/b", "/e", "/a", "/c"].map(key).map(Arc::new));
-        queue.add(&key("/d"), &head(), &[identity(1000)]);
+        queue.add(&key("/d"), &object);
         assert_eq!(queue.waiting(), [key("/d")], "it does not wait any more");
-    }
-
-    fn identity(length: u64) -> Form {
-        Form {
-            coding: Coding::Identity,
-            length: Some(length),
-        }
     }
 
     #[tokio::test]
@@ -809,12 +1189,15 @@ mod tests {
         // Nothing of it is waited for: the job is still held.
         in_time(store.close()).await;
         in_time(queue.is_done()).await;
-        queue.add(&key("/"), &head(), &[identity(100_000)]);
+        add(&queue, &store, &key("/")).await;
         assert_eq!(queue.waiting(), [], "none is added after a stop");
 
         let (store, mut found) = open(&dir);
-        found.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        assert_eq!(found, [key("/"), key("/next")]);
+        found.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        assert_eq!(
+            found,
+            ["/", "/next"].map(|path| (key(path), Coding::Brotli))
+        );
         let ended = in_time(&mut forms.job).await;
         assert!(ended.unwrap_err().is_cancelled());
         assert!(release.is_closed(), "the job goes on");
@@ -839,7 +1222,7 @@ mod tests {
         in_time(forms.queue().is_done()).await;
         drop(forms);
         store.close().await;
-        assert_eq!(open(&dir).1, [key("/needed")]);
+        assert_eq!(open(&dir).1, [(key("/needed"), Coding::Brotli)]);
     }
 
     /// The name and the nice value of the thread with this directory under
@@ -889,13 +1272,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_form_that_cannot_be_made_is_logged_and_the_job_goes_on() {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let writer = {
-            let log = log.clone();
-            move || Log(log.clone())
-        };
-        let subscriber = tracing_subscriber::fmt().with_writer(writer).finish();
-        let _logged = subscriber::set_default(subscriber);
+        let (log, _logged) = log();
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
         for path in ["/a?query", "/b", "/c"] {
@@ -927,14 +1304,8 @@ mod tests {
         check_forms(&store, &key("/d"), &head(), &text(1000, 0)).await;
         assert_eq!(tmp_files(dir.path()), 0);
 
-        let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
-        let lines: Vec<_> = log
-            .lines()
-            .filter_map(|line| line.split_once("forebay::forms: "))
-            .map(|(_, line)| line)
-            .collect();
         assert_eq!(
-            lines,
+            log.lines(),
             [
                 "cannot make the Brotli form of www.example.com/a: No such file or \
                  directory (os error 2)",
@@ -946,7 +1317,1008 @@ mod tests {
         );
     }
 
+    const CODINGS: [Coding; 2] = [Coding::Gzip, Coding::Brotli];
+
+    /// Bytes that no coding makes shorter.
+    fn noise(length: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let bytes = iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        });
+        bytes.take(length).collect()
+    }
+
+    fn gzip(body: &[u8]) -> Vec<u8> {
+        gzip_with(GzBuilder::new(), body)
+    }
+
+    /// One gzip member with the header of this builder.
+    fn gzip_with(header: GzBuilder, body: &[u8]) -> Vec<u8> {
+        let mut encoder = header.write(Vec::new(), Compression::fast());
+        encoder.write_all(body).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn brotli(body: &[u8]) -> Vec<u8> {
+        let mut encoder = CompressorWriter::new(Vec::new(), 4096, 5, WINDOW_BITS as u32);
+        encoder.write_all(body).unwrap();
+        encoder.into_inner()
+    }
+
+    fn encode(coding: Coding, body: &[u8]) -> Vec<u8> {
+        match coding {
+            Coding::Identity => body.to_vec(),
+            Coding::Gzip => gzip(body),
+            Coding::Brotli => brotli(body),
+        }
+    }
+
+    /// The same head for a body with this coding.
+    fn in_coding(coding: Coding, mut head: Head) -> Head {
+        if let Some(name) = coding.name() {
+            let name = HeaderValue::from_static(name);
+            head.headers.insert(CONTENT_ENCODING, name);
+        }
+        head
+    }
+
+    /// Stores an object of a type that forebay compresses, whose origin's form
+    /// has this coding and these bytes.
+    async fn put_coded(store: &Store, key: &Key, coding: Coding, body: &[u8]) {
+        let head = in_coding(coding, head());
+        put(store, key, head, Bytes::copy_from_slice(body)).await;
+    }
+
+    /// Adds a form with these bytes to the object with this key.
+    async fn add_form(store: &Store, key: &Key, coding: Coding, body: &[u8]) {
+        let number = read(store, key).await.body_number().unwrap();
+        let mut form = store.write_form(coding).await.unwrap();
+        form.write(Bytes::copy_from_slice(body)).await.unwrap();
+        let added = store.add_form(key, number, form, NOW, |_| true).await;
+        assert_eq!(added.unwrap(), Addition::Added);
+    }
+
+    /// The bytes of the form with this coding.
+    async fn form_of(store: &Store, key: &Key, coding: Coding) -> Vec<u8> {
+        let object = read(store, key).await;
+        body(object.of_form(coding).unwrap()).await
+    }
+
+    /// Returns when nothing is written any more. A file that is given up is
+    /// removed in the background.
+    async fn tmp_is_empty(dir: &TempDir) {
+        in_time(async {
+            while tmp_files(dir.path()) > 0 {
+                yield_now().await;
+            }
+        })
+        .await;
+    }
+
+    fn cannot_make(path: &str, why: &str) -> String {
+        format!("cannot make the identity form of www.example.com{path}: {why}")
+    }
+
+    #[tokio::test]
+    async fn a_body_with_a_coding_gets_its_identity_form_and_then_a_brotli_form() {
+        for (coding, expected) in [
+            (
+                Coding::Gzip,
+                &[Coding::Gzip, Coding::Identity, Coding::Brotli][..],
+            ),
+            (Coding::Brotli, &[Coding::Brotli, Coding::Identity]),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let (store, _) = open(&dir);
+            let text = text(100_000, 0);
+            let coded = encode(coding, &text);
+            put_coded(&store, &key("/"), coding, &coded).await;
+            let forms = start(&store, Vec::new());
+            add(&forms.queue(), &store, &key("/")).await;
+            if coding == Coding::Gzip {
+                // It asks for the one part of the gzip body, for its end, and for
+                // the two parts of the identity form.
+                let release = forms.queue().hold_job_after(3).await;
+                let object = read(&store, &key("/")).await;
+                assert_eq!(codings(&object), [Coding::Gzip, Coding::Identity]);
+                drop(release);
+            }
+            in_time(forms.queue().is_done()).await;
+            let object = read(&store, &key("/")).await;
+            assert_eq!(*object.head(), in_coding(coding, head()));
+            assert_eq!(codings(&object), expected);
+            assert!(form_of(&store, &key("/"), Coding::Identity).await == text);
+            let brotli = form_of(&store, &key("/"), Coding::Brotli).await;
+            if coding == Coding::Gzip {
+                assert!(form_of(&store, &key("/"), Coding::Gzip).await == coded);
+                assert_eq!(brotli[0] & 0xf, 0xb, "the window has not 22 bits");
+                let mut decoded = Vec::new();
+                let mut decoder = brotli::Decompressor::new(&brotli[..], 4096);
+                decoder.read_to_end(&mut decoded).unwrap();
+                assert!(decoded == text, "the Brotli form is of another body");
+            } else {
+                assert!(brotli == coded, "the origin's form changed");
+            }
+            assert_eq!(tmp_files(dir.path()), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_object_that_is_not_compressed_gets_its_identity_form_alone() {
+        let gone = Head {
+            status: StatusCode::NOT_FOUND,
+            ..head()
+        };
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        let forms = start(&store, Vec::new());
+        for coding in CODINGS {
+            for (path, head, length, is_made) in [
+                ("/gone", gone.clone(), 1000, true),
+                ("/image", head_with(CONTENT_TYPE, "image/png"), 1000, true),
+                ("/small", head(), 999, true),
+                (
+                    "/fixed",
+                    head_with(CACHE_CONTROL, "no-transform"),
+                    1000,
+                    false,
+                ),
+            ] {
+                let coded = encode(coding, &text(length, 0));
+                let head = in_coding(coding, head);
+                put(&store, &key(path), head, coded.clone().into()).await;
+                add(&forms.queue(), &store, &key(path)).await;
+                assert_eq!(!forms.queue().waiting().is_empty(), is_made, "{path}");
+                in_time(forms.queue().is_done()).await;
+                assert!(form_of(&store, &key(path), coding).await == coded);
+                let object = read(&store, &key(path)).await;
+                if is_made {
+                    assert_eq!(codings(&object), [coding, Coding::Identity], "{path}");
+                    let identity = form_of(&store, &key(path), Coding::Identity).await;
+                    assert!(identity == text(length, 0), "{path}");
+                } else {
+                    assert_eq!(codings(&object), [coding], "{path}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_is_decoded_to_its_end() {
+        let (one, two) = (text(3000, 0), text(200_000, 7));
+        let header = GzBuilder::new()
+            .filename("name")
+            .comment("a comment")
+            .extra(vec![b'x'; 40_000]);
+        let long = noise(3_000_000);
+        let zeros = vec![0; 5_000_000];
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        let forms = start(&store, Vec::new());
+        for (path, coding, coded, expected) in [
+            (
+                "/two",
+                Coding::Gzip,
+                [gzip(&one), gzip(&two)].concat(),
+                [&one[..], &two].concat(),
+            ),
+            (
+                "/three",
+                Coding::Gzip,
+                [gzip(&one), gzip(&two), gzip(&one)].concat(),
+                [&one[..], &two, &one].concat(),
+            ),
+            (
+                "/header",
+                Coding::Gzip,
+                [gzip(&two), gzip_with(header, &one)].concat(),
+                [&two[..], &one].concat(),
+            ),
+            (
+                "/empty-member",
+                Coding::Gzip,
+                [gzip(&one), gzip(b""), gzip(&one)].concat(),
+                [&one[..], &one].concat(),
+            ),
+            ("/empty", Coding::Gzip, gzip(b""), Vec::new()),
+            ("/long", Coding::Gzip, gzip(&long), long.clone()),
+            ("/zeros", Coding::Gzip, gzip(&zeros), zeros.clone()),
+            ("/br", Coding::Brotli, brotli(&two), two.to_vec()),
+            ("/br-empty", Coding::Brotli, brotli(b""), Vec::new()),
+            ("/br-long", Coding::Brotli, brotli(&long), long),
+            ("/br-zeros", Coding::Brotli, brotli(&zeros), zeros),
+        ] {
+            let mut head = in_coding(coding, head_with(CONTENT_TYPE, "image/png"));
+            head.headers.remove(ETAG);
+            put(&store, &key(path), head, coded.into()).await;
+            add(&forms.queue(), &store, &key(path)).await;
+            in_time(forms.queue().is_done()).await;
+            let object = read(&store, &key(path)).await;
+            assert_eq!(codings(&object), [coding, Coding::Identity], "{path}");
+            let identity = form_of(&store, &key(path), Coding::Identity).await;
+            assert!(identity == expected, "{path} is decoded to another body");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_that_cannot_be_decoded_gives_no_form_and_is_logged_once() {
+        const GZIP: &str = "its gzip body cannot be decoded: ";
+        const BROTLI: &str = "its Brotli body cannot be decoded: ";
+        let changed = |body: &[u8], from_the_end: usize| {
+            let mut body = body.to_vec();
+            let at = body.len() - from_the_end;
+            body[at] ^= 0xff;
+            body
+        };
+        let with = |body: &[u8], more: &[u8]| [body, more].concat();
+        // Each has more than one part.
+        let text = noise(100_000);
+        let (gz, br) = (gzip(&text), brotli(&text));
+        let two = with(&gz, &gz);
+        let (half, br_half) = (gz.len() / 2, br.len() / 2);
+        let cut = "it is cut short";
+        let incomplete = "incomplete deflate stream";
+        let unexpected = "unexpected end of file";
+        let check_sum = "corrupt gzip stream does not have a matching checksum";
+        // A changed byte of `text` itself is found by the check sum alone, and one
+        // of what describes it, at the start of a block, by the decoder.
+        let coded = gzip(&self::text(200_000, 0));
+        let br_coded = brotli(&self::text(200_000, 0));
+        let bodies = [
+            (
+                "/no-gzip",
+                Coding::Gzip,
+                text.clone(),
+                "invalid gzip header",
+            ),
+            ("/gz-1", Coding::Gzip, gz[..1].to_vec(), unexpected),
+            ("/gz-9", Coding::Gzip, gz[..9].to_vec(), unexpected),
+            ("/gz-10", Coding::Gzip, gz[..10].to_vec(), incomplete),
+            ("/gz-half", Coding::Gzip, gz[..half].to_vec(), incomplete),
+            (
+                "/gz-no-trailer",
+                Coding::Gzip,
+                gz[..gz.len() - 8].to_vec(),
+                unexpected,
+            ),
+            (
+                "/gz-last",
+                Coding::Gzip,
+                gz[..gz.len() - 1].to_vec(),
+                unexpected,
+            ),
+            (
+                "/gz-second",
+                Coding::Gzip,
+                two[..two.len() - half].to_vec(),
+                incomplete,
+            ),
+            ("/gz-noise", Coding::Gzip, changed(&gz, half), check_sum),
+            (
+                "/gz-middle",
+                Coding::Gzip,
+                changed(&coded, coded.len() / 2),
+                "",
+            ),
+            ("/gz-sum", Coding::Gzip, changed(&gz, 8), check_sum),
+            ("/gz-length", Coding::Gzip, changed(&gz, 1), check_sum),
+            (
+                "/gz-first-sum",
+                Coding::Gzip,
+                changed(&two, gz.len() + 8),
+                check_sum,
+            ),
+            ("/gz-byte", Coding::Gzip, with(&gz, b"\0"), unexpected),
+            (
+                "/gz-bytes",
+                Coding::Gzip,
+                with(&gz, &[0; 100_000]),
+                "invalid gzip header",
+            ),
+            ("/br-1", Coding::Brotli, br[..1].to_vec(), cut),
+            ("/br-half", Coding::Brotli, br[..br_half].to_vec(), cut),
+            ("/br-last", Coding::Brotli, br[..br.len() - 1].to_vec(), cut),
+            (
+                "/br-middle",
+                Coding::Brotli,
+                changed(&br_coded, br_coded.len() / 2),
+                "",
+            ),
+            (
+                "/br-byte",
+                Coding::Brotli,
+                with(&br, b"\0"),
+                "bytes come after its end",
+            ),
+            (
+                "/br-bytes",
+                Coding::Brotli,
+                with(&br, &[0; 100_000]),
+                "bytes come after its end",
+            ),
+            (
+                "/br-two",
+                Coding::Brotli,
+                with(&br, &br),
+                "bytes come after its end",
+            ),
+        ];
+        let (log, _logged) = log();
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        let forms = start(&store, Vec::new());
+        for (path, coding, body, why) in bodies {
+            put_coded(&store, &key(path), coding, &body).await;
+            let before = log.lines().len();
+            for _ in 0..2 {
+                add(&forms.queue(), &store, &key(path)).await;
+                in_time(forms.queue().is_done()).await;
+            }
+            let lines = log.lines().split_off(before);
+            assert_eq!(lines.len(), 1, "{path}: {lines:?}");
+            let start = if coding == Coding::Gzip { GZIP } else { BROTLI };
+            let expected = cannot_make(path, &format!("{start}{why}"));
+            if why.is_empty() {
+                assert!(lines[0].starts_with(&expected), "{lines:?}");
+            } else {
+                assert_eq!(lines, [expected]);
+            }
+            assert_eq!(codings(&read(&store, &key(path)).await), [coding], "{path}");
+            assert!(form_of(&store, &key(path), coding).await == body, "{path}");
+            tmp_is_empty(&dir).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_brotli_stream_with_a_larger_window_than_that_of_the_rfc_is_refused() {
+        let coded = |window_bits, is_large| {
+            let params = BrotliEncoderParams {
+                quality: 5,
+                lgwin: window_bits,
+                large_window: is_large,
+                ..BrotliEncoderParams::default()
+            };
+            let mut coded = Vec::new();
+            brotli::BrotliCompress(&mut &text(2000, 0)[..], &mut coded, &params).unwrap();
+            // The decoder of the crate takes both.
+            let mut decoded = Vec::new();
+            let mut decoder = brotli::Decompressor::new(&coded[..], 4096);
+            decoder.read_to_end(&mut decoded).unwrap();
+            assert!(decoded == text(2000, 0));
+            coded
+        };
+        let (log, _logged) = log();
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        put_coded(&store, &key("/24"), Coding::Brotli, &coded(24, false)).await;
+        put_coded(&store, &key("/25"), Coding::Brotli, &coded(25, true)).await;
+        let forms = start(&store, vec![key("/24"), key("/25")]);
+        in_time(forms.queue().is_done()).await;
+        let object = read(&store, &key("/24")).await;
+        assert_eq!(codings(&object), [Coding::Brotli, Coding::Identity]);
+        let object = read(&store, &key("/25")).await;
+        assert_eq!(codings(&object), [Coding::Brotli]);
+        let why = "its Brotli body cannot be decoded: it is damaged";
+        assert_eq!(log.lines()[0], cannot_make("/25", why));
+    }
+
+    #[tokio::test]
+    async fn an_identity_form_is_as_long_as_the_bound_and_no_longer() {
+        let (log, _logged) = log();
+        for coding in CODINGS {
+            for most in [5000, MAX_PIECE_LENGTH as usize, 200_000] {
+                let dir = TempDir::new().unwrap();
+                // A tenth of it is the largest body.
+                let (store, _) = open_sized(&dir, 10 * most as u64 + 9);
+                let forms = start(&store, Vec::new());
+                let before = log.lines().len();
+                for (path, length) in [("/most", most), ("/more", most + 1)] {
+                    let coded = encode(coding, &text(length, 0));
+                    put_coded(&store, &key(path), coding, &coded).await;
+                    add(&forms.queue(), &store, &key(path)).await;
+                    in_time(forms.queue().is_done()).await;
+                }
+                let identity = form_of(&store, &key("/most"), Coding::Identity).await;
+                assert!(identity == text(most, 0));
+                let more = read(&store, &key("/more")).await;
+                assert_eq!(codings(&more), [coding]);
+                let name = if coding == Coding::Gzip {
+                    "gzip"
+                } else {
+                    "Brotli"
+                };
+                let why = format!("its {name} body has more than {most} bytes when it is decoded");
+                assert_eq!(log.lines()[before..], [cannot_make("/more", &why)]);
+                tmp_is_empty(&dir).await;
+            }
+        }
+    }
+
+    /// The start of a body with this coding that goes on for so many MiB of
+    /// zeros, without the end of its stream.
+    fn zeros(coding: Coding, count: usize) -> Vec<u8> {
+        let zeros = [0; 1 << 20];
+        if coding == Coding::Gzip {
+            // After a full flush each of these stands for itself.
+            let mut one = Vec::with_capacity(1 << 20);
+            let mut encoder = Compress::new(Compression::best(), false);
+            encoder
+                .compress_vec(&zeros, &mut one, FlushCompress::Full)
+                .unwrap();
+            assert_eq!(encoder.total_in(), 1 << 20);
+            let header = &gzip(b"")[..10];
+            return [header, &one.repeat(count)].concat();
+        }
+        let mut encoder = CompressorWriter::new(Vec::new(), 4096, 5, WINDOW_BITS as u32);
+        let mut ends = Vec::new();
+        for _ in 0..4 {
+            encoder.write_all(&zeros).unwrap();
+            encoder.flush().unwrap();
+            ends.push(encoder.get_ref().len());
+        }
+        let coded = encoder.get_ref();
+        let [second, third, fourth] = [1, 2, 3].map(|at| &coded[ends[at - 1]..ends[at]]);
+        assert!(
+            second == third && third == fourth,
+            "they cannot be repeated"
+        );
+        [&coded[..ends[0]], &second.repeat(count - 1)].concat()
+    }
+
+    /// Has the thread decode a body and gives the lengths of the pieces that it
+    /// hands on, and why it ends.
+    async fn pieces(coding: Coding, most: u64, body: &[u8]) -> (Vec<usize>, io::Result<()>) {
+        let mut maker = Maker::start("decodes", move |body, form| {
+            decode(coding, most, body, form)
+        })
+        .unwrap();
+        let mut parts = body.chunks(64 << 10);
+        let mut lengths = Vec::new();
+        loop {
+            match in_time(maker.reply()).await {
+                Ok(Reply::Ask) => maker.give(parts.next().map(Bytes::copy_from_slice)),
+                Ok(Reply::Piece(piece)) => lengths.push(piece.len()),
+                Ok(Reply::End) => return (lengths, Ok(())),
+                Err(error) => return (lengths, Err(error)),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_short_body_that_goes_on_for_a_gigabyte_is_given_up_at_the_bound() {
+        let (log, _logged) = log();
+        for (coding, name, longest) in [
+            (Coding::Gzip, "gzip", 2_000_000),
+            (Coding::Brotli, "Brotli", 50_000),
+        ] {
+            // What is repeated is what it says.
+            let (lengths, end) = pieces(coding, u64::MAX, &zeros(coding, 5)).await;
+            assert_eq!(lengths.iter().sum::<usize>(), 5 << 20, "{name}");
+            assert!(end.is_err(), "the stream has no end");
+
+            let body = zeros(coding, 1100);
+            assert!(body.len() < longest, "{name}: {}", body.len());
+            let most = 3_000_001;
+            let (lengths, end) = pieces(coding, most, &body).await;
+            let why = format!("its {name} body has more than {most} bytes when it is decoded");
+            assert_eq!(end.unwrap_err().to_string(), why);
+            assert_eq!(lengths.iter().sum::<usize>(), most as usize, "{name}");
+            let longest = lengths.into_iter().max().unwrap();
+            assert!(longest as u64 <= MAX_PIECE_LENGTH, "{name}: {longest}");
+
+            let dir = TempDir::new().unwrap();
+            let (store, _) = open_sized(&dir, 10 * most);
+            put_coded(&store, &key("/"), coding, &body).await;
+            let before = log.lines().len();
+            let forms = start(&store, Vec::new());
+            add(&forms.queue(), &store, &key("/")).await;
+            in_time(forms.queue().is_done()).await;
+            assert_eq!(log.lines()[before..], [cannot_make("/", &why)]);
+            assert_eq!(codings(&read(&store, &key("/")).await), [coding]);
+            tmp_is_empty(&dir).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_thread_waits_until_its_pieces_are_taken() {
+        let given = Arc::new(AtomicUsize::new(0));
+        let count = given.clone();
+        let mut maker = Maker::start("counts", move |_, form| {
+            for _ in 0..100 {
+                form.give(vec![0])?;
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        })
+        .unwrap();
+        for taken in 1..=100 {
+            assert!(matches!(in_time(maker.reply()).await, Ok(Reply::Piece(_))));
+            let given = given.load(Ordering::SeqCst);
+            assert!(given <= taken + 1, "{given} are given and {taken} taken");
+        }
+        assert!(matches!(in_time(maker.reply()).await, Ok(Reply::End)));
+    }
+
+    #[tokio::test]
+    async fn an_origins_form_without_a_byte_gives_an_identity_form_without_one() {
+        let (log, _logged) = log();
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        let forms = start(&store, Vec::new());
+        let moved = Head {
+            status: StatusCode::MOVED_PERMANENTLY,
+            ..head()
+        };
+        for coding in CODINGS {
+            for head in [head(), moved.clone()] {
+                put(&store, &key("/"), in_coding(coding, head), Bytes::new()).await;
+                add(&forms.queue(), &store, &key("/")).await;
+                in_time(forms.queue().is_done()).await;
+                let empty = |coding| Form {
+                    coding,
+                    length: Some(0),
+                };
+                let object = read(&store, &key("/")).await;
+                assert_eq!(object.forms(), [coding, Coding::Identity].map(empty));
+                assert_eq!(form_of(&store, &key("/"), Coding::Identity).await, b"");
+            }
+        }
+        assert_eq!(log.lines(), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_body_that_gave_no_form_is_tried_again_only_when_it_is_forgotten_or_new() {
+        let (log, _logged) = log();
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        let forms = start(&store, Vec::new());
+        let queue = forms.queue();
+        assert_eq!(queue.lock().without_identity.most, 10_000);
+        queue.lock().without_identity.most = 2;
+        let why = "its gzip body cannot be decoded: unexpected end of file";
+        let bad = &gzip(b"body")[..5];
+        let line = |path| cannot_make(path, why);
+
+        put_coded(&store, &key("/a"), Coding::Gzip, bad).await;
+        add(&queue, &store, &key("/a")).await;
+        assert_eq!(queue.waiting(), [key("/a")]);
+        in_time(queue.is_done()).await;
+        let mut expected = vec![line("/a")];
+        assert_eq!(log.lines(), expected);
+        add(&queue, &store, &key("/a")).await;
+        assert_eq!(queue.waiting(), [], "it is known when it is added");
+
+        // The reader of a fetch does not know the number of the body.
+        let head = in_coding(Coding::Gzip, head_with(ETAG, "\"b\""));
+        let refreshed = refresh(&store, &key("/a"), head).await;
+        queue.add(&key("/a"), &refreshed);
+        assert_eq!(queue.waiting(), [key("/a")]);
+        in_time(queue.is_done()).await;
+        add(&queue, &store, &key("/a")).await;
+        assert_eq!(queue.waiting(), []);
+        assert_eq!(log.lines(), expected, "it was tried after a 304");
+
+        // The same bytes in a new response.
+        put_coded(&store, &key("/a"), Coding::Gzip, bad).await;
+        add(&queue, &store, &key("/a")).await;
+        in_time(queue.is_done()).await;
+        expected.push(line("/a"));
+        assert_eq!(log.lines(), expected);
+
+        // Two others, and it is the one that is forgotten.
+        for path in ["/b", "/c"] {
+            put_coded(&store, &key(path), Coding::Gzip, bad).await;
+            add(&queue, &store, &key(path)).await;
+            expected.push(line(path));
+        }
+        in_time(queue.is_done()).await;
+        for path in ["/b", "/c", "/a"] {
+            add(&queue, &store, &key(path)).await;
+        }
+        in_time(queue.is_done()).await;
+        expected.push(line("/a"));
+        assert_eq!(log.lines(), expected);
+        let bodies = &queue.lock().without_identity;
+        assert_eq!((bodies.numbers.len(), bodies.order.len()), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn a_job_that_fails_for_another_reason_is_tried_again() {
+        let (log, _logged) = log();
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        put_coded(&store, &key("/"), Coding::Gzip, &gzip(b"body")).await;
+        let (tmp, gone) = (dir.path().join("tmp"), dir.path().join("gone"));
+        fs::rename(&tmp, &gone).unwrap();
+        let forms = start(&store, Vec::new());
+        add(&forms.queue(), &store, &key("/")).await;
+        in_time(forms.queue().is_done()).await;
+        fs::rename(&gone, &tmp).unwrap();
+        let why = "No such file or directory (os error 2)";
+        assert_eq!(log.lines(), [cannot_make("/", why)]);
+        add(&forms.queue(), &store, &key("/")).await;
+        in_time(forms.queue().is_done()).await;
+        assert_eq!(form_of(&store, &key("/"), Coding::Identity).await, b"body");
+    }
+
+    #[tokio::test]
+    async fn an_identity_form_goes_before_a_brotli_form_and_what_is_brought_before_the_rest() {
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        put_coded(&store, &key("/gz"), Coding::Gzip, &gzip(&text(1000, 0))).await;
+        put(&store, &key("/css"), head(), text(1000, 0)).await;
+        let coded = read(&store, &key("/gz")).await;
+        let identity = read(&store, &key("/css")).await;
+        let found = [
+            ("/1", Coding::Brotli),
+            ("/2", Coding::Identity),
+            ("/3", Coding::Brotli),
+            ("/4", Coding::Identity),
+            ("/5", Coding::Brotli),
+        ];
+        let found = found.map(|(path, next)| (key(path), next));
+        let forms = start_with(&store, found.to_vec());
+        let queue = forms.queue();
+        // The job does not run before this waits for something.
+        queue.add(&key("/6"), &identity);
+        queue.add(&key("/7"), &coded);
+        queue.add(&key("/8"), &identity);
+        queue.add(&key("/9"), &coded);
+        let expected = ["/7", "/9", "/2", "/4", "/6", "/8", "/1", "/3", "/5"];
+        assert_eq!(queue.waiting(), expected.map(key));
+        // Each stays where it is, or moves up.
+        queue.add(&key("/7"), &coded);
+        queue.add(&key("/7"), &identity);
+        queue.add(&key("/4"), &coded);
+        queue.add(&key("/5"), &identity);
+        queue.add(&key("/6"), &coded);
+        let expected = ["/7", "/9", "/4", "/6", "/2", "/8", "/5", "/1", "/3"];
+        assert_eq!(queue.waiting(), expected.map(key));
+
+        let waiting = queue.lock();
+        assert_eq!(waiting.places.len(), 9);
+        for (key, place) in &waiting.places {
+            assert!(
+                Arc::ptr_eq(key, &waiting.keys[place]),
+                "{key:?} is held twice"
+            );
+            assert_eq!(Arc::strong_count(key), 2);
+        }
+        drop(waiting);
+        let taken: Vec<_> = iter::from_fn(|| queue.take()).map(|(_, key)| key).collect();
+        assert_eq!(taken, expected.map(key).map(Arc::new));
+        assert_eq!(queue.lock().places.len(), 0);
+    }
+
+    #[test]
+    fn a_key_that_is_put_back_as_found_stays_among_those_that_were_brought_meanwhile() {
+        let queue = Queue::default();
+        for path in ["/a", "/b"] {
+            queue.lock().add(&key(path), Group::Identity, Side::Brought);
+        }
+        // The job made the identity form of `/a`, which a start had found, and
+        // a request brought the object before that was done.
+        queue.lock().add(&key("/a"), Group::Brotli, Side::Found);
+        assert_eq!(queue.waiting(), ["/a", "/b"].map(key));
+    }
+
+    #[tokio::test]
+    async fn an_object_goes_back_into_the_queue_on_the_side_that_it_came_from() {
+        for (is_found, expected) in [
+            (true, ["/brought", "/found", "/"]),
+            (false, ["/brought", "/", "/found"]),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let (store, _) = open(&dir);
+            for path in ["/brought", "/found"] {
+                put(&store, &key(path), head(), text(1000, 0)).await;
+            }
+            put_coded(&store, &key("/"), Coding::Gzip, &gzip(&text(1000, 0))).await;
+            let mut found = vec![(key("/found"), Coding::Brotli)];
+            if is_found {
+                found.push((key("/"), Coding::Identity));
+            }
+            let brought = read(&store, &key("/brought")).await;
+            let object = read(&store, &key("/")).await;
+            let forms = start_with(&store, found);
+            let queue = forms.queue();
+            queue.add(&key("/brought"), &brought);
+            if !is_found {
+                queue.add(&key("/"), &object);
+            }
+            // The gzip body and its end, and the first part of the next object.
+            let release = queue.hold_job_after(3).await;
+            assert_eq!(
+                queue.waiting(),
+                expected[1..]
+                    .iter()
+                    .map(|path| key(path))
+                    .collect::<Vec<_>>()
+            );
+            let object = read(&store, &key("/")).await;
+            assert_eq!(codings(&object), [Coding::Gzip, Coding::Identity]);
+            drop(release);
+            in_time(queue.is_done()).await;
+            let object = read(&store, &key("/")).await;
+            assert_eq!(object.forms().len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_object_that_waits_in_the_wrong_group_goes_to_the_other() {
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        let (gz, css) = (gzip(&text(1000, 0)), text(1000, 0));
+        put_coded(&store, &key("/gz"), Coding::Gzip, &gz).await;
+        put_coded(&store, &key("/next"), Coding::Gzip, &gz).await;
+        put(&store, &key("/css"), head(), css).await;
+        let found = [
+            (key("/css"), Coding::Identity),
+            (key("/next"), Coding::Identity),
+            (key("/gz"), Coding::Brotli),
+        ];
+        let forms = start_with(&store, found.to_vec());
+        let queue = forms.queue();
+        let release = queue.hold_job().await;
+        // It is `/next` that is decoded.
+        assert_eq!(queue.waiting(), ["/gz", "/css"].map(key));
+        drop(release);
+        in_time(queue.is_done()).await;
+        for (path, count) in [("/css", 2), ("/next", 3), ("/gz", 3)] {
+            assert_eq!(
+                read(&store, &key(path)).await.forms().len(),
+                count,
+                "{path}"
+            );
+        }
+    }
+
+    /// What happens to an object while its identity form is made.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Event {
+        NotModified,
+        NoTransform,
+        Response,
+        Purge,
+    }
+
+    impl Event {
+        fn head(self) -> Head {
+            let head = match self {
+                Self::NoTransform => head_with(CACHE_CONTROL, "no-transform"),
+                _ => head_with(ETAG, "\"b\""),
+            };
+            in_coding(Coding::Gzip, head)
+        }
+
+        async fn happen(self, store: &Store) {
+            match self {
+                Self::NotModified | Self::NoTransform => {
+                    refresh(store, &key("/"), self.head()).await;
+                }
+                Self::Response => {
+                    let new = gzip(&text(2000, 5000)).into();
+                    put(store, &key("/"), self.head(), new).await;
+                }
+                Self::Purge => store.remove(&key("/")).await.unwrap(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn what_happens_while_an_identity_form_is_made_or_added_wins_over_it() {
+        let (log, _logged) = log();
+        for event in [
+            Event::NotModified,
+            Event::NoTransform,
+            Event::Response,
+            Event::Purge,
+        ] {
+            for is_added in [false, true] {
+                let name = format!("{event:?}, while it is added: {is_added}");
+                let dir = TempDir::new().unwrap();
+                let (store, _) = open(&dir);
+                let old = text(100_000, 0);
+                put_coded(&store, &key("/"), Coding::Gzip, &gzip(&old)).await;
+                let forms = start(&store, Vec::new());
+                add(&forms.queue(), &store, &key("/")).await;
+                if is_added {
+                    let (runtime, own) = (Handle::current(), store.clone());
+                    let mut event = Some(event);
+                    store.before_addition(move || {
+                        if let Some(event) = event.take() {
+                            runtime.block_on(event.happen(&own));
+                        }
+                    });
+                } else {
+                    let release = forms.queue().hold_job().await;
+                    event.happen(&store).await;
+                    drop(release);
+                }
+                // Not queued again, so that it is this form that the object gets.
+                in_time(forms.queue().is_done()).await;
+                tmp_is_empty(&dir).await;
+                store.before_addition(|| ());
+                let Some(object) = store.read(&key("/")).await.unwrap() else {
+                    assert_eq!(event, Event::Purge, "{name}");
+                    assert_eq!(object_files(dir.path()), BTreeMap::new(), "{name}");
+                    continue;
+                };
+                assert_ne!(event, Event::Purge, "{name}");
+                assert_eq!(*object.head(), event.head(), "{name}");
+                if event == Event::NotModified {
+                    let all = [Coding::Gzip, Coding::Identity, Coding::Brotli];
+                    assert_eq!(codings(&object), all, "{name}");
+                    let identity = form_of(&store, &key("/"), Coding::Identity).await;
+                    assert!(identity == old, "{name}");
+                    continue;
+                }
+                assert_eq!(codings(&object), [Coding::Gzip], "{name}");
+                add(&forms.queue(), &store, &key("/")).await;
+                in_time(forms.queue().is_done()).await;
+                let object = read(&store, &key("/")).await;
+                if event == Event::NoTransform {
+                    assert_eq!(codings(&object), [Coding::Gzip], "{name}");
+                } else {
+                    let identity = form_of(&store, &key("/"), Coding::Identity).await;
+                    assert!(identity == text(2000, 5000), "{name}");
+                }
+            }
+        }
+        assert_eq!(log.lines(), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_brotli_form_is_dropped_when_a_304_has_taken_its_identity_form_away() {
+        let (log, _logged) = log();
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        let text = text(100_000, 0);
+        put_coded(&store, &key("/"), Coding::Gzip, &gzip(&text)).await;
+        // The fetch reads the object before the job adds the identity form.
+        let old = read(&store, &key("/")).await;
+        add_form(&store, &key("/"), Coding::Identity, &text).await;
+        let forms = start(&store, Vec::new());
+        let queue = forms.queue();
+        add(&queue, &store, &key("/")).await;
+        let release = queue.hold_job().await;
+        let head = in_coding(Coding::Gzip, head_with(ETAG, "\"b\""));
+        let refreshed = refresh_from(&store, &key("/"), head, &old).await;
+        drop(release);
+        in_time(queue.is_done()).await;
+        let object = read(&store, &key("/")).await;
+        assert_eq!(codings(&object), [Coding::Gzip]);
+        assert_eq!(tmp_files(dir.path()), 0);
+        assert_eq!(log.lines(), [""; 0], "it is no failure");
+
+        // The 304 queues the object.
+        queue.add(&key("/"), &refreshed);
+        in_time(queue.is_done()).await;
+        let object = read(&store, &key("/")).await;
+        let all = [Coding::Gzip, Coding::Identity, Coding::Brotli];
+        assert_eq!(codings(&object), all);
+    }
+
+    #[tokio::test]
+    async fn a_stop_abandons_an_identity_form() {
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        put_coded(&store, &key("/"), Coding::Gzip, &gzip(&noise(300_000))).await;
+        let before = object_files(dir.path());
+        let mut forms = start(&store, vec![key("/")]);
+        let release = forms.queue().hold_job().await;
+        forms.stop();
+        in_time(store.close()).await;
+        in_time(forms.queue().is_done()).await;
+        let ended = in_time(&mut forms.job).await;
+        assert!(ended.unwrap_err().is_cancelled());
+        assert!(release.is_closed(), "the job goes on");
+        assert_eq!(open(&dir).1, [(key("/"), Coding::Identity)]);
+        assert_eq!(object_files(dir.path()), before);
+    }
+
+    #[tokio::test]
+    async fn a_start_says_which_form_each_sequence_gets_next() {
+        use Coding::{Brotli, Gzip, Identity};
+        let sequences: [(&str, &[Coding], Option<Coding>); 7] = [
+            ("/i", &[Identity], Some(Brotli)),
+            ("/ib", &[Identity, Brotli], None),
+            ("/g", &[Gzip], Some(Identity)),
+            ("/gi", &[Gzip, Identity], Some(Brotli)),
+            ("/gib", &[Gzip, Identity, Brotli], None),
+            ("/b", &[Brotli], Some(Identity)),
+            ("/bi", &[Brotli, Identity], None),
+        ];
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        let text = text(1000, 0);
+        for (path, codings, _) in sequences {
+            put_coded(&store, &key(path), codings[0], &encode(codings[0], &text)).await;
+            for &coding in &codings[1..] {
+                add_form(&store, &key(path), coding, &encode(coding, &text)).await;
+            }
+        }
+        store.close().await;
+        let (store, mut found) = open(&dir);
+        found.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        let mut expected: Vec<_> = sequences
+            .iter()
+            .filter_map(|(path, _, next)| Some((key(path), (*next)?)))
+            .collect();
+        expected.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        assert_eq!(found, expected);
+
+        let (log, _logged) = log();
+        let forms = start_with(&store, found);
+        let queued = ["/b", "/g", "/gi", "/i"].map(key);
+        assert_eq!(forms.queue().waiting(), queued);
+        in_time(forms.queue().is_done()).await;
+        for (path, codings, _) in sequences {
+            let count = if codings[0] == Gzip { 3 } else { 2 };
+            let object = read(&store, &key(path)).await;
+            assert_eq!(object.forms().len(), count, "{path}");
+            assert!(form_of(&store, &key(path), Identity).await == text);
+        }
+        assert_eq!(
+            log.lines(),
+            [
+                "made the identity forms that were missing objects=2",
+                "made the Brotli forms that were missing objects=3",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_panic_of_the_thread_that_decodes_ends_the_form_alone() {
+        let (log, _logged) = log();
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        let forms = start(&store, Vec::new());
+        for (path, coding) in [("/gz", Coding::Gzip), ("/br", Coding::Brotli)] {
+            // Five whole parts come first.
+            let whole = encode(coding, &noise(400_000));
+            let body = [&whole[..5 * (64 << 10)], PANIC].concat();
+            put_coded(&store, &key(path), coding, &body).await;
+            let before = log.lines().len();
+            for _ in 0..2 {
+                add(&forms.queue(), &store, &key(path)).await;
+                in_time(forms.queue().is_done()).await;
+            }
+            let why = "the thread that decodes is gone";
+            assert_eq!(log.lines()[before..], [cannot_make(path, why)]);
+            assert_eq!(codings(&read(&store, &key(path)).await), [coding]);
+            tmp_is_empty(&dir).await;
+        }
+        put_coded(&store, &key("/"), Coding::Gzip, &gzip(b"body")).await;
+        add(&forms.queue(), &store, &key("/")).await;
+        in_time(forms.queue().is_done()).await;
+        assert_eq!(form_of(&store, &key("/"), Coding::Identity).await, b"body");
+    }
+
+    /// What is logged on this thread, until the second of the two is dropped.
+    fn log() -> (Log, DefaultGuard) {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone());
+        (log, subscriber::set_default(subscriber.finish()))
+    }
+
+    #[derive(Clone, Default)]
     struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Log {
+        /// The lines of this module.
+        fn lines(&self) -> Vec<String> {
+            let log = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+            let lines = log
+                .lines()
+                .filter_map(|line| line.split_once("forebay::forms: "));
+            lines.map(|(_, line)| line.to_owned()).collect()
+        }
+    }
 
     impl Write for Log {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {

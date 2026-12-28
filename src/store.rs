@@ -132,9 +132,9 @@ impl Store {
     /// by its head, or `None` where no object may have it. An object whose first
     /// form has another is removed.
     ///
-    /// It gives the keys, too, of the objects that `is_chosen` says so of, by
-    /// their head and their forms, in no order. An object that is removed to
-    /// make room is not among them.
+    /// It gives the keys, too, of the objects for which `choice` gives something
+    /// by their head and their forms, each with what that is, in no order. An
+    /// object that is removed to make room is not among them.
     ///
     /// The file `forebay_marker` marks the directory. It is written into one
     /// that is empty. One that has anything else and no such file is refused,
@@ -148,14 +148,14 @@ impl Store {
     /// logged and left alone, and is not in the store. Then it logs what it
     /// found, and makes room when that passes `size`. It blocks until all of
     /// this is done.
-    pub fn open(
+    pub fn open<T>(
         dir: &Path,
         size: u64,
         now: SystemTime,
         eviction_order: impl Fn(&str) -> Option<i32>,
         origin_coding: impl Fn(&Head) -> Option<Coding>,
-        is_chosen: impl Fn(&Head, &[Form]) -> bool,
-    ) -> io::Result<(Self, Vec<Key>)> {
+        choice: impl Fn(&Head, &[Form]) -> Option<T>,
+    ) -> io::Result<(Self, Vec<(Key, T)>)> {
         let lock = lock(dir)?;
         let (changes, changed) = mpsc::channel();
         let files = Files {
@@ -180,8 +180,9 @@ impl Store {
         let left_over = files.empty_tmp()?;
         let mut chosen = Vec::new();
         let choose = |object: &ObjectFile| {
-            if is_chosen(&object.head, &object.forms) {
-                chosen.extend(str::from_utf8(&object.key).ok().and_then(Key::of_text));
+            if let Some(chosen_for) = choice(&object.head, &object.forms) {
+                let key = str::from_utf8(&object.key).ok().and_then(Key::of_text);
+                chosen.extend(key.map(|key| (key, chosen_for)));
             }
         };
         let (objects, removed) = files.fill_index(now, eviction_order, origin_coding, choose)?;
@@ -192,7 +193,7 @@ impl Store {
             "opened the store"
         );
         files.evict(now);
-        chosen.retain(|key| files.index.get(id(key.as_str().as_bytes())).is_some());
+        chosen.retain(|(key, _)| files.index.get(id(key.as_str().as_bytes())).is_some());
         let files = Arc::new(files);
         let store = Self {
             _closer: Arc::new(Closer(files.clone())),
@@ -238,6 +239,13 @@ impl Store {
     pub fn eviction_order(&self, key: &Key) -> Option<i32> {
         let object = self.files.index.get(id(key.as_str().as_bytes()))?;
         object.eviction_order
+    }
+
+    /// Has `work` done just before each form that goes to its object from now on,
+    /// in a thread where it may block.
+    #[cfg(test)]
+    pub fn before_addition(&self, work: impl FnMut() + Send + 'static) {
+        *self.files.before_addition.lock().unwrap() = Some(Box::new(work));
     }
 
     /// Notes that a fetch failed at `now` with the object that has this key,
@@ -1863,7 +1871,7 @@ mod tests {
             *NOW,
             |_| None,
             coding_by_header,
-            |_, _| false,
+            |_, _| None::<()>,
         )
         .unwrap();
         store
@@ -2109,7 +2117,7 @@ mod tests {
                     eviction_order
                 },
                 coding_by_header,
-                |_, _| false,
+                |_, _| None::<()>,
             );
             let expected = Object {
                 eviction_order,
@@ -2160,7 +2168,7 @@ mod tests {
             *NOW,
             |_| Some(1),
             coding_by_header,
-            |_, _| false,
+            |_, _| None::<()>,
         )
         .unwrap();
         assert_eq!(store.files.index.get(id).unwrap().eviction_order, None);
@@ -2186,9 +2194,11 @@ mod tests {
         let size = file_length(&store, &key("/a?b=c"));
         drop(store);
 
-        let is_chosen = |head: &Head, forms: &[Form]| {
+        let choice = |head: &Head, forms: &[Form]| {
             assert_eq!(forms[0], form(Coding::Identity, 4));
-            head.status == StatusCode::OK && forms.len() == 1
+            (forms.len() == 1)
+                .then_some(head.status)
+                .filter(|status| status.is_success())
         };
         let (store, keys) = Store::open(
             dir.path(),
@@ -2196,10 +2206,10 @@ mod tests {
             *NOW,
             |_| None,
             coding_by_header,
-            is_chosen,
+            choice,
         )
         .unwrap();
-        assert_eq!(keys, [key("/a?b=c")]);
+        assert_eq!(keys, [(key("/a?b=c"), StatusCode::OK)]);
         drop(store);
         // With no room for any object.
         let (_, keys) = Store::open(
@@ -2208,7 +2218,7 @@ mod tests {
             *NOW,
             |_| None,
             coding_by_header,
-            is_chosen,
+            choice,
         )
         .unwrap();
         assert_eq!(keys, []);
@@ -3098,7 +3108,7 @@ mod tests {
                 happen(events.remove(0));
             }
         };
-        *store.files.before_addition.lock().unwrap() = Some(Box::new(work));
+        store.before_addition(work);
         left
     }
 
@@ -3952,7 +3962,7 @@ mod tests {
             *NOW,
             |_| None,
             coding_by_header,
-            |_, _| true,
+            |_, _| Some(()),
         )
         .unwrap();
         for (key, bytes, is_kept) in &files {
@@ -3960,7 +3970,11 @@ mod tests {
             assert_eq!(file.is_some(), *is_kept, "the file of {key:?}");
             assert!(file.is_none_or(|file| file == *bytes), "{key:?} changed");
             assert_eq!(store.state(key).is_some(), *is_kept, "{key:?}");
-            assert_eq!(chosen.contains(key), *is_kept, "{key:?} is chosen");
+            assert_eq!(
+                chosen.contains(&(key.clone(), ())),
+                *is_kept,
+                "{key:?} is chosen"
+            );
         }
         put_all(&store);
         let found = store
@@ -3994,7 +4008,7 @@ mod tests {
                 *NOW,
                 |_| None,
                 origin_coding,
-                |_, _| false,
+                |_, _| None::<()>,
             )
             .unwrap();
             assert!(tree(&dir.path().join("objects")) == before);
@@ -4292,7 +4306,7 @@ mod tests {
                 *NOW,
                 |_| None,
                 coding_by_header,
-                |_, _| false,
+                |_, _| None::<()>,
             )
             .unwrap(),
         );
@@ -4306,7 +4320,7 @@ mod tests {
             *NOW,
             |_| None,
             coding_by_header,
-            |_, _| false,
+            |_, _| None::<()>,
         ) else {
             panic!("the store opens without its directory");
         };
@@ -4327,7 +4341,7 @@ mod tests {
                     *NOW,
                     |_| None,
                     coding_by_header,
-                    |_, _| false,
+                    |_, _| None::<()>,
                 )
                 .unwrap();
                 assert_eq!(store.files.index.size(), 0);
@@ -4372,7 +4386,7 @@ mod tests {
                 *NOW,
                 |_| None,
                 coding_by_header,
-                |_, _| false,
+                |_, _| None::<()>,
             ) else {
                 panic!("the store opens with {dirs:?}, {file:?} and a link {link:?}");
             };
@@ -4409,7 +4423,7 @@ mod tests {
             *NOW,
             |_| None,
             coding_by_header,
-            |_, _| false,
+            |_, _| None::<()>,
         ) else {
             panic!("a second store opens");
         };
@@ -4838,7 +4852,7 @@ mod tests {
                 after(20),
                 |_| None,
                 coding_by_header,
-                |_, _| false,
+                |_, _| None::<()>,
             )
             .unwrap();
             assert_eq!(left(&store), SMALL[..expected], "with room for {size}");
@@ -4895,7 +4909,7 @@ mod tests {
                 after(20),
                 |key| order_of(key.strip_prefix("www.example.com").unwrap()),
                 coding_by_header,
-                |_, _| false,
+                |_, _| None::<()>,
             );
             let mut expected = SMALL.to_vec();
             expected.retain(|name| !gone[..count].contains(name));

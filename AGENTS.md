@@ -53,7 +53,8 @@ from them, it says so, and the design holds.
   the sequences of forms that a file may have, the one who writes an object,
   from a response or with some forms of another, the one who writes a form and
   its addition to an object, those who read a form or a part of it, what a
-  start finds, removes and gives to be queued, and the eviction.
+  start finds and removes, the keys that it gives of the objects that a function
+  chooses, and the eviction.
 - `src/index.rs` keeps in memory what is stored: the size of each object,
   its times, its `eviction_order`, when it was last used, when a fetch for
   it last failed and the numbers of its file and of its body, which tell
@@ -68,8 +69,10 @@ from them, it says so, and the design holds.
   stored. It has the purge too, which removes an object and cuts off the fetch
   for its key.
 - `src/forms.rs` makes the forms that the origin did not send: the queue of the
-  keys, the job that takes one at a time, and the thread of the lowest
-  priority, which compresses and does nothing else.
+  keys, with the objects that lack their identity form first, the job that
+  takes one at a time, the thread of the lowest priority, which decodes or
+  compresses and does nothing else, and the memory of the bodies that gave no
+  identity form.
 - `src/handler.rs` answers one request: from an object, fresh or stale, from
   a fetch, with a pass or with a refusal, sends the form of an object that
   `policy` decides, or the part of a body that the request asks for, adds

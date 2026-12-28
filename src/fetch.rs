@@ -535,7 +535,7 @@ impl Fetcher {
                 if ended.is_ok() {
                     // Those of this file. The object before may have got one
                     // more while a 304 was waited for.
-                    self.forms.add(&place.key, object.head(), &object.forms());
+                    self.forms.add(&place.key, &object);
                 }
                 ended
             }
@@ -1305,7 +1305,14 @@ mod tests {
     /// Opens a store that has room for everything.
     fn open(dir: &TempDir, now: SystemTime) -> Store {
         let coding = |_: &Head| Some(Coding::Identity);
-        let opened = Store::open(dir.path(), u64::MAX, now, |_| None, coding, |_, _| false);
+        let opened = Store::open(
+            dir.path(),
+            u64::MAX,
+            now,
+            |_| None,
+            coding,
+            |_, _| None::<()>,
+        );
         opened.unwrap().0
     }
 

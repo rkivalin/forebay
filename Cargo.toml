@@ -10,6 +10,7 @@ repository = "https://github.com/rkivalin/forebay"
 [dependencies]
 brotli = { version = "9.1.6", default-features = false, features = ["std"] }
 clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+flate2 = { version = "1.2.0", default-features = false, features = ["rust_backend"] }
 http-body-util = "0.1.5"
 httpdate = "1.0.4"
 hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "server"] }

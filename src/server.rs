@@ -132,8 +132,8 @@ pub async fn start(
     let open = move || {
         let order =
             |key: &str| route::find_of_key(&routes, key).map(|at| routes[at].eviction_order);
-        let coding = |_: &Head| Some(Coding::Identity);
-        Store::open(&cache.dir, cache.size, now, order, coding, forms::is_needed)
+        let coding = |head: &Head| Coding::of_body(&head.headers);
+        Store::open(&cache.dir, cache.size, now, order, coding, forms::next_form)
     };
     let (store, without_form) = spawn_blocking(open)
         .await
@@ -337,47 +337,84 @@ fn serve_connection(stream: TcpStream, handler: Arc<Handler>, connections: &Grac
 
 #[cfg(test)]
 mod tests {
-    use std::{future::ready, pin::pin, time::SystemTime};
+    use std::{future::ready, io::Write, pin::pin, time::SystemTime};
 
+    use flate2::{Compression, write::GzEncoder};
     use hyper::{HeaderMap, StatusCode, header};
     use tempfile::TempDir;
 
-    use crate::policy::{Form, Key, Times};
+    use crate::policy::{Key, Times};
 
     use super::*;
 
-    #[tokio::test]
-    async fn a_shutdown_stops_the_job_of_the_forms_before_it_waits() {
-        let dir = TempDir::new().unwrap();
+    /// Starts a forebay on this directory, at this time.
+    async fn start_in(dir: &TempDir, now: SystemTime) -> Server {
         let config = format!(
             "listen = \"127.0.0.1:0\"\n\
              cache = {{ dir = {:?}, size = \"20MB\" }}\n\
              route = [{{ upstream = \"192.0.2.10:8080\" }}]",
             dir.path()
         );
-        let now = SystemTime::now();
         let server = start(config.parse().unwrap(), None, Arc::new(move || now)).await;
-        let server = server.unwrap();
-        let queue = server.forms.queue();
+        server.unwrap()
+    }
+
+    /// Stores an HTML page whose body came with this coding.
+    async fn put(store: &Store, key: &Key, now: SystemTime, coding: Coding, body: &[u8]) {
+        let mut headers = HeaderMap::from_iter([(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/html"),
+        )]);
+        if let Some(name) = coding.name() {
+            let name = header::HeaderValue::from_static(name);
+            headers.insert(header::CONTENT_ENCODING, name);
+        }
         let head = Head {
             times: Times {
                 born: now,
                 fresh: now,
                 while_revalidate: now,
                 if_error: now,
-                keep: now,
+                keep: now + Duration::from_secs(60),
             },
             status: StatusCode::OK,
-            headers: HeaderMap::from_iter([(
-                header::CONTENT_TYPE,
-                header::HeaderValue::from_static("text/html"),
-            )]),
+            headers,
         };
-        let form = Form {
-            coding: Coding::Identity,
-            length: Some(1000),
-        };
-        let add = || queue.add(&Key::new("www.example.com", "/"), &head, &[form]);
+        let mut writer = store.write(key, head, coding).await.unwrap();
+        writer.write(body.to_vec().into()).await.unwrap();
+        writer.end(now, || 0).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_start_keeps_a_body_with_a_coding_and_has_its_forms_made() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let key = Key::new("www.example.com", "/");
+        let server = start_in(&dir, now).await;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&[b'a'; 1000]).unwrap();
+        let gzip = encoder.finish().unwrap();
+        put(&server.store, &key, now, Coding::Gzip, &gzip).await;
+        server.shutdown().await;
+
+        let server = start_in(&dir, now).await;
+        server.forms_are_made().await;
+        let object = server.store.read(&key).await.unwrap().unwrap();
+        let codings: Vec<_> = object.forms().iter().map(|form| form.coding).collect();
+        assert_eq!(codings, [Coding::Gzip, Coding::Identity, Coding::Brotli]);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_stops_the_job_of_the_forms_before_it_waits() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let server = start_in(&dir, now).await;
+        let queue = server.forms.queue();
+        let key = Key::new("www.example.com", "/");
+        put(&server.store, &key, now, Coding::Identity, &[b'a'; 1000]).await;
+        let object = server.store.read(&key).await.unwrap().unwrap();
+        let add = || queue.add(&key, &object);
         add();
         assert_eq!(queue.waiting().len(), 1);
 

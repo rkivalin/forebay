@@ -1062,7 +1062,7 @@ mod tests {
             NOW,
             |_| None,
             |_| Some(Coding::Identity),
-            |_, _| false,
+            |_, _| None::<()>,
         )
         .unwrap();
         let key = Key::new("www.example.com", "/");
