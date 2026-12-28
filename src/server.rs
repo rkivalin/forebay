@@ -270,7 +270,7 @@ impl Server {
     }
 
     /// How many fetches run. One runs until its object is in the store, or
-    /// until it is known that there will be none. A request for its key joins
+    /// until it is known that there will be none. A request for its object joins
     /// it until then. One that a purge cut off does not count.
     pub fn running_fetches(&self) -> usize {
         self.handler.running_fetches()

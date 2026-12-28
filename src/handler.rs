@@ -258,8 +258,8 @@ impl Handler {
         Ok(with_cache_status(response, member))
     }
 
-    /// Purges the object that a GET for `host` and the path and the query of
-    /// `uri` is answered from.
+    /// Purges the objects that a GET for `host` and the path and the query of
+    /// `uri` may be answered from.
     async fn purge(
         &self,
         host: &str,
@@ -291,7 +291,7 @@ impl Handler {
         let (fwd, waiting) = loop {
             // Before the store is asked: the object of a fetch that ends in
             // between is found there.
-            let is_beyond_reach = is_far && !self.fetcher.has_file(key, request.headers());
+            let is_beyond_reach = is_far && !self.fetcher.has_file(&id, request.headers());
             // In this order: a failure that the state has is not after `now`.
             let object = self.store.state(&id);
             let now = (self.clock)();
@@ -303,7 +303,7 @@ impl Handler {
             {
                 // When the store has changed, a fetch or a purge has just
                 // ended, and when a purge runs, the object is as good as gone.
-                let start_fetch = || drop(self.fetcher.join(key, Some(object), &request, to));
+                let start_fetch = || drop(self.fetcher.join(&id, Some(object), &request, to));
                 let ttl = reader.head().times.ttl(now);
                 if let Some(object) = Answering::of(reader, &id, request.headers(), &self.forms) {
                     log.cache = Some("hit");
@@ -351,7 +351,7 @@ impl Handler {
                 let answer = self.pass_looked_up(request, to, log).await?;
                 return Ok(from_upstream(answer.response, absence, Some("range")));
             }
-            if let Some(waiting) = self.fetcher.join(key, object, &request, to) {
+            if let Some(waiting) = self.fetcher.join(&id, object, &request, to) {
                 break (if is_absent { absence } else { "stale" }, waiting);
             }
             self.fetcher.purge_is_over(key).await;
