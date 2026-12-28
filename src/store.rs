@@ -56,8 +56,9 @@ use crate::{
 // The place for a variant is reserved: the number of names is 0 in every file,
 // and one that has another number is not read.
 //
-// The forms follow the meta in the order of their places. The first is the one
-// that the origin sent.
+// The forms follow the meta in the order of their places. They are one of the
+// sequences that `may_have` lets through, and the first is the one that the
+// origin sent.
 const MAGIC: [u8; 8] = *b"forebay\0";
 const VERSION: u32 = 2;
 const HEADER_LENGTH: usize = 56;
@@ -127,6 +128,10 @@ impl Store {
     /// that name gives for the text of its key. One for which that is `None`
     /// goes before all others. The files do not have the number.
     ///
+    /// `origin_coding` gives the coding that the origin's form of an object has
+    /// by its head, or `None` where no object may have it. An object whose first
+    /// form has another is removed.
+    ///
     /// It gives the keys, too, of the objects that `is_chosen` says so of, by
     /// their head and their forms, in no order. An object that is removed to
     /// make room is not among them.
@@ -148,6 +153,7 @@ impl Store {
         size: u64,
         now: SystemTime,
         eviction_order: impl Fn(&str) -> Option<i32>,
+        origin_coding: impl Fn(&Head) -> Option<Coding>,
         is_chosen: impl Fn(&Head, &[Form]) -> bool,
     ) -> io::Result<(Self, Vec<Key>)> {
         let lock = lock(dir)?;
@@ -178,7 +184,7 @@ impl Store {
                 chosen.extend(str::from_utf8(&object.key).ok().and_then(Key::of_text));
             }
         };
-        let (objects, removed) = files.fill_index(now, eviction_order, choose)?;
+        let (objects, removed) = files.fill_index(now, eviction_order, origin_coding, choose)?;
         tracing::info!(
             objects,
             bytes = files.index.size(),
@@ -278,31 +284,53 @@ impl Store {
     }
 
     /// Starts to write an object, which takes the place of the one with this
-    /// key when the writer ends. It has one form, the identity form.
+    /// key when the writer ends. It has one form, the origin's, and `coding` is
+    /// that of the body as it came. It is not compared with the headers, but the
+    /// next [`open`](Self::open) removes an object where the two differ.
     ///
     /// The error is of the kind `InvalidInput` when the key and the headers
     /// are too large to be stored.
-    pub async fn write(&self, key: &Key, head: Head) -> io::Result<Writer> {
+    pub async fn write(&self, key: &Key, head: Head, coding: Coding) -> io::Result<Writer> {
         let form = Form {
-            coding: Coding::Identity,
+            coding,
             length: None,
         };
         self.create(key, head, vec![form], None).await
     }
 
-    /// Starts to write an object like [`write`](Self::write), with the forms
-    /// that `bodies` reads: every form of its object when it is one
-    /// [`of_every_form`](Reader::of_every_form), and the first form alone when
-    /// it is any other reader of that. Their bytes are to be
-    /// [copied](Writer::copy) from it, and the writer does not end before all
-    /// of them are.
+    /// Starts to write an object like [`write`](Self::write), with those forms
+    /// of `object` that have one of `codings`, in any order. Gives a reader of
+    /// their bytes, too, from the first on, whatever form `object` reads. They
+    /// are to be [copied](Writer::copy) from it, and the writer does not end
+    /// before all of them are.
     ///
-    /// The error is of the kind `InvalidInput` for a reader of another form
-    /// alone, too.
-    pub async fn write_again(&self, key: &Key, head: Head, bodies: &Reader) -> io::Result<Writer> {
-        let forms = bodies.forms()[bodies.forms.clone()].to_vec();
-        let body = bodies.body_number();
-        self.create(key, head, forms, body).await
+    /// The object keeps the number of its body, whichever forms it loses.
+    ///
+    /// The error is of the kind `InvalidInput`, too, when `object` lacks one of
+    /// these forms, when its first is not among them, and when no object may
+    /// have these alone.
+    pub async fn write_again(
+        &self,
+        key: &Key,
+        head: Head,
+        object: &Reader,
+        codings: &[Coding],
+    ) -> io::Result<(Writer, Reader)> {
+        let mut forms = object.forms();
+        let has = |coding: &Coding| forms.iter().any(|form| form.coding == *coding);
+        let is_copied = |form: &Form| codings.contains(&form.coding);
+        if !codings.iter().all(has) || !forms.first().is_some_and(is_copied) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the object has no such forms, or its first is left out",
+            ));
+        }
+        forms.retain(is_copied);
+        // Those that are let through are always the first ones of the object.
+        let copied = 0..forms.len();
+        let body = object.body_number();
+        let writer = self.create(key, head, forms, body).await?;
+        Ok((writer, object.source.reader_of(copied)))
     }
 
     /// Starts to write a form with this coding, which is no object's yet:
@@ -335,9 +363,10 @@ impl Store {
     /// [added](Addition::Added), the store stays as it was. The file of the form
     /// is removed in every case.
     ///
-    /// The error is of the kind `InvalidInput` when the object may not have the
-    /// form: it has one of this coding, which it always has of `Identity`, or no
-    /// object may have a form of this coding, as is so for `Gzip`.
+    /// An object whose first form has a coding may get the identity form, and
+    /// one that has the identity form may get a Brotli form. The error is of the
+    /// kind `InvalidInput` for any other form: one that the object has, one with
+    /// gzip, and a Brotli form where the object has lost its identity form.
     pub async fn add_form(
         &self,
         key: &Key,
@@ -381,7 +410,8 @@ impl Store {
             });
             let head = object.head().clone();
             let mut writer = self.create(key, head, forms, None).await?;
-            let mut bodies = object.of_every_form();
+            let every_form = 0..object.source.forms.len();
+            let mut bodies = object.source.reader_of(every_form);
             while writer.copy(&mut bodies).await? {}
             writer.copy_form(form).await?;
             let finish = move |file: UnfinishedFile| file.finish_addition(version);
@@ -854,13 +884,6 @@ impl Reader {
         Some(self.source.reader_of(place..place + 1))
     }
 
-    /// A reader that starts at the beginning of the first form and takes all
-    /// forms of the object for one body, for a writer that
-    /// [copies](Writer::copy) them.
-    pub fn of_every_form(&self) -> Self {
-        self.source.reader_of(0..self.source.forms.len())
-    }
-
     /// A reader of this part of the body alone. The part may begin beyond what
     /// is written.
     pub fn of_part(self, part: Part) -> Self {
@@ -982,13 +1005,21 @@ fn known_length(forms: &[Form]) -> u64 {
     forms.iter().filter_map(|form| form.length).sum()
 }
 
-/// Whether an object may have these forms: the identity form first, and after it
-/// the Brotli form or none.
+/// Whether an object may have these forms: the origin's first, then the identity
+/// form if the first is not it, then a Brotli form if the first is not it. The
+/// sequence may end after any of them.
 fn may_have(forms: &[Form]) -> bool {
+    use Coding::{Brotli, Gzip, Identity};
     let codings: Vec<_> = forms.iter().map(|form| form.coding).collect();
     matches!(
         codings[..],
-        [Coding::Identity] | [Coding::Identity, Coding::Brotli]
+        [Identity]
+            | [Identity, Brotli]
+            | [Gzip]
+            | [Gzip, Identity]
+            | [Gzip, Identity, Brotli]
+            | [Brotli]
+            | [Brotli, Identity]
     )
 }
 
@@ -1121,14 +1152,20 @@ impl Files {
     }
 
     /// Gives how many objects it found and how many files it removed, and shows
-    /// `found` each object that stays.
+    /// `found` each object that stays. An object whose first form has another
+    /// coding than `origin_coding` gives for its head does not.
     fn fill_index(
         &self,
         now: SystemTime,
         eviction_order: impl Fn(&str) -> Option<i32>,
+        origin_coding: impl Fn(&Head) -> Option<Coding>,
         mut found: impl FnMut(&ObjectFile),
     ) -> io::Result<(u64, u64)> {
         let (mut objects, mut removed) = (0, 0);
+        let is_as_sent = |object: &ObjectFile| {
+            let first = object.forms.first().map(|form| form.coding);
+            first == origin_coding(&object.head)
+        };
         let mut dirs = vec![self.objects.clone()];
         while let Some(dir) = dirs.pop() {
             for (path, file_type) in list(&dir)? {
@@ -1142,7 +1179,10 @@ impl Files {
                     Ok(None)
                 };
                 match read {
-                    Ok(Some(object)) if self.add(&path, &object, now, &eviction_order) => {
+                    Ok(Some(object))
+                        if is_as_sent(&object)
+                            && self.add(&path, &object, now, &eviction_order) =>
+                    {
                         objects += 1;
                         found(&object);
                     }
@@ -1793,6 +1833,16 @@ mod tests {
         }
     }
 
+    /// The coding of the origin's form, as a store is told here by a head.
+    fn coding_by_header(head: &Head) -> Option<Coding> {
+        match head.headers.get(header::CONTENT_ENCODING) {
+            None => Some(Coding::Identity),
+            Some(name) if name == "gzip" => Some(Coding::Gzip),
+            Some(name) if name == "br" => Some(Coding::Brotli),
+            Some(_) => None,
+        }
+    }
+
     fn key(path: &str) -> Key {
         Key::new("www.example.com", path)
     }
@@ -1802,7 +1852,15 @@ mod tests {
     }
 
     fn open_sized(dir: &TempDir, size: u64) -> Store {
-        let (store, _) = Store::open(dir.path(), size, *NOW, |_| None, |_, _| false).unwrap();
+        let (store, _) = Store::open(
+            dir.path(),
+            size,
+            *NOW,
+            |_| None,
+            coding_by_header,
+            |_, _| false,
+        )
+        .unwrap();
         store
     }
 
@@ -1852,7 +1910,7 @@ mod tests {
     }
 
     async fn put(store: &Store, key: &Key, head: Head, parts: &[&[u8]]) {
-        let mut writer = store.write(key, head).await.unwrap();
+        let mut writer = store.write(key, head, Coding::Identity).await.unwrap();
         for part in parts {
             writer.write(Bytes::copy_from_slice(part)).await.unwrap();
         }
@@ -2013,7 +2071,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         let id = id(key("/").as_str().as_bytes());
-        let writer = store.write(&key("/"), head()).await.unwrap();
+        let writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         writer.end(*NOW, || 7).await.unwrap();
         let object = store.files.index.get(id).unwrap();
         assert_eq!(object.last_used, *NOW);
@@ -2042,6 +2103,7 @@ mod tests {
                     assert_eq!(key, "www.example.com/");
                     eviction_order
                 },
+                coding_by_header,
                 |_, _| false,
             );
             let expected = Object {
@@ -2057,7 +2119,10 @@ mod tests {
     async fn the_number_of_an_object_is_asked_for_as_it_goes_into_the_index() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
-        let writer = store.write(&key("/"), head()).await.unwrap();
+        let writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         let path = path(&store, &key("/"));
         let files = store.files.clone();
         let order = move || {
@@ -2084,8 +2149,15 @@ mod tests {
         let objects = dir.path().join("objects").join(&name[..2]);
         fs::create_dir_all(&objects).unwrap();
         fs::write(objects.join(name), content).unwrap();
-        let (store, _) =
-            Store::open(dir.path(), u64::MAX, *NOW, |_| Some(1), |_, _| false).unwrap();
+        let (store, _) = Store::open(
+            dir.path(),
+            u64::MAX,
+            *NOW,
+            |_| Some(1),
+            coding_by_header,
+            |_, _| false,
+        )
+        .unwrap();
         assert_eq!(store.files.index.get(id).unwrap().eviction_order, None);
     }
 
@@ -2113,11 +2185,27 @@ mod tests {
             assert_eq!(forms[0], form(Coding::Identity, 4));
             head.status == StatusCode::OK && forms.len() == 1
         };
-        let (store, keys) = Store::open(dir.path(), u64::MAX, *NOW, |_| None, is_chosen).unwrap();
+        let (store, keys) = Store::open(
+            dir.path(),
+            u64::MAX,
+            *NOW,
+            |_| None,
+            coding_by_header,
+            is_chosen,
+        )
+        .unwrap();
         assert_eq!(keys, [key("/a?b=c")]);
         drop(store);
         // With no room for any object.
-        let (_, keys) = Store::open(dir.path(), size - 1, *NOW, |_| None, is_chosen).unwrap();
+        let (_, keys) = Store::open(
+            dir.path(),
+            size - 1,
+            *NOW,
+            |_| None,
+            coding_by_header,
+            is_chosen,
+        )
+        .unwrap();
         assert_eq!(keys, []);
     }
 
@@ -2150,7 +2238,10 @@ mod tests {
     async fn a_reader_follows_the_writer() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
-        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let mut writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         let mut reader = writer.source().reader();
         assert_eq!(*reader.head(), head());
         for text in ["one", "two"] {
@@ -2209,7 +2300,10 @@ mod tests {
     async fn a_reader_of_a_part_waits_for_it_and_ends_before_the_body_does() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
-        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let mut writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         let (first, last) = (4, 7);
         let mut reader = writer.source().reader().of_part(Part { first, last });
         assert_eq!(reader.written(), 0);
@@ -2243,7 +2337,10 @@ mod tests {
     async fn a_reader_beyond_what_is_written_learns_that_no_more_will_come() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
-        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let mut writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         writer.write("one".into()).await.unwrap();
         let source = writer.source();
         let beyond = Part { first: 5, last: 6 };
@@ -2266,7 +2363,10 @@ mod tests {
     async fn readers_in_other_tasks_start_at_the_beginning_at_any_time() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
-        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let mut writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         let source = writer.source();
         let mut readers = JoinSet::new();
         for text in ["one", "two", "three"] {
@@ -2292,7 +2392,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         put(&store, &key("/"), head(), &[b"old"]).await;
-        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let mut writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         writer.write("new".into()).await.unwrap();
         let source = writer.source();
         let early = source.reader();
@@ -2313,7 +2416,10 @@ mod tests {
     async fn an_end_goes_on_when_nothing_waits_for_it() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
-        let writer = store.write(&key("/"), head()).await.unwrap();
+        let writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         let source = writer.source();
         {
             let mut end = pin!(writer.end(*NOW, || 0));
@@ -2334,7 +2440,10 @@ mod tests {
         put(&store, &key("/"), head(), &[b"old"]).await;
         let before = files_in(dir.path());
 
-        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let mut writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         writer.write("new".into()).await.unwrap();
         let source = writer.source();
         let mut reader = source.reader();
@@ -2370,7 +2479,10 @@ mod tests {
             headers: HeaderMap::new(),
             ..head()
         };
-        let mut writer = store.write(&key("/"), new_head.clone()).await.unwrap();
+        let mut writer = store
+            .write(&key("/"), new_head.clone(), Coding::Identity)
+            .await
+            .unwrap();
         writer.write("first ".into()).await.unwrap();
         let mut reader = writer.source().reader();
         assert_eq!(part(&mut reader).await.unwrap(), "first ");
@@ -2408,7 +2520,10 @@ mod tests {
         let old = store.read(&key("/")).await.unwrap().unwrap();
         let mut copies = JoinSet::new();
         for name in NAMES {
-            let mut writer = store.write(&key(name), head()).await.unwrap();
+            let mut writer = store
+                .write(&key(name), head(), Coding::Identity)
+                .await
+                .unwrap();
             let mut old = old.source().reader();
             copies.spawn(async move {
                 while writer.copy(&mut old).await.unwrap() {}
@@ -2433,7 +2548,10 @@ mod tests {
             .open(path(&store, &key("/")))
             .unwrap();
         file.set_len(file.metadata().unwrap().len() - 1).unwrap();
-        let mut writer = store.write(&key("/a"), head()).await.unwrap();
+        let mut writer = store
+            .write(&key("/a"), head(), Coding::Identity)
+            .await
+            .unwrap();
         let mut reader = writer.source().reader();
         let Err(CopyError::NotRead(error)) = writer.copy(&mut old).await else {
             panic!("the old body cannot be read");
@@ -2453,7 +2571,10 @@ mod tests {
         let store = open(&dir);
         put(&store, &key("/"), head(), &[b"old"]).await;
         let mut old = store.read(&key("/")).await.unwrap().unwrap();
-        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let mut writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         let full = File::options().write(true).open("/dev/full").unwrap();
         writer.file.source.file = OpenFile::new(full);
         let Err(CopyError::NotWritten(error)) = writer.copy(&mut old).await else {
@@ -2471,7 +2592,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         let runtime = runtime::Runtime::new().unwrap();
-        let writer = runtime.block_on(store.write(&key("/"), head())).unwrap();
+        let writer = runtime
+            .block_on(store.write(&key("/"), head(), Coding::Identity))
+            .unwrap();
         drop(runtime);
         assert_eq!(files_in(dir.path()).len(), 1);
         drop(writer);
@@ -2483,7 +2606,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         put(&store, &key("/"), head(), &[b"old"]).await;
-        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let mut writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         writer.write("new".into()).await.unwrap();
         let source = writer.source();
         let full = File::options().write(true).open("/dev/full").unwrap();
@@ -2508,7 +2634,10 @@ mod tests {
             if let Some(old) = before {
                 put(&store, &key("/"), head(), &[old]).await;
             }
-            let mut writer = store.write(&key("/"), head()).await.unwrap();
+            let mut writer = store
+                .write(&key("/"), head(), Coding::Identity)
+                .await
+                .unwrap();
             let source = writer.source();
             let mut reader = source.reader();
             writer.write("one".into()).await.unwrap();
@@ -2529,7 +2658,10 @@ mod tests {
     async fn a_body_that_misses_a_part_does_not_end_without_being_stored() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
-        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let mut writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         let source = writer.source();
         drop(writer.write("text".into()));
         assert!(writer.end_without_storing().is_err());
@@ -2565,7 +2697,10 @@ mod tests {
         let store = open(&dir);
         runtime_with_one_thread().block_on(async {
             for is_polled in [true, false] {
-                let mut writer = store.write(&key("/"), head()).await.unwrap();
+                let mut writer = store
+                    .write(&key("/"), head(), Coding::Identity)
+                    .await
+                    .unwrap();
                 writer.write("one".into()).await.unwrap();
                 let write = writer.write("cut".into());
                 if is_polled {
@@ -2585,7 +2720,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         runtime_with_one_thread().block_on(async {
-            let mut writer = store.write(&key("/"), head()).await.unwrap();
+            let mut writer = store
+                .write(&key("/"), head(), Coding::Identity)
+                .await
+                .unwrap();
             writer.write("one".into()).await.unwrap();
             let mut reader = writer.source().reader();
             cut_short(reader.part()).await;
@@ -2600,7 +2738,10 @@ mod tests {
     async fn a_file_does_not_say_how_long_its_body_is_before_the_end() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
-        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let mut writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         writer.write("body".into()).await.unwrap();
         let header = |path: &Path| fs::read(path).unwrap()[..HEADER_LENGTH].to_vec();
         let meta_length = encode_meta(&key("/"), &head()).len();
@@ -2629,12 +2770,22 @@ mod tests {
 
     /// A Brotli form with this body, which is no object's yet.
     async fn brotli_form(store: &Store, body: &[u8]) -> FormWriter {
-        let mut form = store.write_form(Coding::Brotli).await.unwrap();
+        form_in(store, Coding::Brotli, body).await
+    }
+
+    /// A form with this coding and this body, which is no object's yet.
+    async fn form_in(store: &Store, coding: Coding, body: &[u8]) -> FormWriter {
+        let mut form = store.write_form(coding).await.unwrap();
         for part in body.chunks(50_000) {
             form.write(Bytes::copy_from_slice(part)).await.unwrap();
         }
         assert_eq!(form.length(), body.len() as u64);
         form
+    }
+
+    /// The codings of the forms of an object, in their order.
+    fn codings(object: &Reader) -> Vec<Coding> {
+        object.forms().iter().map(|form| form.coding).collect()
     }
 
     /// The number of the body of the object with this key.
@@ -2712,7 +2863,7 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
-        put(&store, &key("/a"), head, &[b"bo", b"dy"]).await;
+        put(&store, &key("/a"), head.clone(), &[b"bo", b"dy"]).await;
         let header = [&start[..], &[1], &identity, &[0; 30]].concat();
         assert_eq!(header.len(), 56);
         let expected = [&header[..], &meta, b"body"].concat();
@@ -2724,6 +2875,22 @@ mod tests {
         assert_eq!(header.len(), 56);
         let expected = [&header[..], &meta, b"body", &[7; 0x102]].concat();
         assert_eq!(fs::read(path(&store, &key("/a"))).unwrap(), expected);
+
+        // The store does not compare the coding with the headers.
+        let mut writer = store.write(&key("/a"), head, Coding::Gzip).await.unwrap();
+        writer.write("gzip!".into()).await.unwrap();
+        writer.end(*NOW, || 0).await.unwrap();
+        let number = body_number(&store, &key("/a")).await;
+        let form = form_in(&store, Coding::Identity, b"body").await;
+        let key_a = key("/a");
+        let added = store.add_form(&key_a, number, form, *NOW, |_| true).await;
+        assert_eq!(added.unwrap(), Addition::Added);
+        add_brotli(&store, &key("/a"), &[7; 0x102]).await;
+        let gzip = [1, 5, 0, 0, 0, 0, 0, 0, 0];
+        let header = [&start[..], &[3], &gzip, &identity, &brotli, &[0; 12]].concat();
+        assert_eq!(header.len(), 56);
+        let expected = [&header[..], &meta, b"gzip!body", &[7; 0x102]].concat();
+        assert_eq!(fs::read(path(&store, &key("/a"))).unwrap(), expected);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2732,7 +2899,10 @@ mod tests {
         let store = open(&dir);
         let identity = bytes(MAX_COPY_LENGTH + 5, 0);
         let brotli = bytes(MAX_PART_LENGTH + 7, 100);
-        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let mut writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         writer.write(identity.clone().into()).await.unwrap();
         writer.end(*NOW, || 7).await.unwrap();
 
@@ -2813,13 +2983,39 @@ mod tests {
                 assert_eq!(body(reader).await, expected, "{coding:?} of {path}");
             }
         }
+        for (path, bodies) in [
+            ("/origin", [&b""[..], b"body", b"brotli"]),
+            ("/middle", [b"gzip", b"", b"brotli"]),
+            ("/all", [b"", b"", b""]),
+        ] {
+            let key = key(path);
+            let head = head_in(Coding::Gzip);
+            let mut writer = store.write(&key, head, Coding::Gzip).await.unwrap();
+            writer.write(bodies[0].into()).await.unwrap();
+            writer.end(*NOW, || 0).await.unwrap();
+            let number = body_number(&store, &key).await;
+            let made = [Coding::Identity, Coding::Brotli];
+            for (coding, body) in made.into_iter().zip(&bodies[1..]) {
+                let form = form_in(&store, coding, body).await;
+                let added = store.add_form(&key, number, form, *NOW, |_| true).await;
+                assert_eq!(added.unwrap(), Addition::Added);
+            }
+            let all = [Coding::Gzip, Coding::Identity, Coding::Brotli];
+            for (coding, expected) in all.into_iter().zip(bodies) {
+                let reader = form_of(&store, &key, coding).await;
+                assert_eq!(body(reader).await, expected, "{coding:?} of {path}");
+            }
+        }
     }
 
     /// What happens to the object for `/` while a form is added to it.
     #[derive(Clone, Copy, Debug)]
     enum Event {
         Response,
+        /// The new file has every form.
         NotModified,
+        /// The new file has the first form alone.
+        NotModifiedWithoutTheMade,
         Purge,
         Eviction,
         Loss,
@@ -2834,6 +3030,16 @@ mod tests {
         }
     }
 
+    /// The head that a 304 gives the object with this one, which keeps its
+    /// `Content-Encoding`.
+    fn refreshed(old: &Head) -> Head {
+        let mut head = refreshed_head();
+        if let Some(name) = old.headers.get(header::CONTENT_ENCODING) {
+            head.headers.insert(header::CONTENT_ENCODING, name.clone());
+        }
+        head
+    }
+
     impl Event {
         async fn happen(self, store: &Store) {
             let key = key("/");
@@ -2841,7 +3047,12 @@ mod tests {
                 Self::Response => put(store, &key, head(), &[b"new"]).await,
                 Self::NotModified => {
                     let old = store.read(&key).await.unwrap().unwrap();
-                    write_again(store, &key, refreshed_head(), old.of_every_form()).await;
+                    write_again(store, &key, refreshed(old.head()), &old, &codings(&old)).await;
+                }
+                Self::NotModifiedWithoutTheMade => {
+                    let old = store.read(&key).await.unwrap().unwrap();
+                    let first = [codings(&old)[0]];
+                    write_again(store, &key, refreshed(old.head()), &old, &first).await;
                 }
                 Self::Purge => store.remove(&key).await.unwrap(),
                 Self::Eviction => {
@@ -3069,13 +3280,16 @@ mod tests {
         add_brotli(&store, &key("/"), b"brotli").await;
         assert_eq!(body_number(&store, &key("/")).await, first);
         let old = store.read(&key("/")).await.unwrap().unwrap();
-        write_again(&store, &key("/"), head(), old.of_every_form()).await;
-        assert_eq!(body_number(&store, &key("/")).await, first);
-        write_again(&store, &key("/"), head(), old).await;
-        assert_eq!(body_number(&store, &key("/")).await, first);
+        for forms in [&[Coding::Identity, Coding::Brotli][..], &[Coding::Identity]] {
+            write_again(&store, &key("/"), head(), &old, forms).await;
+            assert_eq!(body_number(&store, &key("/")).await, first);
+        }
 
         let mut old = store.read(&key("/")).await.unwrap().unwrap();
-        let writer = store.write(&key("/"), head()).await.unwrap();
+        let writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         let written = writer.source().reader();
         writer.end(*NOW, || 0).await.unwrap();
         assert_eq!(written.body_number(), None);
@@ -3087,42 +3301,9 @@ mod tests {
             file: version.file,
             body: first,
         });
-        write_again(&store, &key("/"), head(), old).await;
+        write_again(&store, &key("/"), head(), &old, &[Coding::Identity]).await;
         let third = body_number(&store, &key("/")).await;
         assert!(![first, second].contains(&third));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_form_that_an_object_may_not_have_is_refused() {
-        let dir = TempDir::new().unwrap();
-        let store = open(&dir);
-        put(&store, &key("/one"), head(), &[b"body"]).await;
-        put(&store, &key("/two"), head(), &[b"body"]).await;
-        add_brotli(&store, &key("/two"), b"brotli").await;
-        let before = tree(dir.path());
-        for (path, coding) in [
-            ("/one", Coding::Identity),
-            ("/one", Coding::Gzip),
-            ("/two", Coding::Identity),
-            ("/two", Coding::Gzip),
-            ("/two", Coding::Brotli),
-        ] {
-            let number = body_number(&store, &key(path)).await;
-            let form = store.write_form(coding).await.unwrap();
-            let added = store
-                .add_form(&key(path), number, form, *NOW, |_| true)
-                .await;
-            let Err(error) = added else {
-                panic!("{path} gets a form in {coding:?}");
-            };
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        }
-        let brotli = form_of(&store, &key("/two"), Coding::Brotli).await;
-        let Err(error) = store.write_again(&key("/two"), head(), &brotli).await else {
-            panic!("an object without the identity form is written");
-        };
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert!(tree(dir.path()) == before);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3207,9 +3388,16 @@ mod tests {
         assert_eq!(store.files.index.size(), 8 * small_size() + 1);
     }
 
-    /// Writes an object with this key and what `bodies` reads.
-    async fn write_again(store: &Store, key: &Key, head: Head, mut bodies: Reader) {
-        let mut writer = store.write_again(key, head, &bodies).await.unwrap();
+    /// Writes an object with this key and these forms of `object`.
+    async fn write_again(
+        store: &Store,
+        key: &Key,
+        head: Head,
+        object: &Reader,
+        codings: &[Coding],
+    ) {
+        let written = store.write_again(key, head, object, codings).await;
+        let (mut writer, mut bodies) = written.unwrap();
         while writer.copy(&mut bodies).await.unwrap() {}
         writer.end(*NOW, || 0).await.unwrap();
     }
@@ -3235,10 +3423,11 @@ mod tests {
             ..head()
         };
         let old = store.read(&key("/")).await.unwrap().unwrap();
-        let mut bodies = old.of_every_form();
         let key = key("/");
-        let written = store.write_again(&key, new_head.clone(), &bodies).await;
-        let mut writer = written.unwrap();
+        let written = store
+            .write_again(&key, new_head.clone(), &old, &codings(&old))
+            .await;
+        let (mut writer, mut bodies) = written.unwrap();
         let meta_length = encode_meta(&key, &new_head).len();
         let header = fs::read(&writer.file.tmp_path).unwrap()[..HEADER_LENGTH].to_vec();
         assert_eq!(header, encode_header(meta_length, &forms));
@@ -3300,7 +3489,7 @@ mod tests {
         add_brotli(&store, &key("/"), b"brotli").await;
         let old = store.read(&key("/")).await.unwrap().unwrap();
         assert_eq!(old.forms().len(), 2);
-        write_again(&store, &key("/"), head(), old).await;
+        write_again(&store, &key("/"), head(), &old, &[Coding::Identity]).await;
         assert!(fs::read(path(&store, &key("/"))).unwrap() == one);
         assert_eq!(index_entry(&store, &key("/")).size, one.len() as u64);
         let object = store.read(&key("/")).await.unwrap().unwrap();
@@ -3319,9 +3508,10 @@ mod tests {
         let old = store.read(&key("/")).await.unwrap().unwrap();
         for is_stored in [true, false] {
             for more in [None, Some("one byte more than that")] {
-                let bodies = old.of_every_form();
-                let written = store.write_again(&key("/"), head(), &bodies).await;
-                let mut writer = written.unwrap();
+                let written = store
+                    .write_again(&key("/"), head(), &old, &codings(&old))
+                    .await;
+                let (mut writer, _) = written.unwrap();
                 let mut first = old.source().reader();
                 assert!(writer.copy(&mut first).await.unwrap());
                 // The first form is at its end, and nothing of the next is there.
@@ -3361,11 +3551,473 @@ mod tests {
         assert_eq!(body(brotli).await, b"brotli");
     }
 
+    /// Every sequence of forms that an object may have.
+    const SEQUENCES: [&[Coding]; 7] = {
+        use Coding::{Brotli, Gzip, Identity};
+        [
+            &[Identity],
+            &[Identity, Brotli],
+            &[Gzip],
+            &[Gzip, Identity],
+            &[Gzip, Identity, Brotli],
+            &[Brotli],
+            &[Brotli, Identity],
+        ]
+    };
+
+    const CODINGS: [Coding; 3] = [Coding::Identity, Coding::Gzip, Coding::Brotli];
+
+    /// The head of an object that came with this `Content-Encoding`, if any.
+    fn head_with_encoding(name: Option<&'static str>) -> Head {
+        let mut head = head();
+        if let Some(name) = name {
+            let name = HeaderValue::from_static(name);
+            head.headers.insert(header::CONTENT_ENCODING, name);
+        }
+        head
+    }
+
+    /// The head of an object whose first form has this coding.
+    fn head_in(coding: Coding) -> Head {
+        head_with_encoding(coding.name())
+    }
+
+    /// The form with this coding in the tests of the sequences. Its length and
+    /// its bytes are others than those of the two others.
+    fn body_in(coding: Coding) -> Vec<u8> {
+        match coding {
+            Coding::Identity => bytes(2 * MAX_PART_LENGTH + 3, 0),
+            Coding::Gzip => bytes(MAX_PART_LENGTH + 5, 100),
+            Coding::Brotli => bytes(7, 200),
+        }
+    }
+
+    /// Adds the form with this coding to the object with this key.
+    async fn add_in(store: &Store, key: &Key, coding: Coding) -> io::Result<Addition> {
+        let number = body_number(store, key).await;
+        let form = form_in(store, coding, &body_in(coding)).await;
+        store.add_form(key, number, form, *NOW, |_| true).await
+    }
+
+    /// Stores an object with these forms: the first comes with a response, and
+    /// the others are added.
+    async fn put_forms(store: &Store, key: &Key, codings: &[Coding]) {
+        let first = codings[0];
+        let mut writer = store.write(key, head_in(first), first).await.unwrap();
+        writer.write(body_in(first).into()).await.unwrap();
+        writer.end(*NOW, || 0).await.unwrap();
+        for &coding in &codings[1..] {
+            let added = add_in(store, key, coding).await;
+            assert_eq!(added.unwrap(), Addition::Added, "{coding:?} of {codings:?}");
+        }
+    }
+
+    /// Checks that the object with this key has these forms and no other, each
+    /// with its bytes and its length.
+    async fn check_forms(store: &Store, key: &Key, codings: &[Coding]) {
+        let object = store.read(key).await.unwrap().unwrap();
+        let expected: Vec<_> = codings
+            .iter()
+            .map(|&coding| form(coding, body_in(coding).len() as u64))
+            .collect();
+        assert_eq!(object.forms(), expected);
+        for coding in CODINGS {
+            let reader = object.of_form(coding);
+            assert_eq!(reader.is_some(), codings.contains(&coding), "{codings:?}");
+            if let Some(reader) = reader {
+                let expected = body_in(coding);
+                assert_eq!(reader.body_length(), Some(expected.len() as u64));
+                let is_whole = body(reader).await == expected;
+                assert!(is_whole, "{coding:?} of {codings:?} is another body");
+            }
+        }
+        assert!(body(object).await == body_in(codings[0]), "{codings:?}");
+        let size = file_length(store, key);
+        assert_eq!(index_entry(store, key).size, size, "{codings:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_sequence_of_forms_is_read_as_it_was_written() {
+        let dir = TempDir::new().unwrap();
+        let mut store = open(&dir);
+        let key_of = |codings: &[Coding]| key(&format!("/{codings:?}"));
+        for codings in SEQUENCES {
+            put_forms(&store, &key_of(codings), codings).await;
+        }
+        let before = tree(&store.files.objects);
+        for _ in 0..2 {
+            for codings in SEQUENCES {
+                check_forms(&store, &key_of(codings), codings).await;
+                let object = store.read(&key_of(codings)).await.unwrap().unwrap();
+                assert_eq!(*object.head(), head_in(codings[0]));
+            }
+            drop(store);
+            store = open(&dir);
+            assert!(tree(&store.files.objects) == before);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_follows_a_response_with_a_coding() {
+        for coding in [Coding::Gzip, Coding::Brotli] {
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            let head = head_in(coding);
+            let mut writer = store.write(&key("/"), head, coding).await.unwrap();
+            let mut first = writer.source().reader();
+            let unfinished = Form {
+                coding,
+                length: None,
+            };
+            assert_eq!(first.forms(), [unfinished]);
+            for other in CODINGS.into_iter().filter(|other| *other != coding) {
+                assert!(first.of_form(other).is_none(), "{other:?} of {coding:?}");
+            }
+            assert_waits(&mut first).await;
+            writer.write("one".into()).await.unwrap();
+            assert_eq!(part(&mut first).await.unwrap(), "one");
+
+            let mut second = first.of_form(coding).unwrap();
+            assert_eq!(second.forms(), [unfinished]);
+            assert_eq!(part(&mut second).await.unwrap(), "one");
+            assert_waits(&mut second).await;
+            assert_eq!((second.written(), second.body_length()), (3, None));
+            writer.write("two".into()).await.unwrap();
+            writer.end(*NOW, || 0).await.unwrap();
+            for reader in [first, second] {
+                assert_eq!(reader.forms(), [form(coding, 6)]);
+                assert_eq!(reader.body_length(), Some(6));
+                assert_eq!(body(reader).await, b"two");
+            }
+            let object = store.read(&key("/")).await.unwrap().unwrap();
+            assert_eq!(object.forms(), [form(coding, 6)]);
+            assert_eq!(body(object).await, b"onetwo");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_form_is_added_where_a_sequence_goes_on_with_it_and_refused_elsewhere() {
+        use Coding::{Brotli, Gzip, Identity};
+        let allowed: [(&[Coding], Coding); 4] = [
+            (&[Identity], Brotli),
+            (&[Gzip], Identity),
+            (&[Gzip, Identity], Brotli),
+            (&[Brotli], Identity),
+        ];
+        for codings in SEQUENCES {
+            for coding in CODINGS {
+                let name = format!("{coding:?} to {codings:?}");
+                let dir = TempDir::new().unwrap();
+                let store = open(&dir);
+                put_forms(&store, &key("/"), codings).await;
+                let number = body_number(&store, &key("/")).await;
+                let before = tree(dir.path());
+                let added = add_in(&store, &key("/"), coding).await;
+                if allowed.contains(&(codings, coding)) {
+                    assert_eq!(added.unwrap(), Addition::Added, "{name}");
+                    let with_it = [codings, &[coding]].concat();
+                    check_forms(&store, &key("/"), &with_it).await;
+                } else {
+                    let Err(error) = added else {
+                        panic!("{name} is added");
+                    };
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}");
+                    assert_eq!(error.to_string(), "no object may have these forms");
+                    assert!(tree(dir.path()) == before, "{name}");
+                }
+                assert_eq!(body_number(&store, &key("/")).await, number, "{name}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gzip_body_gets_two_forms_one_after_the_other_whatever_304_comes() {
+        use Event::NotModified;
+        for (between, during) in [(0, 0), (1, 0), (0, 1), (1, 2)] {
+            let name = format!("{between} between and {during} during the second");
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            put_forms(&store, &key("/"), &[Coding::Gzip]).await;
+            let number = body_number(&store, &key("/")).await;
+            let added = add_in(&store, &key("/"), Coding::Identity).await;
+            assert_eq!(added.unwrap(), Addition::Added, "{name}");
+            let form = form_in(&store, Coding::Brotli, &body_in(Coding::Brotli)).await;
+            for _ in 0..between {
+                NotModified.happen(&store).await;
+            }
+            store.mark_used(&key("/"), *NOW + DAY, -7);
+            store.mark_failed(&key("/"), *NOW);
+            let before = index_entry(&store, &key("/"));
+            let left = before_additions(&store, &vec![NotModified; during]);
+            let added = store
+                .add_form(&key("/"), number, form, *NOW, |_| true)
+                .await;
+            assert_eq!(added.unwrap(), Addition::Added, "{name}");
+            assert!(left.lock().unwrap().is_empty(), "{name}");
+            assert_eq!(files_in(&store.files.tmp), BTreeSet::new(), "{name}");
+            let all = [Coding::Gzip, Coding::Identity, Coding::Brotli];
+            check_forms(&store, &key("/"), &all).await;
+            let object = store.read(&key("/")).await.unwrap().unwrap();
+            assert_eq!(object.body_number(), Some(number), "{name}");
+            let is_refreshed = between + during > 0;
+            let head = head_in(Coding::Gzip);
+            let expected = if is_refreshed { refreshed(&head) } else { head };
+            assert_eq!(*object.head(), expected, "{name}");
+            if during == 0 {
+                let size = file_length(&store, &key("/"));
+                let expected = Object { size, ..before };
+                assert_eq!(index_entry(&store, &key("/")), expected, "{name}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_brotli_form_is_refused_when_a_304_has_dropped_the_identity_form() {
+        use Event::NotModifiedWithoutTheMade;
+        for (between, during) in [(1, 0), (0, 1)] {
+            let name = format!("{between} between and {during} during the second");
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            put_forms(&store, &key("/"), &[Coding::Gzip, Coding::Identity]).await;
+            let number = body_number(&store, &key("/")).await;
+            let form = form_in(&store, Coding::Brotli, &body_in(Coding::Brotli)).await;
+            for _ in 0..between {
+                NotModifiedWithoutTheMade.happen(&store).await;
+            }
+            let left = before_additions(&store, &vec![NotModifiedWithoutTheMade; during]);
+            let added = store
+                .add_form(&key("/"), number, form, *NOW, |_| true)
+                .await;
+            let error = added.expect_err(&name);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}");
+            assert!(left.lock().unwrap().is_empty(), "{name}");
+            assert_eq!(files_in(&store.files.tmp), BTreeSet::new(), "{name}");
+            check_forms(&store, &key("/"), &[Coding::Gzip]).await;
+            assert_eq!(body_number(&store, &key("/")).await, number, "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_304_copies_the_forms_that_it_is_told_to() {
+        use Coding::{Brotli, Gzip, Identity};
+        let allowed: [&[&[Coding]]; 7] = [
+            &[&[Identity]],
+            &[&[Identity], &[Identity, Brotli]],
+            &[&[Gzip]],
+            &[&[Gzip], &[Gzip, Identity]],
+            &[&[Gzip], &[Gzip, Identity], &[Gzip, Identity, Brotli]],
+            &[&[Brotli]],
+            &[&[Brotli], &[Brotli, Identity]],
+        ];
+        for (codings, allowed) in SEQUENCES.into_iter().zip(allowed) {
+            for chosen in 0..1 << CODINGS.len() {
+                // Not in the order of the file where that begins with a coding.
+                let named: Vec<_> = (0..CODINGS.len())
+                    .filter(|place| chosen & (1 << place) != 0)
+                    .map(|place| CODINGS[place])
+                    .collect();
+                let name = format!("{named:?} of {codings:?}");
+                let dir = TempDir::new().unwrap();
+                let store = open(&dir);
+                put_forms(&store, &key("/"), codings).await;
+                let object = store.read(&key("/")).await.unwrap().unwrap();
+                let number = object.body_number();
+                // What the reader itself gives does not matter.
+                let last = object.of_form(codings[codings.len() - 1]).unwrap();
+                let new_head = refreshed(object.head());
+                let copied = allowed.iter().find(|allowed| {
+                    allowed.len() == named.len() && allowed.iter().all(|it| named.contains(it))
+                });
+                if let Some(copied) = copied {
+                    write_again(&store, &key("/"), new_head.clone(), &last, &named).await;
+                    check_forms(&store, &key("/"), copied).await;
+                    let new = store.read(&key("/")).await.unwrap().unwrap();
+                    assert_eq!(*new.head(), new_head, "{name}");
+                    assert_eq!(new.body_number(), number, "{name}");
+                } else {
+                    let before = tree(dir.path());
+                    let written = store.write_again(&key("/"), new_head, &last, &named).await;
+                    let Err(error) = written else {
+                        panic!("{name} are copied");
+                    };
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}");
+                    assert!(tree(dir.path()) == before, "{name}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_of_three_forms_ends_for_its_readers_when_it_is_copied() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let key = key("/");
+        let gzip = bytes(MAX_COPY_LENGTH, 100);
+        let identity = bytes(MAX_COPY_LENGTH, 0);
+        let head = head_in(Coding::Gzip);
+        let mut writer = store.write(&key, head, Coding::Gzip).await.unwrap();
+        writer.write(gzip.clone().into()).await.unwrap();
+        writer.end(*NOW, || 0).await.unwrap();
+        let number = body_number(&store, &key).await;
+        for (coding, body) in [
+            (Coding::Identity, &identity[..]),
+            (Coding::Brotli, b"brotli"),
+        ] {
+            let form = form_in(&store, coding, body).await;
+            let added = store.add_form(&key, number, form, *NOW, |_| true).await;
+            assert_eq!(added.unwrap(), Addition::Added);
+        }
+
+        let old = store.read(&key).await.unwrap().unwrap();
+        let written = store
+            .write_again(&key, old.head().clone(), &old, &codings(&old))
+            .await;
+        let (mut writer, mut bodies) = written.unwrap();
+        let object = writer.source().reader();
+        assert_eq!(object.forms(), old.forms());
+        let readers = [Coding::Gzip, Coding::Identity, Coding::Brotli]
+            .map(|coding| object.of_form(coding).unwrap());
+        let lengths = || readers.each_ref().map(Reader::body_length);
+        let written = || readers.each_ref().map(Reader::written);
+        let long = MAX_COPY_LENGTH;
+        assert_eq!((lengths(), written()), ([None; 3], [0; 3]));
+        assert!(writer.copy(&mut bodies).await.unwrap());
+        assert_eq!(
+            (lengths(), written()),
+            ([Some(long), None, None], [long, 0, 0])
+        );
+        assert!(writer.copy(&mut bodies).await.unwrap());
+        assert_eq!(lengths(), [Some(long), Some(long), None]);
+        assert_eq!(written(), [long, long, 0]);
+        assert!(writer.copy(&mut bodies).await.unwrap());
+        assert_eq!(written(), [long, long, 6]);
+        assert!(!writer.copy(&mut bodies).await.unwrap());
+        writer.end(*NOW, || 0).await.unwrap();
+        assert_eq!(lengths(), [Some(long), Some(long), Some(6)]);
+        for (reader, expected) in readers.into_iter().zip([&gzip[..], &identity, b"brotli"]) {
+            assert!(body(reader).await == expected);
+        }
+    }
+
+    /// The file of an object with these forms, each of which is one byte longer
+    /// than the one before.
+    fn file_with(key: &Key, head: &Head, codings: &[Coding]) -> Vec<u8> {
+        let meta = encode_meta(key, head);
+        let forms: Vec<_> = (1..)
+            .zip(codings)
+            .map(|(length, &coding)| form(coding, length))
+            .collect();
+        let bodies = vec![b'x'; known_length(&forms) as usize];
+        [encode_header(meta.len(), &forms), meta, bodies].concat()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_keeps_the_sequences_whose_first_form_is_as_the_head_says() {
+        // Each sequence of one to four codings, with each of these lines.
+        let mut sequences: Vec<Vec<Coding>> = vec![vec![]];
+        let mut files = Vec::new();
+        for _ in 0..MAX_FORMS {
+            let longer = sequences
+                .iter()
+                .flat_map(|sequence| CODINGS.map(|coding| [&sequence[..], &[coding]].concat()));
+            sequences = longer.collect();
+            for sequence in &sequences {
+                for encoding in [None, Some("gzip"), Some("br"), Some("zstd")] {
+                    let key = key(&format!("/{sequence:?}/{encoding:?}"));
+                    let is_kept =
+                        SEQUENCES.contains(&&sequence[..]) && encoding == sequence[0].name();
+                    let bytes = file_with(&key, &head_with_encoding(encoding), sequence);
+                    files.push((key, bytes, is_kept));
+                }
+            }
+        }
+        assert_eq!(files.len(), 4 * (3 + 9 + 27 + 81));
+        let kept = files.iter().filter(|(_, _, is_kept)| *is_kept).count();
+        assert_eq!(kept, SEQUENCES.len());
+
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let put_all = |store: &Store| {
+            for (key, bytes, _) in &files {
+                let path = path(store, key);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+        };
+        put_all(&store);
+        drop(store);
+        let (store, chosen) = Store::open(
+            dir.path(),
+            u64::MAX,
+            *NOW,
+            |_| None,
+            coding_by_header,
+            |_, _| true,
+        )
+        .unwrap();
+        for (key, bytes, is_kept) in &files {
+            let file = fs::read(path(&store, key)).ok();
+            assert_eq!(file.is_some(), *is_kept, "the file of {key:?}");
+            assert!(file.is_none_or(|file| file == *bytes), "{key:?} changed");
+            assert_eq!(store.state(key).is_some(), *is_kept, "{key:?}");
+            assert_eq!(chosen.contains(key), *is_kept, "{key:?} is chosen");
+        }
+        put_all(&store);
+        let found = store
+            .files
+            .fill_index(*NOW, |_| None, coding_by_header, |_| ());
+        assert_eq!(
+            found.unwrap(),
+            (7, 473),
+            "the objects and the removed files"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_reads_what_was_written_without_a_coding_as_it_is() {
+        let always_identity = |_: &Head| Some(Coding::Identity);
+        for origin_coding in [coding_by_header, always_identity] {
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            let both = [Coding::Identity, Coding::Brotli];
+            let files = [("/one", &both[..1]), ("/two", &both)];
+            for (name, codings) in files {
+                let path = path(&store, &key(name));
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, file_with(&key(name), &head(), codings)).unwrap();
+            }
+            drop(store);
+            let before = tree(&dir.path().join("objects"));
+            let (store, _) = Store::open(
+                dir.path(),
+                u64::MAX,
+                *NOW,
+                |_| None,
+                origin_coding,
+                |_, _| false,
+            )
+            .unwrap();
+            assert!(tree(&dir.path().join("objects")) == before);
+            for (name, codings) in files {
+                let object = store.read(&key(name)).await.unwrap().unwrap();
+                assert_eq!(*object.head(), head());
+                assert_eq!(self::codings(&object), codings);
+                for (length, &coding) in (1..).zip(codings) {
+                    let form = body(object.of_form(coding).unwrap()).await;
+                    assert_eq!(form, vec![b'x'; length], "{coding:?} of {name}");
+                }
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_length_of_a_form_is_known_when_its_body_has_ended() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
-        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let mut writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         let reader = writer.source().reader();
         writer.write("body".into()).await.unwrap();
         let unknown = Form {
@@ -3382,7 +4034,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         runtime_with_one_thread().block_on(async {
-            cut_short(store.write(&key("/"), head())).await;
+            cut_short(store.write(&key("/"), head(), Coding::Identity)).await;
             // The thread has made the file after the first, and removed it
             // after the second.
             for _ in 0..2 {
@@ -3421,9 +4073,15 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         runtime_with_one_thread().block_on(async {
-            let writer = store.write(&key("/"), head()).await.unwrap();
+            let writer = store
+                .write(&key("/"), head(), Coding::Identity)
+                .await
+                .unwrap();
             check(&dir, "a writer", writer).await;
-            let writer = store.write(&key("/"), head()).await.unwrap();
+            let writer = store
+                .write(&key("/"), head(), Coding::Identity)
+                .await
+                .unwrap();
             let source = writer.source();
             writer.end(*NOW, || 0).await.unwrap();
             check(&dir, "a source", source).await;
@@ -3437,7 +4095,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         fs::create_dir_all(path(&store, &key("/"))).unwrap();
-        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let mut writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         writer.write("new".into()).await.unwrap();
         let source = writer.source();
         assert!(writer.end(*NOW, || 0).await.is_err());
@@ -3574,7 +4235,10 @@ mod tests {
                     });
                     continue;
                 }
-                let mut writer = store.write(&key("/"), head()).await.unwrap();
+                let mut writer = store
+                    .write(&key("/"), head(), Coding::Identity)
+                    .await
+                    .unwrap();
                 writer.write(vec![0; change].into()).await.unwrap();
                 changes.spawn(async move {
                     barrier.wait().await;
@@ -3605,7 +4269,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         put(&store, &key("/"), with_value(most), &[b"body"]).await;
-        let Err(error) = store.write(&key("/"), with_value(most + 1)).await else {
+        let Err(error) = store
+            .write(&key("/"), with_value(most + 1), Coding::Identity)
+            .await
+        else {
             panic!("a meta of a byte more is written");
         };
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -3618,12 +4285,29 @@ mod tests {
     fn a_start_makes_the_directory_and_fails_when_it_cannot() {
         let dir = TempDir::new().unwrap();
         let cache = dir.path().join("a/cache");
-        drop(Store::open(&cache, u64::MAX, *NOW, |_| None, |_, _| false).unwrap());
+        drop(
+            Store::open(
+                &cache,
+                u64::MAX,
+                *NOW,
+                |_| None,
+                coding_by_header,
+                |_, _| false,
+            )
+            .unwrap(),
+        );
         assert!(cache.join("objects").is_dir() && cache.join("tmp").is_dir());
 
         fs::remove_dir(cache.join("tmp")).unwrap();
         fs::write(cache.join("tmp"), "").unwrap();
-        let Err(error) = Store::open(&cache, u64::MAX, *NOW, |_| None, |_, _| false) else {
+        let Err(error) = Store::open(
+            &cache,
+            u64::MAX,
+            *NOW,
+            |_| None,
+            coding_by_header,
+            |_, _| false,
+        ) else {
             panic!("the store opens without its directory");
         };
         let start = format!("cannot make {}: ", cache.join("tmp").display());
@@ -3637,8 +4321,15 @@ mod tests {
         fs::create_dir(&empty).unwrap();
         for cache in [dir.path().join("a/b"), empty] {
             for _ in 0..2 {
-                let (store, _) =
-                    Store::open(&cache, u64::MAX, *NOW, |_| None, |_, _| false).unwrap();
+                let (store, _) = Store::open(
+                    &cache,
+                    u64::MAX,
+                    *NOW,
+                    |_| None,
+                    coding_by_header,
+                    |_, _| false,
+                )
+                .unwrap();
                 assert_eq!(store.files.index.size(), 0);
                 let expected = BTreeMap::from([
                     (cache.join("forebay_marker"), Some(MARK_TEXT.into())),
@@ -3675,7 +4366,14 @@ mod tests {
                 symlink(&target, dir.path().join(name)).unwrap();
             }
             let before = tree(dir.path());
-            let Err(error) = Store::open(dir.path(), u64::MAX, *NOW, |_| None, |_, _| false) else {
+            let Err(error) = Store::open(
+                dir.path(),
+                u64::MAX,
+                *NOW,
+                |_| None,
+                coding_by_header,
+                |_, _| false,
+            ) else {
                 panic!("the store opens with {dirs:?}, {file:?} and a link {link:?}");
             };
             let expected = format!(
@@ -3705,7 +4403,14 @@ mod tests {
     #[track_caller]
     fn assert_taken(dir: &Path) {
         let before = tree(dir);
-        let Err(error) = Store::open(dir, u64::MAX, *NOW, |_| None, |_, _| false) else {
+        let Err(error) = Store::open(
+            dir,
+            u64::MAX,
+            *NOW,
+            |_| None,
+            coding_by_header,
+            |_, _| false,
+        ) else {
             panic!("a second store opens");
         };
         let expected = format!("cannot use {}: another forebay runs on it", dir.display());
@@ -3718,7 +4423,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         put(&store, &key("/"), head(), &[b"old"]).await;
-        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let mut writer = store
+            .write(&key("/"), head(), Coding::Identity)
+            .await
+            .unwrap();
         writer.write("new".into()).await.unwrap();
         fs::write(dir.path().join("objects/stray"), "").unwrap();
         assert_eq!(files_in(&store.files.tmp).len(), 1);
@@ -3745,7 +4453,7 @@ mod tests {
         let mut writers = Vec::new();
         // The directory of the second is not there yet.
         for key in [key("/"), key("/late")] {
-            let mut writer = closed.write(&key, head()).await.unwrap();
+            let mut writer = closed.write(&key, head(), Coding::Identity).await.unwrap();
             writer.write("late".into()).await.unwrap();
             writers.push(writer);
         }
@@ -3757,7 +4465,7 @@ mod tests {
         store.remove(&key("/gone")).await.unwrap();
         let before = tree(dir.path());
         let read = closed.read(&key("/gone")).await;
-        let write = closed.write(&key("/"), head()).await;
+        let write = closed.write(&key("/"), head(), Coding::Identity).await;
         let mut errors = vec![
             closed.remove(&key("/")).await.unwrap_err(),
             write.err().expect("a closed store starts no writer"),
@@ -3792,7 +4500,10 @@ mod tests {
             let store = open(&dir);
             let files = store.files.clone();
             runtime_with_one_thread().block_on(async {
-                let mut writer = store.write(&key("/"), head()).await.unwrap();
+                let mut writer = store
+                    .write(&key("/"), head(), Coding::Identity)
+                    .await
+                    .unwrap();
                 writer.write("body".into()).await.unwrap();
                 let reader = writer.source().reader();
                 // The only thread is busy, so the file does not get its name.
@@ -3877,7 +4588,7 @@ mod tests {
             forms(&[(0, 4), (2, 0), (2, 0), (2, 0)], b"")(file);
             file[16] = 5;
         };
-        let damages: [(&str, Damage); 36] = [
+        let damages: [(&str, Damage); 32] = [
             ("empty", &|file| file.clear()),
             ("cut short in its header", &|file| file.truncate(55)),
             ("cut short after its header", &|file| file.truncate(56)),
@@ -3914,10 +4625,6 @@ mod tests {
             ),
             ("a coding beyond the forms", &edit(26, [2])),
             ("a length beyond the forms", &edit(45, [1])),
-            ("the Brotli form alone", &edit(17, [2])),
-            ("the Brotli form first", &forms(&[(2, 4), (0, 1)], b"x")),
-            ("a gzip form", &forms(&[(0, 4), (1, 1)], b"x")),
-            ("a gzip form first", &forms(&[(1, 4), (2, 1)], b"x")),
             (
                 "a second form that is cut short",
                 &forms(&[(0, 4), (2, 2)], b"x"),
@@ -4032,7 +4739,10 @@ mod tests {
 
     /// Stores one of `SMALL`, whose body ends at `now`.
     async fn put_small(store: &Store, name: &str, head: Head, now: SystemTime) {
-        let mut writer = store.write(&key(name), head).await.unwrap();
+        let mut writer = store
+            .write(&key(name), head, Coding::Identity)
+            .await
+            .unwrap();
         writer.write("body".into()).await.unwrap();
         writer.end(now, || 0).await.unwrap();
     }
@@ -4127,6 +4837,7 @@ mod tests {
                 size * small_size(),
                 after(20),
                 |_| None,
+                coding_by_header,
                 |_, _| false,
             )
             .unwrap();
@@ -4149,7 +4860,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = open_sized(&dir, 10 * small_size());
         for (i, name) in SMALL[..10].iter().enumerate() {
-            let mut writer = store.write(&key(name), head()).await.unwrap();
+            let mut writer = store
+                .write(&key(name), head(), Coding::Identity)
+                .await
+                .unwrap();
             writer.write("body".into()).await.unwrap();
             let order = order_of(name).unwrap_or(-2);
             writer.end(after(i), move || order).await.unwrap();
@@ -4180,6 +4894,7 @@ mod tests {
                 size * small_size(),
                 after(20),
                 |key| order_of(key.strip_prefix("www.example.com").unwrap()),
+                coding_by_header,
                 |_, _| false,
             );
             let mut expected = SMALL.to_vec();
@@ -4198,7 +4913,10 @@ mod tests {
                 put_small(&store, name, head(), *NOW).await;
             }
             let large = vec![7; length as usize];
-            let mut writer = store.write(&key("/large"), head()).await.unwrap();
+            let mut writer = store
+                .write(&key("/large"), head(), Coding::Identity)
+                .await
+                .unwrap();
             let reader = writer.source().reader();
             writer.write(large.clone().into()).await.unwrap();
             let source = writer.source();
@@ -4219,7 +4937,10 @@ mod tests {
         put(&store, &key("/old"), head(), &[&old]).await;
         let mut reader = store.read(&key("/old")).await.unwrap().unwrap();
         let begin = part(&mut reader).await.unwrap();
-        let mut writer = store.write(&key("/new"), head()).await.unwrap();
+        let mut writer = store
+            .write(&key("/new"), head(), Coding::Identity)
+            .await
+            .unwrap();
         writer.write(vec![2; 100_000].into()).await.unwrap();
         writer.end(after(1), || 0).await.unwrap();
         store.close().await;
@@ -4444,7 +5165,10 @@ mod tests {
             for (i, name) in SMALL[..10].iter().enumerate() {
                 put_small(&store, name, head(), after(i)).await;
             }
-            let late = store.write(&key("/late"), head()).await.unwrap();
+            let late = store
+                .write(&key("/late"), head(), Coding::Identity)
+                .await
+                .unwrap();
             let eviction = files.lock_eviction();
             let ending = store.clone();
             let ending = thread::spawn(move || {
@@ -4548,7 +5272,10 @@ mod tests {
             let mut ends = JoinSet::new();
             let barrier = Arc::new(Barrier::new(WRITERS));
             for i in 0..WRITERS {
-                let mut writer = store.write(&key(&format!("/{i}")), head()).await.unwrap();
+                let mut writer = store
+                    .write(&key(&format!("/{i}")), head(), Coding::Identity)
+                    .await
+                    .unwrap();
                 writer.write("body".into()).await.unwrap();
                 let barrier = barrier.clone();
                 ends.spawn(async move {

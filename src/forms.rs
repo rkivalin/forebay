@@ -482,7 +482,15 @@ mod tests {
     }
 
     fn open(dir: &TempDir) -> (Store, Vec<Key>) {
-        Store::open(dir.path(), u64::MAX, NOW, |_| None, is_needed).unwrap()
+        Store::open(
+            dir.path(),
+            u64::MAX,
+            NOW,
+            |_| None,
+            |_| Some(Coding::Identity),
+            is_needed,
+        )
+        .unwrap()
     }
 
     fn start(store: &Store, found: Vec<Key>) -> Forms {
@@ -524,16 +532,18 @@ mod tests {
     }
 
     async fn put(store: &Store, key: &Key, head: Head, body: Bytes) {
-        let mut writer = store.write(key, head).await.unwrap();
+        let mut writer = store.write(key, head, Coding::Identity).await.unwrap();
         writer.write(body).await.unwrap();
         writer.end(NOW, || 0).await.unwrap();
     }
 
     /// Stores the object with this key again with another head, as a 304 does.
     async fn refresh(store: &Store, key: &Key, head: Head) {
-        let mut object = read(store, key).await;
-        let mut writer = store.write_again(key, head, &object).await.unwrap();
-        while writer.copy(&mut object).await.unwrap() {}
+        let object = read(store, key).await;
+        let first = [Coding::Identity];
+        let written = store.write_again(key, head, &object, &first).await;
+        let (mut writer, mut bodies) = written.unwrap();
+        while writer.copy(&mut bodies).await.unwrap() {}
         writer.end(NOW, || 0).await.unwrap();
     }
 
@@ -632,7 +642,15 @@ mod tests {
         let size = files.map(|file| fs::metadata(file).unwrap().len()).sum();
         store.close().await;
 
-        let (store, found) = Store::open(dir.path(), size, NOW, |_| None, is_needed).unwrap();
+        let (store, found) = Store::open(
+            dir.path(),
+            size,
+            NOW,
+            |_| None,
+            |_| Some(Coding::Identity),
+            is_needed,
+        )
+        .unwrap();
         for (path, used) in [("/old", 1), ("/new", 2), ("/", 3)] {
             store.mark_used(&key(path), NOW + Duration::from_secs(used), 0);
         }

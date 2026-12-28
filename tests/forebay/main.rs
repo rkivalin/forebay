@@ -44,7 +44,9 @@ use std::{
 
 use forebay::{
     config::Config,
+    policy::Coding,
     server::{self, Server},
+    store::{Head, Store},
 };
 use http_body_util::{BodyExt, Full, channel::Channel, combinators::BoxBody};
 use hyper::{
@@ -150,6 +152,13 @@ async fn send_all(
         forebay.has_seen_all().await;
     }
     responses
+}
+
+/// Opens the store in `dir`, which no forebay runs on.
+fn open_store(dir: &Path, size: u64, now: SystemTime) -> Store {
+    let coding = |_: &Head| Some(Coding::Identity);
+    let opened = Store::open(dir, size, now, |_| None, coding, |_, _| false);
+    opened.unwrap().0
 }
 
 /// Has `response` stored for `/`.

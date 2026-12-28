@@ -2,8 +2,8 @@ use std::{fs, io::Read, os::unix::fs::MetadataExt, sync::LazyLock, time::Duratio
 
 use brotli::Decompressor;
 use forebay::{
-    policy::{Key, Times},
-    store::{Head, Store},
+    policy::{Coding, Key, Times},
+    store::Head,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, body::Incoming};
@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use crate::{
     Body, Forebay, TestClock, cache_status,
     client::{Client, body, status_and_text},
-    exchange, get, headers, in_time, log, no_upstream, object_files,
+    exchange, get, headers, in_time, log, no_upstream, object_files, open_store,
     origin::Origin,
     passed, route_to, send_all, start_for, start_in, store, whole,
 };
@@ -507,7 +507,7 @@ async fn an_object_that_got_a_form_has_it_after_a_restart() {
 async fn an_object_that_a_start_finds_without_a_form_gets_it() {
     let (dir, clock) = (TempDir::new().unwrap(), TestClock::new());
     let now = clock.now();
-    let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
+    let store = open_store(dir.path(), u64::MAX, now);
     let later = now + Duration::from_secs(60);
     let mut lines = headers(HEADERS);
     lines.extend(headers(&[("content-length", "2000")]));
@@ -523,7 +523,7 @@ async fn an_object_that_a_start_finds_without_a_form_gets_it() {
         headers: lines,
     };
     let key = Key::new("www.example.com", "/");
-    let mut writer = store.write(&key, head).await.unwrap();
+    let mut writer = store.write(&key, head, Coding::Identity).await.unwrap();
     writer.write(TEXT.as_str().into()).await.unwrap();
     writer.end(now, || 0).await.unwrap();
     store.close().await;

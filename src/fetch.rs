@@ -33,7 +33,7 @@ use crate::{
     Clock,
     forms::Queue,
     policy::{
-        self, Asked, AskedCodings, CONNECTION_HEADERS, FetchDecision, Key, NotStoredReason,
+        self, Asked, AskedCodings, CONNECTION_HEADERS, Coding, FetchDecision, Key, NotStoredReason,
         ObjectState, Revalidated, RouteTimes, Times,
     },
     store::{CopyError, Head, Reader, Source, Store, Writer},
@@ -571,14 +571,14 @@ impl Fetcher {
             status: object.head().status,
             headers,
         };
-        let mut bodies = if policy::compresses(head.status, &head.headers) {
-            object.of_every_form()
-        } else {
-            object
-        };
-        let written = self.store.write_again(&place.key, head, &bodies).await;
-        let mut writer = match written {
-            Ok(writer) => writer,
+        let mut codings: Vec<_> = object.forms().iter().map(|form| form.coding).collect();
+        if !policy::compresses(head.status, &head.headers) {
+            codings.truncate(1);
+        }
+        let key = &place.key;
+        let written = self.store.write_again(key, head, &object, &codings).await;
+        let (mut writer, mut bodies) = match written {
+            Ok(written) => written,
             Err(error) => {
                 log_not_stored(&place.key, &error);
                 drop(place);
@@ -629,7 +629,7 @@ impl Fetcher {
             status: response.status(),
             headers,
         };
-        match self.store.write(key, head).await {
+        match self.store.write(key, head, Coding::Identity).await {
             Ok(writer) => Some(writer),
             Err(error) => {
                 log_not_stored(key, &error);
@@ -1298,9 +1298,16 @@ mod tests {
     use tempfile::TempDir;
     use tokio::{runtime, task::spawn_blocking};
 
-    use crate::{policy::Coding, store::Addition};
+    use crate::store::Addition;
 
     use super::*;
+
+    /// Opens a store that has room for everything.
+    fn open(dir: &TempDir, now: SystemTime) -> Store {
+        let coding = |_: &Head| Some(Coding::Identity);
+        let opened = Store::open(dir.path(), u64::MAX, now, |_| None, coding, |_, _| false);
+        opened.unwrap().0
+    }
 
     /// A head that is a 200 with these times and no headers.
     fn head(times: Times) -> Head {
@@ -1326,9 +1333,12 @@ mod tests {
     async fn who_learns_after_a_purge_what_a_fetch_gave_gets_no_purged_object() {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
-        let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
+        let store = open(&dir, now);
         let key = Key::new("www.example.com", "/");
-        let writer = store.write(&key, head(over_at(now))).await.unwrap();
+        let writer = store
+            .write(&key, head(over_at(now)), Coding::Identity)
+            .await
+            .unwrap();
         let object = writer.source();
         let from = Authority::from_static("192.0.2.10:8080");
         let failure = Some(Failure {
@@ -1394,10 +1404,13 @@ mod tests {
     async fn a_fetch_has_a_file_once_it_has_told_of_one() {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
-        let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
+        let store = open(&dir, now);
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
         let key = Key::new("www.example.com", "/");
-        let writer = store.write(&key, head(over_at(now))).await.unwrap();
+        let writer = store
+            .write(&key, head(over_at(now)), Coding::Identity)
+            .await
+            .unwrap();
         let object = writer.source();
         let from = Authority::from_static("192.0.2.10:8080");
         assert!(!fetcher.has_file(&key), "nothing runs");
@@ -1473,7 +1486,10 @@ mod tests {
 
     /// Stores an object with this body.
     async fn put(store: &Store, key: &Key, times: Times, body: &'static str) {
-        let mut writer = store.write(key, head(times)).await.unwrap();
+        let mut writer = store
+            .write(key, head(times), Coding::Identity)
+            .await
+            .unwrap();
         writer.write(body.into()).await.unwrap();
         writer.end(times.born, || 0).await.unwrap();
     }
@@ -1491,7 +1507,7 @@ mod tests {
     async fn refresh(is_readable: bool, is_cut: bool) -> Option<Bytes> {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
-        let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
+        let store = open(&dir, now);
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
         let key = Key::new("www.example.com", "/");
         let times = over_at(now);
@@ -1572,10 +1588,12 @@ mod tests {
     async fn refresh_two_forms(headers: HeaderMap) -> [Reader; 2] {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
-        let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
+        let store = open(&dir, now);
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
         let key = Key::new("www.example.com", "/");
-        let writer = store.write(&key, head_of("text/html", now)).await;
+        let writer = store
+            .write(&key, head_of("text/html", now), Coding::Identity)
+            .await;
         let mut writer = writer.unwrap();
         writer.write("body".into()).await.unwrap();
         writer.end(now, || 0).await.unwrap();
@@ -1622,14 +1640,15 @@ mod tests {
         ] {
             let dir = TempDir::new().unwrap();
             let now = SystemTime::now();
-            let (store, _) =
-                Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
+            let store = open(&dir, now);
             let forms = Queue::default();
             let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), forms.clone());
             let key = Key::new("www.example.com", "/");
             let link = Arc::new(Link::default());
             let place = running_with(&fetcher, &key, link.clone(), 0);
-            let writer = store.write(&key, head_of(content_type, now)).await;
+            let writer = store
+                .write(&key, head_of(content_type, now), Coding::Identity)
+                .await;
             let mut writer = writer.unwrap();
             writer.write(Bytes::from_static(body)).await.unwrap();
             assert_eq!(forms.waiting(), [], "it is not stored yet");
@@ -1659,12 +1678,13 @@ mod tests {
         ] {
             let dir = TempDir::new().unwrap();
             let now = SystemTime::now();
-            let (store, _) =
-                Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
+            let store = open(&dir, now);
             let forms = Queue::default();
             let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), forms.clone());
             let key = Key::new("www.example.com", "/");
-            let writer = store.write(&key, head_of("text/html", now)).await;
+            let writer = store
+                .write(&key, head_of("text/html", now), Coding::Identity)
+                .await;
             let mut writer = writer.unwrap();
             writer.write(Bytes::from_static(LARGE)).await.unwrap();
             writer.end(now, || 0).await.unwrap();
@@ -1723,7 +1743,7 @@ mod tests {
     async fn a_refreshed_object_says_how_long_its_body_is_before_that_is_copied() {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
-        let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
+        let store = open(&dir, now);
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
         let key = Key::new("www.example.com", "/");
         let times = over_at(now);
@@ -1794,7 +1814,7 @@ mod tests {
     fn a_request_gives_its_number_to_the_fetch_before_it_marks_the_object() {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
-        let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
+        let store = open(&dir, now);
         let link = Arc::new(Link::default());
         // The time of the use is asked for just before the mark.
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1824,11 +1844,13 @@ mod tests {
         runtime.unwrap().block_on(async {
             let dir = TempDir::new().unwrap();
             let now = SystemTime::now();
-            let (store, _) =
-                Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
+            let store = open(&dir, now);
             let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
             let key = Key::new("www.example.com", "/");
-            let writer = store.write(&key, head(over_at(now))).await.unwrap();
+            let writer = store
+                .write(&key, head(over_at(now)), Coding::Identity)
+                .await
+                .unwrap();
             let link = Arc::new(Link::default());
             let place = running_with(&fetcher, &key, link, 1);
             let (release, released) = mpsc::channel::<()>();
@@ -1852,14 +1874,17 @@ mod tests {
     async fn no_fetch_starts_when_the_store_has_changed_since_it_was_asked() {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
-        let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
+        let store = open(&dir, now);
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
         let key = Key::new("www.example.com", "/");
         let to = to_with(0);
         let join = |object| fetcher.join(&key, object, &Request::new(()), &to);
 
         let times = over_at(now);
-        let writer = store.write(&key, head(times)).await.unwrap();
+        let writer = store
+            .write(&key, head(times), Coding::Identity)
+            .await
+            .unwrap();
         writer.end(now, || 0).await.unwrap();
         store.mark_failed(&key, now);
         let object = |failed| Some(ObjectState { times, failed });

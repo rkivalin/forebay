@@ -1056,9 +1056,17 @@ mod tests {
     #[tokio::test]
     async fn a_form_that_is_not_copied_yet_has_its_own_length() {
         let dir = TempDir::new().unwrap();
-        let (store, _) = Store::open(dir.path(), u64::MAX, NOW, |_| None, |_, _| false).unwrap();
+        let (store, _) = Store::open(
+            dir.path(),
+            u64::MAX,
+            NOW,
+            |_| None,
+            |_| Some(Coding::Identity),
+            |_, _| false,
+        )
+        .unwrap();
         let key = Key::new("www.example.com", "/");
-        let mut writer = store.write(&key, head()).await.unwrap();
+        let mut writer = store.write(&key, head(), Coding::Identity).await.unwrap();
         writer.write("some text".into()).await.unwrap();
         writer.end(NOW, || 0).await.unwrap();
         let object = store.read(&key).await.unwrap().unwrap();
@@ -1070,8 +1078,9 @@ mod tests {
 
         // As after a 304, before the first byte is copied.
         let object = store.read(&key).await.unwrap().unwrap();
-        let bodies = object.of_every_form();
-        let writer = store.write_again(&key, head(), &bodies).await.unwrap();
+        let both = [Coding::Identity, Coding::Brotli];
+        let written = store.write_again(&key, head(), &object, &both).await;
+        let (writer, _bodies) = written.unwrap();
         for (accepted, coding, length, etag) in [
             ("br", Some("br"), "5", "W/\"a\""),
             ("gzip", None, "9", "\"a\""),

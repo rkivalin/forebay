@@ -30,8 +30,9 @@ use crate::{
     config::{Cache, Config},
     forms::{self, Forms},
     handler::Handler,
+    policy::Coding,
     route,
-    store::Store,
+    store::{Head, Store},
     token::Token,
 };
 
@@ -131,7 +132,8 @@ pub async fn start(
     let open = move || {
         let order =
             |key: &str| route::find_of_key(&routes, key).map(|at| routes[at].eviction_order);
-        Store::open(&cache.dir, cache.size, now, order, forms::is_needed)
+        let coding = |_: &Head| Some(Coding::Identity);
+        Store::open(&cache.dir, cache.size, now, order, coding, forms::is_needed)
     };
     let (store, without_form) = spawn_blocking(open)
         .await
@@ -340,10 +342,7 @@ mod tests {
     use hyper::{HeaderMap, StatusCode, header};
     use tempfile::TempDir;
 
-    use crate::{
-        policy::{Coding, Form, Key, Times},
-        store::Head,
-    };
+    use crate::policy::{Form, Key, Times};
 
     use super::*;
 

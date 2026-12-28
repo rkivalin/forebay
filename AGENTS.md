@@ -48,11 +48,12 @@ from them, it says so, and the design holds.
   it, what a looked-up request that is passed asks for, and what a response
   means to a fetch. It has the types of a form and of its content coding, too.
 - `src/store.rs` has the cache directory: the file that marks it and holds
-  its lock, the format of the object files, each of which holds the forms of
-  an object, the one who writes an object, from a response or with the forms
-  of another, the one who writes a form and its addition to an object, those
-  who read a form or a part of it, what a start finds, removes and gives to
-  be queued, and the eviction.
+  its lock, the format of the object files, each of which holds the origin's
+  form of an object, with or without a coding, and those that forebay made,
+  the sequences of forms that a file may have, the one who writes an object,
+  from a response or with some forms of another, the one who writes a form and
+  its addition to an object, those who read a form or a part of it, what a
+  start finds, removes and gives to be queued, and the eviction.
 - `src/index.rs` keeps in memory what is stored: the size of each object,
   its times, its `eviction_order`, when it was last used, when a fetch for
   it last failed and the numbers of its file and of its body, which tell

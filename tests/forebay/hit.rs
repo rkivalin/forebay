@@ -1,8 +1,8 @@
 use std::{fs, path::Path, time::Duration};
 
 use forebay::{
-    policy::{Key, Times},
-    store::{Head, Store},
+    policy::{Coding, Key, Times},
+    store::Head,
 };
 use hyper::{HeaderMap, Method, StatusCode, header};
 use tempfile::TempDir;
@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use crate::{
     TestClock, cache_status,
     client::{self, Client},
-    exchange, fresh, get, headers, no_upstream, object_files,
+    exchange, fresh, get, headers, no_upstream, object_files, open_store,
     origin::Origin,
     route_to, start_in,
 };
@@ -48,9 +48,9 @@ fn times(clock: &TestClock, fresh: u64, while_revalidate: u64) -> Times {
 
 async fn store_head(dir: &Path, clock: &TestClock, head: Head, body: &'static [u8]) {
     let now = clock.now();
-    let (store, _) = Store::open(dir, u64::MAX, now, |_| None, |_, _| false).unwrap();
+    let store = open_store(dir, u64::MAX, now);
     let key = Key::new("www.example.com", "/");
-    let mut writer = store.write(&key, head).await.unwrap();
+    let mut writer = store.write(&key, head, Coding::Identity).await.unwrap();
     writer.write(body.into()).await.unwrap();
     writer.end(now, || 0).await.unwrap();
 }
