@@ -33,8 +33,8 @@ use crate::{
     Clock,
     forms::Queue,
     policy::{
-        self, Asked, AskedCodings, CONNECTION_HEADERS, Coding, FetchDecision, Key, NotStoredReason,
-        ObjectState, Revalidated, RouteTimes, Times,
+        self, Asked, AskedCodings, CONDITIONS, CONNECTION_HEADERS, Coding, FetchDecision, Key,
+        Names, NotStoredReason, ObjectState, Revalidated, RouteTimes, Times,
     },
     store::{CopyError, Head, Reader, Source, Store, Writer},
     upstream::{CONNECT_TIMEOUT, Listed, Upstream},
@@ -56,16 +56,6 @@ const LATE_AFTER: Duration = Duration::from_secs(15);
 /// The longest time that a route may give. A longer one counts as this one: a
 /// deadline that is too far away cannot be told.
 const LONGEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
-
-/// The headers of a client's request that ask for less than the response.
-const CONDITIONS: [HeaderName; 6] = [
-    header::IF_MATCH,
-    header::IF_NONE_MATCH,
-    header::IF_MODIFIED_SINCE,
-    header::IF_UNMODIFIED_SINCE,
-    header::IF_RANGE,
-    header::RANGE,
-];
 
 /// What a route says of how long its requests may take. By default it says
 /// nothing.
@@ -413,11 +403,13 @@ impl Fetcher {
             policy::revalidation_conditions(head.status, &head.headers)
         });
         let conditions = conditions.unwrap_or_default();
+        let names = Names::default();
         let revalidated = object
             .as_ref()
             .filter(|_| !conditions.is_empty())
             .map(|object| Revalidated {
                 headers: &object.head().headers,
+                names: &names,
                 body_length: object.body_length(),
             });
         request.headers_mut().extend(conditions);
@@ -454,7 +446,7 @@ impl Fetcher {
             decision,
             from,
         } = answer;
-        if let FetchDecision::Stored { times, coding } = decision {
+        if let FetchDecision::Stored { times, coding, .. } = decision {
             if let Some(writer) = self.write_head(key, times, coding, &response).await {
                 waiters.tell(Outcome::Stored {
                     object: writer.source(),
@@ -868,6 +860,14 @@ impl Fetcher {
             to.times,
             self.largest_body,
         );
+        let decision = match decision {
+            // The second step of milestone 11, in which a fetch stores variants,
+            // removes this.
+            FetchDecision::Stored { names, .. } if !names.is_empty() => {
+                FetchDecision::NotStored(NotStoredReason::Vary)
+            }
+            decision => decision,
+        };
         *response.version_mut() = Version::HTTP_11;
         remove_connection_headers(response.headers_mut());
         add_date(response.headers_mut(), arrived);

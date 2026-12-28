@@ -2,6 +2,7 @@
 
 use std::{
     ops::RangeInclusive,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -23,6 +24,24 @@ pub const CONNECTION_HEADERS: [HeaderName; 9] = [
     header::PROXY_AUTHENTICATE,
     header::PROXY_AUTHORIZATION,
 ];
+
+/// The headers of a client's request that ask for less than the response. A
+/// fetch takes them away.
+pub const CONDITIONS: [HeaderName; 6] = [
+    header::IF_MATCH,
+    header::IF_NONE_MATCH,
+    header::IF_MODIFIED_SINCE,
+    header::IF_UNMODIFIED_SINCE,
+    header::IF_RANGE,
+    header::RANGE,
+];
+
+/// The headers that make no variant when a `Vary` names them: the forms answer
+/// the one, and the other is in the key.
+const NO_VARIANT: [HeaderName; 2] = [header::ACCEPT_ENCODING, header::HOST];
+
+/// The most variants that a key has.
+pub const MAX_VARIANTS: usize = 32;
 
 /// The statuses of the responses that may be stored.
 const STORED_STATUSES: [StatusCode; 5] = [
@@ -168,6 +187,227 @@ impl Key {
     /// The host and the path, for the log, which has no query.
     pub fn without_query(&self) -> &str {
         self.0.split_once('?').map_or(&self.0, |(start, _)| start)
+    }
+}
+
+/// The names of a variant: a list of request headers, in lower case, each once
+/// and sorted. By default it is empty, which is the list of an object without
+/// names. `*` and the headers that make no variant or keep a response out are in
+/// no list.
+///
+/// A clone is the same list and costs little.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Names(Arc<[HeaderName]>);
+
+impl Names {
+    /// The names that the `Vary` of a response gives, from all its lines, but for
+    /// `Accept-Encoding` and `Host`. An empty list means that the response is an
+    /// object without names, as one without a `Vary` is.
+    ///
+    /// It is `None` for a `Vary` that keeps the response out: it has `*`, one of
+    /// the [`CONDITIONS`], which a fetch takes away, one of the
+    /// [`CONNECTION_HEADERS`], or something that is no name of a header.
+    ///
+    /// `headers` are those that came from the upstream, before the headers of
+    /// the connection are removed.
+    pub fn of_vary(headers: &HeaderMap) -> Option<Self> {
+        let mut names = Vec::new();
+        for member in members(headers, header::VARY) {
+            let name = HeaderName::from_bytes(member).ok()?;
+            if keeps_out(&name) {
+                return None;
+            }
+            if !NO_VARIANT.contains(&name) {
+                names.push(name);
+            }
+        }
+        names.sort_unstable_by(|one, other| one.as_str().cmp(other.as_str()));
+        names.dedup();
+        Some(Self(names.into()))
+    }
+
+    /// The list that has these names in this order, or `None` where that is not a
+    /// list as [`of_vary`](Self::of_vary) gives it.
+    fn of_list<'a>(names: impl Iterator<Item = &'a [u8]>) -> Option<Self> {
+        let names: Option<Vec<_>> = names
+            .map(|text| {
+                HeaderName::from_bytes(text).ok().filter(|name| {
+                    name.as_str().as_bytes() == text
+                        && !keeps_out(name)
+                        && !NO_VARIANT.contains(name)
+                })
+            })
+            .collect();
+        let names = names.filter(|names| names.is_sorted_by(|a, b| a.as_str() < b.as_str()))?;
+        Some(Self(names.into()))
+    }
+
+    /// Whether it is the list of an object without names.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &HeaderName> {
+        self.0.iter()
+    }
+}
+
+/// Whether a response is not stored whose `Vary` has this name.
+fn keeps_out(name: &HeaderName) -> bool {
+    name.as_str() == "*" || CONDITIONS.contains(name) || CONNECTION_HEADERS.contains(name)
+}
+
+/// Which of the objects of a key is meant: a variant, by its [`Names`] and by a
+/// value for each of them, or the object without names, which it is by default.
+///
+/// A value is `None` where the request did not have the header, which is another
+/// value than an empty one. Two are equal when their names and all their values
+/// are. A clone costs little.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Variant {
+    names: Names,
+    /// One for each of the names, in their order.
+    values: Arc<[Option<Box<[u8]>>]>,
+}
+
+impl Variant {
+    /// The variant by these names for the values that a request has, or the
+    /// object without names where the list is empty. The value of a header is its
+    /// lines in their order, joined with a comma and a space, without the space
+    /// around the whole. Nothing else is changed, and case counts.
+    ///
+    /// `request` are the headers that the client sent, before a fetch or a pass
+    /// changes any of them.
+    pub fn of_request(names: &Names, request: &HeaderMap) -> Self {
+        let value = |name| {
+            let lines = request.get_all(name).iter().map(HeaderValue::as_bytes);
+            let lines: Vec<_> = lines.collect();
+            (!lines.is_empty()).then(|| lines.join(&b", "[..]).trim_ascii().into())
+        };
+        Self {
+            names: names.clone(),
+            values: names.iter().map(value).collect(),
+        }
+    }
+
+    /// The variant with these names, each with its value, or `None` where the
+    /// names are not a list as [`Names::of_vary`] gives it. It is for one who has
+    /// written what [`iter`](Self::iter) gives and reads it back.
+    pub fn of_parts(parts: &[(&[u8], Option<&[u8]>)]) -> Option<Self> {
+        Some(Self {
+            names: Names::of_list(parts.iter().map(|(name, _)| *name))?,
+            values: parts
+                .iter()
+                .map(|(_, value)| value.map(Box::from))
+                .collect(),
+        })
+    }
+
+    /// Its names. They are empty for the object without names.
+    pub fn names(&self) -> &Names {
+        &self.names
+    }
+
+    /// Each of its names with its value, in the order of the names.
+    pub fn iter(&self) -> impl Iterator<Item = (&HeaderName, Option<&[u8]>)> {
+        self.names
+            .iter()
+            .zip(self.values.iter().map(Option::as_deref))
+    }
+}
+
+/// Says which object is meant: that of a key which has no names, or one of the
+/// variants of the key.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ObjectId {
+    pub key: Key,
+    pub variant: Variant,
+}
+
+impl ObjectId {
+    /// The object without names of a key.
+    pub fn without_names(key: Key) -> Self {
+        Self {
+            key,
+            variant: Variant::default(),
+        }
+    }
+
+    /// The object of a request, whether it is there or not: the variant for the
+    /// values of the request where its key has variants, by these names, and the
+    /// object without names where it has none and the list is empty.
+    ///
+    /// `names` is the list that the request goes by: that of the store or that of
+    /// the head of a response that is stored. `request` are the headers that the
+    /// client sent, as [`Variant::of_request`] has them.
+    pub fn of_request(key: Key, names: &Names, request: &HeaderMap) -> Self {
+        Self {
+            key,
+            variant: Variant::of_request(names, request),
+        }
+    }
+}
+
+/// The bytes that an object is named by: those of its key alone for the object
+/// without names, and for a variant its key, its names and its values. `key` is
+/// the text of a [`Key`], and then no two objects have the same bytes.
+pub fn name_bytes(key: &[u8], variant: &Variant) -> Vec<u8> {
+    fn add(bytes: &mut Vec<u8>, part: &[u8]) {
+        bytes.extend((part.len() as u64).to_le_bytes());
+        bytes.extend(part);
+    }
+    if variant.names.is_empty() {
+        return key.to_vec();
+    }
+    // No text in UTF-8 has this byte, and so no key begins with it.
+    let mut bytes = vec![0xff];
+    add(&mut bytes, key);
+    for (name, value) in variant.iter() {
+        add(&mut bytes, name.as_ref());
+        bytes.push(value.is_some().into());
+        add(&mut bytes, value.unwrap_or_default());
+    }
+    bytes
+}
+
+/// Why a request that no object answered needs the upstream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Miss {
+    /// The list of names is empty, and the object without names is absent.
+    Uri,
+    /// The list has names, and no variant is for the values of the request.
+    Vary,
+    /// The object of the request is there and stale.
+    Stale,
+}
+
+impl Miss {
+    /// The reason as a token of `Cache-Status`.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Uri => "uri-miss",
+            Self::Vary => "vary-miss",
+            Self::Stale => "stale",
+        }
+    }
+}
+
+/// Says why a request that is a miss needs the upstream. `names` is the list that
+/// the request goes by, as [`ObjectId::of_request`] has it, and `is_absent` says
+/// whether the object of the request by this list is absent or counts as absent.
+/// So one that the store has by another list counts as absent, and is never
+/// [`Stale`](Miss::Stale).
+///
+/// It is not for a request that no form of its object answers.
+pub fn decide_miss(names: &Names, is_absent: bool) -> Miss {
+    match (is_absent, names.is_empty()) {
+        (false, _) => Miss::Stale,
+        (true, true) => Miss::Uri,
+        (true, false) => Miss::Vary,
     }
 }
 
@@ -319,7 +559,7 @@ impl Times {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObjectState {
     pub times: Times,
-    /// When the last fetch for its key failed. `None` when none did since the
+    /// When the last fetch for it failed. `None` when none did since the
     /// object was stored.
     pub failed: Option<SystemTime>,
 }
@@ -420,7 +660,7 @@ pub fn decide_unanswered(object: ObjectDecision) -> UnansweredDecision {
 pub enum RequestDecision {
     /// It is passed.
     Pass(PassReason),
-    /// The object with this key may answer it.
+    /// An object with this key may answer it.
     LookUp(Key),
 }
 
@@ -538,12 +778,16 @@ fn loses_a_header(headers: &HeaderMap) -> bool {
 }
 
 /// What happens to a response.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResponseDecision {
     /// It is stored with these times, and its body is the form with this coding.
     Stored {
         times: Times,
         coding: Coding,
+        /// Those of the variant that it is, for the values that the request had
+        /// which started the fetch. They are empty where it is an object without
+        /// names.
+        names: Names,
     },
     NotStored(NotStoredReason),
 }
@@ -565,13 +809,14 @@ pub enum NotStoredReason {
     /// It has a `Content-Encoding` that is not one coding that the fetch asked
     /// for.
     ContentEncoding,
-    /// Its `Vary` names something other than `Accept-Encoding`.
+    /// Its `Vary` [keeps it out](Names::of_vary).
     Vary,
     /// It does not say how long it is fresh, and gets no lifetime from its
     /// route.
     NoLifetime,
     /// It could not be used again: its keep time would not be after the time
-    /// when its head arrived.
+    /// when its head arrived. For a variant that is so, too, where only a
+    /// revalidation could let it be used.
     NotReusable,
     /// Its body is longer than the [`largest_body`].
     TooLarge,
@@ -622,7 +867,10 @@ pub struct RouteTimes {
     pub stale_if_error: Option<Duration>,
 }
 
-/// Says whether the response to a fetch is stored, and with which times.
+/// Says whether the response to a fetch is stored, with which times and by which
+/// names. A variant is stored only if it can be served without asking the
+/// origin: its fresh time or one of its two times to serve stale is after
+/// `arrived`. A validator alone does not keep it.
 ///
 /// `sent` is when the request of the fetch was sent, and `arrived` when the
 /// head of the response came. `headers` are those that came from the
@@ -641,11 +889,16 @@ pub fn decide_response(
     route: RouteTimes,
     largest_body: u64,
 ) -> ResponseDecision {
-    match judge(sent, arrived, status, headers, asked, route) {
+    let names = Names::of_vary(headers);
+    match judge(sent, arrived, status, headers, names, asked, route) {
         Ok(_) if content_length(headers).is_some_and(|length| length > largest_body) => {
             ResponseDecision::NotStored(NotStoredReason::TooLarge)
         }
-        Ok((times, coding)) => ResponseDecision::Stored { times, coding },
+        Ok((times, coding, names)) => ResponseDecision::Stored {
+            times,
+            coding,
+            names,
+        },
         Err(reason) => ResponseDecision::NotStored(reason),
     }
 }
@@ -658,11 +911,18 @@ pub fn content_length(headers: &HeaderMap) -> Option<u64> {
 }
 
 /// What a response means to a fetch, and to the object that is there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FetchDecision {
-    /// It is stored with these times, in place of the object, and its body is
-    /// the form with this coding.
-    Stored { times: Times, coding: Coding },
+    /// It is stored with these times, and its body is the form with this coding.
+    /// It takes the place of the object that it is by these names, which may be
+    /// another than the one that the fetch was started for, and of all that the
+    /// key has by another list.
+    Stored {
+        times: Times,
+        coding: Coding,
+        /// As [`ResponseDecision::Stored`] has them.
+        names: Names,
+    },
     /// It is a 304, and the object is stored again with the
     /// [`refreshed_headers`] and these times.
     Refreshed(Times),
@@ -678,6 +938,8 @@ pub enum FetchDecision {
 #[derive(Clone, Copy, Debug)]
 pub struct Revalidated<'a> {
     pub headers: &'a HeaderMap,
+    /// Those that the store has it by.
+    pub names: &'a Names,
     /// That of the origin's form. `None` while it is written.
     pub body_length: Option<u64>,
 }
@@ -714,7 +976,15 @@ pub fn decide_fetch(
     }
     let codings = asked.codings;
     match decide_response(sent, arrived, status, headers, codings, route, largest_body) {
-        ResponseDecision::Stored { times, coding } => FetchDecision::Stored { times, coding },
+        ResponseDecision::Stored {
+            times,
+            coding,
+            names,
+        } => FetchDecision::Stored {
+            times,
+            coding,
+            names,
+        },
         ResponseDecision::NotStored(reason) => FetchDecision::NotStored(reason),
     }
 }
@@ -740,7 +1010,9 @@ pub fn revalidation_conditions(status: StatusCode, headers: &HeaderMap) -> Heade
 
 /// Says with which times a 304 refreshes the object that it was asked about,
 /// or gives `None` when the object is not to be used any more: the 304 is
-/// about another one, or the result may not be stored.
+/// about another one, or the result may not be stored. It is about another one
+/// where it has an `ETag` that is not the object's own or a `Vary` that gives
+/// another list of names. One without a `Vary` leaves the stored one.
 ///
 /// The arguments but for `object` are those of [`decide_response`], for the
 /// 304. The object may have another coding than the fetch asked for.
@@ -758,6 +1030,10 @@ fn decide_refresh(
     {
         return None;
     }
+    let names = object.names;
+    if headers.contains_key(header::VARY) && Names::of_vary(headers).as_ref() != Some(names) {
+        return None;
+    }
     let object = object.headers;
     let own = object
         .get(header::ETAG)
@@ -770,9 +1046,10 @@ fn decide_refresh(
         return None;
     }
     let headers = refreshed_headers(object, headers);
+    let (status, names) = (StatusCode::OK, Some(names.clone()));
     let codings = AskedCodings::ALL;
-    let judged = judge(sent, arrived, StatusCode::OK, &headers, codings, route);
-    judged.ok().map(|(times, _)| times)
+    let judged = judge(sent, arrived, status, &headers, names, codings, route);
+    judged.ok().map(|(times, ..)| times)
 }
 
 /// The headers of an object once a 304 has refreshed it: those of the 304
@@ -1285,17 +1562,19 @@ fn is_weak(tag: &[u8]) -> bool {
     tag.starts_with(b"W/")
 }
 
-/// The times and the coding of a response that may be stored as far as its body
-/// is not too large, or why it may not. The arguments are those of
-/// [`decide_response`].
+/// The times, the coding and the names of a response that may be stored as far as
+/// its body is not too large, or why it may not. `names` are those that its
+/// `Vary` gives, or `None` where that keeps it out. The other arguments are those
+/// of [`decide_response`].
 fn judge(
     sent: SystemTime,
     arrived: SystemTime,
     status: StatusCode,
     headers: &HeaderMap,
+    names: Option<Names>,
     asked: AskedCodings,
     route: RouteTimes,
-) -> Result<(Times, Coding), NotStoredReason> {
+) -> Result<(Times, Coding, Names), NotStoredReason> {
     if !STORED_STATUSES.contains(&status) {
         return Err(NotStoredReason::Status);
     }
@@ -1312,11 +1591,7 @@ fn judge(
     let coding = Coding::of_body(headers)
         .filter(|&coding| asked.has(coding))
         .ok_or(NotStoredReason::ContentEncoding)?;
-    if !members(headers, header::VARY)
-        .all(|name| name.eq_ignore_ascii_case(header::ACCEPT_ENCODING.as_ref()))
-    {
-        return Err(NotStoredReason::Vary);
-    }
+    let names = names.ok_or(NotStoredReason::Vary)?;
 
     let date = http_date(headers, header::DATE).unwrap_or(arrived);
     let bounded = |of_route: Duration| of_route.min(Duration::from_secs(MAX_SECONDS));
@@ -1345,7 +1620,8 @@ fn judge(
     } else {
         last_use
     };
-    if keep <= arrived {
+    let reusable_until = if names.is_empty() { keep } else { last_use };
+    if reusable_until <= arrived {
         return Err(NotStoredReason::NotReusable);
     }
     let times = Times {
@@ -1355,7 +1631,7 @@ fn judge(
         if_error,
         keep,
     };
-    Ok((times, coding))
+    Ok((times, coding, names))
 }
 
 /// How long a response is fresh from when it was born, or `None` when it
@@ -1532,7 +1808,7 @@ fn http_date(headers: &HeaderMap, name: HeaderName) -> Option<SystemTime> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::UNIX_EPOCH;
+    use std::{collections::HashMap, iter, sync::LazyLock, time::UNIX_EPOCH};
 
     use hyper::header::{HeaderName, HeaderValue};
 
@@ -1579,6 +1855,256 @@ mod tests {
         }
         for text in ["", "www.example.com", "/a"] {
             assert_eq!(Key::of_text(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_vary_gives_a_sorted_list_of_names() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (&[], &[]),
+            (&["vary:"], &[]),
+            (&["vary: ,, ,"], &[]),
+            (&["vary: Accept-Encoding"], &[]),
+            (&["vary: Host"], &[]),
+            (&["vary: HOST, accept-encoding"], &[]),
+            (&["vary: Host", "vary: Accept-Encoding", "vary:"], &[]),
+            (&["vary: Cookie"], &["cookie"]),
+            (&["vary: Cookie, Origin"], &["cookie", "origin"]),
+            (&["vary: origin", "vary: COOKIE"], &["cookie", "origin"]),
+            (&["vary: Origin,Cookie,origin"], &["cookie", "origin"]),
+            (&["vary: Cookie", "vary: cookie"], &["cookie"]),
+            (
+                &["vary: X-B, Accept-Encoding, x-a", "vary: Host, Origin"],
+                &["origin", "x-a", "x-b"],
+            ),
+            (
+                &["vary: x-ab, x-a, x, x-a-b"],
+                &["x", "x-a", "x-a-b", "x-ab"],
+            ),
+            (&["vary: Authorization, If"], &["authorization", "if"]),
+            (&["cookie: a", "x-vary: b"], &[]),
+        ];
+        for &(lines, expected) in cases {
+            let names = Names::of_vary(&headers(lines)).unwrap();
+            let found: Vec<_> = names.iter().map(HeaderName::as_str).collect();
+            assert_eq!(found, expected, "{lines:?}");
+            assert_eq!(names.len(), expected.len(), "{lines:?}");
+            assert_eq!(names.is_empty(), expected.is_empty(), "{lines:?}");
+        }
+        assert_eq!(names("Cookie, Origin"), names("origin,COOKIE"));
+        assert_ne!(names("Cookie, Origin"), names("Cookie"));
+        assert_eq!(names(""), Names::default());
+    }
+
+    /// The names in a `Vary` that keep a response out.
+    const KEPT_OUT: [&str; 16] = [
+        "*",
+        "Range",
+        "If-Range",
+        "If-Match",
+        "If-None-Match",
+        "If-Modified-Since",
+        "If-Unmodified-Since",
+        "Connection",
+        "Keep-Alive",
+        "TE",
+        "Trailer",
+        "Transfer-Encoding",
+        "Upgrade",
+        "Proxy-Connection",
+        "Proxy-Authenticate",
+        "Proxy-Authorization",
+    ];
+
+    #[test]
+    fn a_vary_keeps_a_response_out_wherever_one_of_these_names_is() {
+        // The last two are no names of a header.
+        for name in KEPT_OUT.into_iter().chain(["Cookie Origin", "\"Cookie\""]) {
+            for lines in [
+                vec![name.to_owned()],
+                vec![name.to_ascii_lowercase()],
+                vec![format!("Cookie, {name}")],
+                vec![format!("{name}, Accept-Encoding")],
+                vec!["Origin".to_owned(), name.to_owned()],
+                vec![name.to_owned(), "Accept-Encoding".to_owned()],
+            ] {
+                let vary = lines
+                    .iter()
+                    .map(|line| (header::VARY, line.parse().unwrap()));
+                let found = Names::of_vary(&vary.collect());
+                assert_eq!(found, None, "{lines:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_values_of_a_variant_are_those_that_the_client_sent() {
+        type Values = [(&'static str, Option<&'static [u8]>)];
+        let cases: &[(&str, &[&str], &Values)] = &[
+            ("", &["cookie: a"], &[]),
+            ("Cookie", &[], &[("cookie", None)]),
+            ("Cookie", &["cookie:"], &[("cookie", Some(b""))]),
+            (
+                "Cookie",
+                &["cookie: a=B; c"],
+                &[("cookie", Some(b"a=B; c"))],
+            ),
+            ("Cookie", &["origin: a"], &[("cookie", None)]),
+            (
+                "X-A",
+                &["x-a: b", "x-b: c", "x-a: a", "x-a: b"],
+                &[("x-a", Some(b"b, a, b"))],
+            ),
+            ("X-A", &["x-a: a", "x-a:"], &[("x-a", Some(b"a,"))]),
+            ("X-A", &["x-a:", "x-a: a"], &[("x-a", Some(b", a"))]),
+            ("X-A", &["x-a:", "x-a:"], &[("x-a", Some(b","))]),
+            // What is within a line stays, and so does the order of a list.
+            ("X-A", &["x-a: b ,  a,b"], &[("x-a", Some(b"b ,  a,b"))]),
+            ("X-A", &["x-a: caf\u{e9}"], &[("x-a", Some(b"caf\xe9"))]),
+            (
+                "Origin, Cookie, X-A",
+                &["x-a: 1", "cookie:"],
+                &[("cookie", Some(b"")), ("origin", None), ("x-a", Some(b"1"))],
+            ),
+        ];
+        for &(vary, request, expected) in cases {
+            let names = names(vary);
+            let variant = Variant::of_request(&names, &headers(request));
+            let found: Vec<_> = variant.iter().map(|(n, v)| (n.as_str(), v)).collect();
+            assert_eq!(found, expected, "{vary} {request:?}");
+            assert_eq!(*variant.names(), names);
+        }
+        // A header map may have spaces around a value, whoever filled it.
+        let spaced = HeaderValue::from_static(" \ta \t");
+        let request = HeaderMap::from_iter([(header::COOKIE, spaced)]);
+        let variant = Variant::of_request(&names("Cookie"), &request);
+        assert_eq!(variant.iter().next().unwrap().1, Some(&b"a"[..]));
+    }
+
+    #[test]
+    fn a_request_with_the_same_values_has_the_same_variant() {
+        let of = |lines: &[&'static str]| Variant::of_request(&names("X-A"), &headers(lines));
+        assert_eq!(of(&["x-a: a", "x-a: b"]), of(&["x-a: a, b", "x-b: c"]));
+        for other in [&[][..], &["x-a:"], &["x-a: A"], &["x-a: a,b"], &["x-b: a"]] {
+            assert_ne!(of(&["x-a: a"]), of(other), "{other:?}");
+        }
+        assert_ne!(of(&[]), of(&["x-a:"]));
+        assert_ne!(of(&["x-a: a, b"]), of(&["x-a: a,b"]));
+    }
+
+    #[test]
+    fn the_object_of_a_request_goes_by_the_list_of_names() {
+        let key = Key::new("www.example.com", "/");
+        let request = headers(&["cookie: a", "origin: b"]);
+        let object = |vary| ObjectId::of_request(key.clone(), &names(vary), &request);
+        let without_names = ObjectId::without_names(key.clone());
+        assert_eq!(object(""), without_names);
+        assert!(without_names.variant.names().is_empty());
+        assert_eq!(object("Cookie").key, key);
+        let by_cookie = Variant::of_request(&names("Cookie"), &headers(&["cookie: a"]));
+        assert_eq!(object("Cookie").variant, by_cookie);
+        assert_ne!(object("Cookie"), object("Origin"));
+        assert_ne!(object("Cookie"), object("Cookie, Origin"));
+        assert_ne!(object("Cookie"), without_names);
+    }
+
+    #[test]
+    fn a_variant_is_read_back_only_with_a_list_of_names_as_a_vary_gives_it() {
+        let written = Variant::of_request(
+            &names("X-A, Cookie, Origin"),
+            &headers(&["cookie:", "x-a: B"]),
+        );
+        let parts: Vec<_> = written.iter().map(|(n, v)| (n.as_ref(), v)).collect();
+        assert_eq!(Variant::of_parts(&parts), Some(written.clone()));
+        assert_eq!(Variant::of_parts(&[]), Some(Variant::default()));
+        let kept_out = KEPT_OUT.map(str::to_ascii_lowercase);
+        let kept_out = kept_out.iter().map(|name| vec![name.as_str()]);
+        for names in [
+            vec!["origin", "cookie"],
+            vec!["cookie", "cookie"],
+            vec!["Cookie"],
+            vec!["cookie", "x-A"],
+            vec!["host"],
+            vec!["accept-encoding", "cookie"],
+            vec![""],
+            vec!["a b"],
+            vec!["cookie", "x-\u{e9}"],
+        ]
+        .into_iter()
+        .chain(kept_out)
+        {
+            let parts: Vec<_> = names.iter().map(|name| (name.as_bytes(), None)).collect();
+            assert_eq!(Variant::of_parts(&parts), None, "{names:?}");
+        }
+    }
+
+    #[test]
+    fn an_object_without_names_is_named_by_its_key_alone() {
+        for path in ["/", "/a?b=c", "/caf\u{e9}"] {
+            let key = Key::new("www.example.com", path);
+            let bytes = name_bytes(key.as_str().as_bytes(), &Variant::default());
+            assert_eq!(bytes, key.as_str().as_bytes());
+        }
+    }
+
+    #[test]
+    fn a_variant_is_named_by_its_key_its_names_and_its_values() {
+        let variant =
+            Variant::of_request(&names("X-A, Cookie, X-B"), &headers(&["x-a: b", "x-b:"]));
+        let expected = [
+            &b"\xff\x02\0\0\0\0\0\0\0a/"[..],
+            b"\x06\0\0\0\0\0\0\0cookie\0\0\0\0\0\0\0\0\0",
+            b"\x03\0\0\0\0\0\0\0x-a\x01\x01\0\0\0\0\0\0\0b",
+            b"\x03\0\0\0\0\0\0\0x-b\x01\0\0\0\0\0\0\0\0",
+        ];
+        assert_eq!(name_bytes(b"a/", &variant), expected.concat());
+    }
+
+    #[test]
+    fn no_two_objects_are_named_by_the_same_bytes() {
+        let values = [None, Some(&b""[..]), Some(b"a"), Some(b"ab"), Some(b"x-a")];
+        let mut variants = vec![Variant::default()];
+        for value in values {
+            for name in ["a", "x", "x-a", "x-ab"] {
+                variants.push(Variant::of_parts(&[(name.as_bytes(), value)]).unwrap());
+            }
+            for other in values {
+                for names in [["a", "x-a"], ["a", "x-ab"], ["a", "b"], ["x", "x-a"]] {
+                    let parts = iter::zip(names.map(str::as_bytes), [value, other]);
+                    variants.push(Variant::of_parts(&parts.collect::<Vec<_>>()).unwrap());
+                }
+            }
+        }
+        let mut named = HashMap::new();
+        for path in ["/", "/a", "/x-a", "/a\0"] {
+            for variant in &variants {
+                let object = ObjectId {
+                    key: Key::new("a", path),
+                    variant: variant.clone(),
+                };
+                let bytes = name_bytes(object.key.as_str().as_bytes(), variant);
+                if let Some(other) = named.insert(bytes, object.clone()) {
+                    panic!("{object:?} and {other:?} are named by the same bytes");
+                }
+            }
+        }
+        assert_eq!(named.len(), 4 * (1 + 5 * 4 + 25 * 4));
+        // The bytes of a variant are never those of a key.
+        let is_text = |bytes: &Vec<u8>| str::from_utf8(bytes).is_ok();
+        assert_eq!(named.keys().filter(|bytes| is_text(bytes)).count(), 4);
+    }
+
+    #[test]
+    fn a_miss_says_whether_the_list_has_names_and_a_stale_object_is_there() {
+        for (vary, is_absent, expected, token) in [
+            ("", true, Miss::Uri, "uri-miss"),
+            ("", false, Miss::Stale, "stale"),
+            ("Cookie", true, Miss::Vary, "vary-miss"),
+            ("Cookie", false, Miss::Stale, "stale"),
+        ] {
+            let miss = decide_miss(&names(vary), is_absent);
+            assert_eq!(miss, expected, "{vary:?} {is_absent}");
+            assert_eq!(miss.token(), token);
         }
     }
 
@@ -1915,20 +2441,35 @@ mod tests {
     /// The length of the largest body that is stored in these tests.
     const LARGEST_BODY: u64 = 1000;
 
-    /// An object with these headers and the largest body.
+    static NO_NAMES: LazyLock<Names> = LazyLock::new(Names::default);
+
+    /// The list of names that a `Vary` with this value gives.
+    fn names(vary: &'static str) -> Names {
+        let vary = HeaderMap::from_iter([(header::VARY, HeaderValue::from_static(vary))]);
+        Names::of_vary(&vary).unwrap()
+    }
+
+    /// An object without names that has these headers and the largest body.
     fn whole(headers: &HeaderMap) -> Revalidated<'_> {
+        whole_by(&NO_NAMES, headers)
+    }
+
+    /// An object by these names that has these headers and the largest body.
+    fn whole_by<'a>(names: &'a Names, headers: &'a HeaderMap) -> Revalidated<'a> {
         Revalidated {
             headers,
+            names,
             body_length: Some(LARGEST_BODY),
         }
     }
 
-    /// The decision that stores a response without a coding, with these
-    /// [`times`].
+    /// The decision that stores a response without a coding as an object without
+    /// names, with these [`times`].
     fn stored(distances: [i64; 5]) -> ResponseDecision {
         ResponseDecision::Stored {
             times: times(distances),
             coding: Coding::Identity,
+            names: Names::default(),
         }
     }
 
@@ -2007,13 +2548,13 @@ mod tests {
         // 304 say nothing of it.
         for lines in [&[][..], &["content-length: 5"], &["content-length: 1001"]] {
             for (body_length, expected) in [
-                (LARGEST_BODY, refreshed),
-                (LARGEST_BODY + 1, FetchDecision::NotRefreshed),
+                (LARGEST_BODY, &refreshed),
+                (LARGEST_BODY + 1, &FetchDecision::NotRefreshed),
             ] {
                 let object = headers(&["cache-control: max-age=60", "etag: \"a\""]);
                 let object = Revalidated {
-                    headers: &object,
                     body_length: Some(body_length),
+                    ..whole(&object)
                 };
                 let (status, headers) = (StatusCode::NOT_MODIFIED, headers(lines));
                 let decision = decide_fetch(
@@ -2025,7 +2566,7 @@ mod tests {
                     RouteTimes::default(),
                     LARGEST_BODY,
                 );
-                assert_eq!(decision, expected, "{body_length} {lines:?}");
+                assert_eq!(decision, *expected, "{body_length} {lines:?}");
             }
         }
     }
@@ -2048,10 +2589,11 @@ mod tests {
         let stored = FetchDecision::Stored {
             times: times([0, 60, 60, 60, 60]),
             coding: Coding::Identity,
+            names: Names::default(),
         };
         let not_stored = FetchDecision::NotStored;
         let cases = [
-            (200, "max-age=60", stored),
+            (200, "max-age=60", stored.clone()),
             (404, "max-age=60", stored),
             (200, "no-store", not_stored(NotStoredReason::NoStore)),
             (206, "max-age=60", not_stored(NotStoredReason::Status)),
@@ -3042,7 +3584,11 @@ mod tests {
                     LARGEST_BODY,
                 );
                 let expected = match of_body.filter(|coding| codings.contains(coding)) {
-                    Some(coding) => FetchDecision::Stored { times, coding },
+                    Some(coding) => FetchDecision::Stored {
+                        times,
+                        coding,
+                        names: Names::default(),
+                    },
                     None => FetchDecision::NotStored(NotStoredReason::ContentEncoding),
                 };
                 assert_eq!(decision, expected, "{lines:?} {codings_asked:?}");
@@ -3795,19 +4341,14 @@ mod tests {
                 ContentEncoding,
             ),
             (&["cache-control: max-age=60", "vary: *"], Vary),
-            (&["cache-control: max-age=60", "vary: Cookie"], Vary),
+            (&["cache-control: max-age=60", "vary: Range"], Vary),
             (
-                &["cache-control: max-age=60", "vary: Accept-Encoding, Cookie"],
+                &["cache-control: max-age=60", "vary: Cookie", "vary: *"],
                 Vary,
             ),
-            (
-                &[
-                    "cache-control: max-age=60",
-                    "vary: Accept-Encoding",
-                    "vary: Cookie",
-                ],
-                Vary,
-            ),
+            // The other headers go before it, and the times after it.
+            (&["set-cookie: a=b", "vary: *"], SetCookie),
+            (&["vary: *"], Vary),
             (
                 &["cache-control: max-age=60", "vary: Accept-Encoding, *"],
                 Vary,
@@ -3816,7 +4357,7 @@ mod tests {
     }
 
     #[test]
-    fn a_vary_on_accept_encoding_alone_is_stored() {
+    fn a_vary_on_accept_encoding_and_host_alone_is_stored_without_names() {
         let times = [0, 60, 60, 60, 60];
         check_stored(&[
             (
@@ -3839,7 +4380,226 @@ mod tests {
                 times,
             ),
             (&["cache-control: max-age=60", "vary:"], times),
+            (&["cache-control: max-age=60", "vary: Host"], times),
+            (
+                &["cache-control: max-age=60", "vary: host, Accept-Encoding"],
+                times,
+            ),
         ]);
+    }
+
+    #[test]
+    fn a_response_is_stored_by_the_names_that_its_vary_gives() {
+        for (lines, expected) in [
+            (&["vary: Cookie"][..], "cookie"),
+            (&["vary: Accept-Encoding, Origin, Host"], "origin"),
+            (&["vary: origin", "vary: COOKIE"], "cookie, origin"),
+            // The headers of the connection are still there.
+            (&["connection: vary", "vary: Cookie"], "cookie"),
+        ] {
+            let lines = [&["cache-control: max-age=60"], lines].concat();
+            let expected = ResponseDecision::Stored {
+                times: times([0, 60, 60, 60, 60]),
+                coding: Coding::Identity,
+                names: names(expected),
+            };
+            assert_eq!(decide(&lines), expected, "{lines:?}");
+            let decision = decide_fetch(
+                at(0),
+                at(0),
+                StatusCode::OK,
+                &headers(&lines),
+                asked(None),
+                RouteTimes::default(),
+                LARGEST_BODY,
+            );
+            let ResponseDecision::Stored { names, .. } = expected else {
+                unreachable!()
+            };
+            assert!(
+                matches!(decision, FetchDecision::Stored { names: found, .. } if found == names),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_variant_is_stored_only_if_it_can_be_served_without_the_origin() {
+        type Case = (&'static [&'static str], [Option<u64>; 3], [i64; 5], bool);
+        let week = 7 * DAY;
+        // Each with the times that it is stored with as an object without names,
+        // and with whether it is stored as a variant.
+        let cases: &[Case] = &[
+            (
+                &["cache-control: max-age=1"],
+                [None; 3],
+                [0, 1, 1, 1, 1],
+                true,
+            ),
+            (
+                &["cache-control: max-age=1", "etag: \"a\""],
+                [None; 3],
+                [0, 1, 1, 1, 1 + week],
+                true,
+            ),
+            (
+                &["cache-control: no-cache", "etag: \"a\""],
+                [None; 3],
+                [0, 0, 0, 0, week],
+                false,
+            ),
+            (
+                &["cache-control: max-age=0", "last-modified: x"],
+                [None; 3],
+                [0, 0, 0, 0, week],
+                false,
+            ),
+            (
+                &["cache-control: max-age=60", "age: 60", "etag: \"a\""],
+                [None; 3],
+                [-60, 0, 0, 0, week],
+                false,
+            ),
+            (
+                &["cache-control: max-age=60", "age: 59", "etag: \"a\""],
+                [None; 3],
+                [-59, 1, 1, 1, 1 + week],
+                true,
+            ),
+            (
+                &["cache-control: max-age=0, stale-while-revalidate=1"],
+                [None; 3],
+                [0, 0, 1, 0, 1],
+                true,
+            ),
+            (
+                &["cache-control: max-age=0, stale-if-error=1"],
+                [None; 3],
+                [0, 0, 0, 1, 1],
+                true,
+            ),
+            (
+                &[
+                    "cache-control: max-age=0, stale-if-error=5",
+                    "age: 5",
+                    "etag: a",
+                ],
+                [None; 3],
+                [-5, -5, -5, 0, week],
+                false,
+            ),
+            (
+                &["etag: a"],
+                [Some(0), None, None],
+                [0, 0, 0, 0, week],
+                false,
+            ),
+            (
+                &["etag: a"],
+                [Some(0), Some(9), None],
+                [0, 0, 9, 0, 9 + week],
+                true,
+            ),
+            (
+                &["etag: a"],
+                [Some(0), None, Some(9)],
+                [0, 0, 0, 9, 9 + week],
+                true,
+            ),
+            (
+                &["etag: a"],
+                [Some(9), None, None],
+                [0, 9, 9, 9, 9 + week],
+                true,
+            ),
+        ];
+        for &(lines, of_route, distances, is_stored) in cases {
+            let decision = decide_with_route(200, lines, of_route);
+            assert_eq!(decision, stored(distances), "{lines:?} {of_route:?}");
+            let lines = [lines, &["vary: Accept-Encoding, Cookie"]].concat();
+            let expected = if is_stored {
+                ResponseDecision::Stored {
+                    times: times(distances),
+                    coding: Coding::Identity,
+                    names: names("Cookie"),
+                }
+            } else {
+                ResponseDecision::NotStored(NotStoredReason::NotReusable)
+            };
+            let decision = decide_with_route(200, &lines, of_route);
+            assert_eq!(decision, expected, "{lines:?} {of_route:?}");
+        }
+    }
+
+    #[test]
+    fn a_304_whose_vary_gives_another_list_is_about_another_object() {
+        let max_age = "cache-control: max-age=60";
+        // The `Vary` of the object, that of the 304, and whether the 304 is about
+        // the object.
+        let cases: &[(&[&str], &[&str], bool)] = &[
+            (&[], &[], true),
+            (&[], &["vary: Accept-Encoding"], true),
+            (&["vary: Accept-Encoding"], &["vary: Host"], true),
+            (&[], &["vary: Cookie"], false),
+            (&[], &["vary: *"], false),
+            (&["vary: Cookie"], &[], true),
+            (&["vary: Cookie"], &["vary: cookie, Accept-Encoding"], true),
+            (&["vary: Cookie"], &["vary:"], false),
+            (&["vary: Cookie"], &["vary: Accept-Encoding"], false),
+            (&["vary: Cookie"], &["vary: Origin"], false),
+            (&["vary: Cookie"], &["vary: Cookie, Origin"], false),
+            (&["vary: Cookie"], &["vary: Cookie, *"], false),
+            (&["vary: Cookie, Origin"], &["vary: Cookie"], false),
+            (
+                &["vary: Cookie, Origin"],
+                &["vary: origin", "vary: cookie"],
+                true,
+            ),
+        ];
+        for &(object, lines, is_about_it) in cases {
+            let own = headers(&[&[max_age, "etag: \"a\""], object].concat());
+            let decision = decide_fetch(
+                at(0),
+                at(0),
+                StatusCode::NOT_MODIFIED,
+                &headers(lines),
+                asked(Some(whole_by(&Names::of_vary(&own).unwrap(), &own))),
+                RouteTimes::default(),
+                LARGEST_BODY,
+            );
+            let expected = if is_about_it {
+                FetchDecision::Refreshed(times([0, 60, 60, 60, 60 + 7 * DAY]))
+            } else {
+                FetchDecision::NotRefreshed
+            };
+            assert_eq!(decision, expected, "{object:?} {lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_304_refreshes_a_variant_only_if_that_can_be_served_without_the_origin() {
+        let max_age = "cache-control: max-age=60";
+        // One whose `Vary` its `Connection` named is a variant without it.
+        for vary in [&["vary: Cookie"][..], &[]] {
+            let own = headers(&[&[max_age, "etag: \"a\""], vary].concat());
+            for (vary, is_refreshed) in [("Cookie", false), ("", true)] {
+                let decision = decide_fetch(
+                    at(0),
+                    at(0),
+                    StatusCode::NOT_MODIFIED,
+                    &headers(&["cache-control: no-cache"]),
+                    asked(Some(whole_by(&names(vary), &own))),
+                    RouteTimes::default(),
+                    LARGEST_BODY,
+                );
+                let expected = if is_refreshed {
+                    FetchDecision::Refreshed(times([0, 0, 0, 0, 7 * DAY]))
+                } else {
+                    FetchDecision::NotRefreshed
+                };
+                assert_eq!(decision, expected, "{own:?} by {vary:?}");
+            }
+        }
     }
 
     #[test]
@@ -3975,7 +4735,7 @@ mod tests {
             (200, &["cache-control: x=\""], UnreadableCacheControl),
             (200, &["set-cookie: a=b"], SetCookie),
             (200, &["content-encoding: gzip"], ContentEncoding),
-            (200, &["vary: Cookie"], Vary),
+            (200, &["vary: *"], Vary),
             (200, &["content-length: 1001"], TooLarge),
             (200, &["age: 3600"], NotReusable),
             (206, &[], Status),
@@ -4004,10 +4764,10 @@ mod tests {
             ),
             (&[], not_reusable),
         ];
-        for &(lines, expected) in cases {
+        for (lines, expected) in cases {
             assert_eq!(
                 decide_with_route(200, lines, [Some(0), None, None]),
-                expected,
+                *expected,
                 "{lines:?}"
             );
         }

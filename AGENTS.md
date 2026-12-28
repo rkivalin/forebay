@@ -40,14 +40,17 @@ from them, it says so, and the design holds.
   request has it.
 - `src/policy.rs` decides whether a request is looked up, and under what
   key, which codings a fetch asks for, whether a response is stored, with
-  which times and as the form with which coding, what an object is at a given
-  time, whether the conditions of a client match it, which objects forebay
-  compresses, which form it makes next for one, which forms one keeps after a
-  304, which form of an object a request gets, if any, and with which headers,
-  what happens to one that no form answers, which part of a body a request asks
-  for and whether a file is near enough to it, what a looked-up request that is
-  passed asks for, and what a response means to a fetch. It has the types of a
-  form and of its content coding, too.
+  which times, by which names of a `Vary` and as the form with which coding,
+  which object of a key a request goes by, from the names and its values for
+  them, what a miss says, by which bytes an object is named, what an object is
+  at a given time, whether the conditions of a client match it, which objects
+  forebay compresses, which form it makes next for one, which forms one keeps
+  after a 304, which form of an object a request gets, if any, and with which
+  headers, what happens to one that no form answers, which part of a body a
+  request asks for and whether a file is near enough to it, what a looked-up
+  request that is passed asks for, and what a response means to a fetch. It has
+  the types of a form and of its content coding, too, and those of a list of
+  names, of a variant and of what says which object is meant.
 - `src/store.rs` has the cache directory: the file that marks it and holds
   its lock, the format of the object files, each of which holds the origin's
   form of an object, with or without a coding, and those that forebay made,
