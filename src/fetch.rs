@@ -2444,6 +2444,52 @@ mod tests {
         }
     }
 
+    /// Stores an object that lacks its identity form, as it is until the job has
+    /// made that.
+    async fn put_in_gzip(store: &Store, id: &ObjectId, now: SystemTime) -> Source {
+        let writer = store.write(id, head(over_at(now)), Coding::Gzip).await;
+        let writer = writer.unwrap();
+        let object = writer.source();
+        writer.end(now, || 0).await.unwrap();
+        object
+    }
+
+    #[tokio::test]
+    async fn a_variant_that_has_no_form_for_a_request_is_queued_as_that_variant() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = open(&dir, now);
+        let a = variant("a");
+        let reader = put_in_gzip(&store, &a, now).await.reader();
+        let forms = Queue::default();
+        let request = header_map(&[("origin", "a")]);
+        assert!(Answering::of(reader, &a, &request, &forms).is_none());
+        assert_eq!(forms.waiting(), [a]);
+    }
+
+    #[tokio::test]
+    async fn who_waits_queues_the_variant_that_was_stored_where_no_form_of_it_answers() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = open(&dir, now);
+        let a = variant("a");
+        let stored = Outcome::Stored {
+            object: put_in_gzip(&store, &a, now).await,
+            variant: a.variant.clone(),
+            from: Authority::from_static("192.0.2.10:8080"),
+        };
+        let (_sender, receiver) = watch::channel(Some(stored));
+        let forms = Queue::default();
+        // It has asked for the object without names.
+        let waiting = Waiting {
+            forms: forms.clone(),
+            ..waiting(&id("/"), receiver, Arc::default())
+        };
+        let fetched = waiting.fetched(&header_map(&[("origin", "a")])).await;
+        assert!(matches!(fetched, Ok(Fetched::Unanswered)));
+        assert_eq!(forms.waiting(), [a]);
+    }
+
     #[tokio::test]
     async fn the_list_of_the_head_that_came_last_counts_until_its_fetch_is_over() {
         let dir = TempDir::new().unwrap();
@@ -2500,6 +2546,41 @@ mod tests {
             drop(purge);
             assert_eq!(fetcher.names(&old.key), origin);
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_goes_by_the_list_of_the_store_while_a_304_is_written() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = open(&dir, now);
+        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
+        let (a, new) = (variant("a"), id("/"));
+        put(&store, &a, over_at(now), "old").await;
+        let object = store.read(&a).await.unwrap().unwrap();
+        // The key has lost its names while the revalidation ran.
+        put(&store, &new, over_at(now), "new").await;
+
+        let link = Arc::new(Link::default());
+        let place = running_with(&fetcher, &a, link.clone(), 0);
+        let (outcome, mut told) = watch::channel(None);
+        let (own, _) = oneshot::channel();
+        let waiters = Waiters { outcome, own };
+        let headers = HeaderMap::new();
+        // The refresh does not end before this is dropped.
+        let changing = link.changing.lock().await;
+        let from = Authority::from_static("192.0.2.10:8080");
+        let refresh = fetcher.refresh(place, object, over_at(now), &headers, from, waiters);
+        let look = async {
+            let outcome = told.wait_for(Option::is_some).await.unwrap().clone();
+            assert!(matches!(outcome, Some(Outcome::Refreshed { .. })));
+            assert_eq!(fetcher.names(&a.key), Names::default(), "it brings a list");
+            let to = to_with(0);
+            let started = fetcher.join(&new, store.state(&new), &Request::new(()), &to);
+            assert!(started.is_some_and(|waiting| !waiting.has_joined()));
+            drop(changing);
+        };
+        tokio::join!(refresh, look);
+        assert_eq!(fetcher.names(&a.key), *a.variant.names());
     }
 
     #[tokio::test]
