@@ -364,9 +364,9 @@ impl Store {
     /// is removed in every case.
     ///
     /// An object whose first form has a coding may get the identity form, and
-    /// one that has the identity form may get a Brotli form. The error is of the
-    /// kind `InvalidInput` for any other form: one that the object has, one with
-    /// gzip, and a Brotli form where the object has lost its identity form.
+    /// one that has the identity form may get a Brotli form. It
+    /// [cannot have](Addition::CannotHave) any other: one that it has already, one
+    /// with gzip, and a Brotli form where it has lost its identity form.
     pub async fn add_form(
         &self,
         key: &Key,
@@ -408,6 +408,9 @@ impl Store {
                 coding: form.coding,
                 length: Some(form.length),
             });
+            if !may_have(&forms) {
+                return Ok(Addition::CannotHave);
+            }
             let head = object.head().clone();
             let mut writer = self.create(key, head, forms, None).await?;
             let every_form = 0..object.source.forms.len();
@@ -738,6 +741,8 @@ pub enum Addition {
     OtherBody,
     /// The object is not to have the form.
     NotWanted,
+    /// No object may have the form next to those that this one has by now.
+    CannotHave,
     /// The object was refreshed, or got another form, during each of three
     /// tries.
     Refreshed,
@@ -3718,11 +3723,7 @@ mod tests {
                     let with_it = [codings, &[coding]].concat();
                     check_forms(&store, &key("/"), &with_it).await;
                 } else {
-                    let Err(error) = added else {
-                        panic!("{name} is added");
-                    };
-                    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}");
-                    assert_eq!(error.to_string(), "no object may have these forms");
+                    assert_eq!(added.unwrap(), Addition::CannotHave, "{name}");
                     assert!(tree(dir.path()) == before, "{name}");
                 }
                 assert_eq!(body_number(&store, &key("/")).await, number, "{name}");
@@ -3788,8 +3789,7 @@ mod tests {
             let added = store
                 .add_form(&key("/"), number, form, *NOW, |_| true)
                 .await;
-            let error = added.expect_err(&name);
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}");
+            assert_eq!(added.unwrap(), Addition::CannotHave, "{name}");
             assert!(left.lock().unwrap().is_empty(), "{name}");
             assert_eq!(files_in(&store.files.tmp), BTreeSet::new(), "{name}");
             check_forms(&store, &key("/"), &[Coding::Gzip]).await;
