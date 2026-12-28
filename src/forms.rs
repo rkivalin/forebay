@@ -785,13 +785,16 @@ mod tests {
     use flate2::{Compress, Compression, FlushCompress, GzBuilder};
     use hyper::{
         HeaderMap, StatusCode,
-        header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, ETAG, HeaderName, HeaderValue},
+        header::{
+            ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, ETAG, HeaderName,
+            HeaderValue,
+        },
     };
     use tempfile::TempDir;
     use tokio::{runtime::Handle, sync::oneshot, task::yield_now, time::timeout};
     use tracing::subscriber::{self, DefaultGuard};
 
-    use crate::policy::Times;
+    use crate::{fetch::Answering, policy::Times};
 
     use super::*;
 
@@ -2045,6 +2048,48 @@ mod tests {
             let object = read(&store, &key("/")).await;
             assert_eq!(object.forms().len(), 3);
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_no_form_answers_has_its_object_go_first() {
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        for path in ["/first", "/css"] {
+            put(&store, &key(path), head(), text(1000, 0)).await;
+        }
+        put_coded(&store, &key("/gz"), Coding::Gzip, &gzip(&text(1000, 0))).await;
+        let forms = start(&store, Vec::new());
+        let queue = forms.queue();
+        add(&queue, &store, &key("/first")).await;
+        let release = queue.hold_job().await;
+        add(&queue, &store, &key("/css")).await;
+        let mut accepts_gzip = HeaderMap::new();
+        accepts_gzip.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        for (request, waiting) in [
+            (accepts_gzip, &["/css"][..]),
+            (HeaderMap::new(), &["/gz", "/css"]),
+            (HeaderMap::new(), &["/gz", "/css"]),
+        ] {
+            let object = read(&store, &key("/gz")).await;
+            let answering = Answering::of(object, &key("/gz"), &request, &queue);
+            assert_eq!(answering.is_some(), waiting == ["/css"]);
+            let waiting: Vec<_> = waiting.iter().map(|path| key(path)).collect();
+            assert_eq!(queue.waiting(), waiting);
+        }
+        drop(release);
+        // The gzip body and its end, and then the job asks for the next body.
+        let release = queue.hold_job_after(2).await;
+        let object = read(&store, &key("/gz")).await;
+        assert_eq!(codings(&object), [Coding::Gzip, Coding::Identity]);
+        let object = read(&store, &key("/css")).await;
+        assert_eq!(codings(&object), [Coding::Identity]);
+        assert_eq!(
+            queue.waiting(),
+            [key("/gz")],
+            "it waits for its Brotli form"
+        );
+        drop(release);
+        in_time(queue.is_done()).await;
     }
 
     #[tokio::test]

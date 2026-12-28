@@ -342,6 +342,10 @@ mod tests {
     use flate2::{Compression, write::GzEncoder};
     use hyper::{HeaderMap, StatusCode, header};
     use tempfile::TempDir;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpSocket,
+    };
 
     use crate::policy::{Key, Times};
 
@@ -349,18 +353,34 @@ mod tests {
 
     /// Starts a forebay on this directory, at this time.
     async fn start_in(dir: &TempDir, now: SystemTime) -> Server {
+        start_for(dir, now, "192.0.2.10:8080").await
+    }
+
+    async fn start_for(dir: &TempDir, now: SystemTime, upstream: &str) -> Server {
         let config = format!(
             "listen = \"127.0.0.1:0\"\n\
              cache = {{ dir = {:?}, size = \"20MB\" }}\n\
-             route = [{{ upstream = \"192.0.2.10:8080\" }}]",
+             route = [{{ upstream = \"{upstream}\" }}]",
             dir.path()
         );
         let server = start(config.parse().unwrap(), None, Arc::new(move || now)).await;
         server.unwrap()
     }
 
-    /// Stores an HTML page whose body came with this coding.
-    async fn put(store: &Store, key: &Key, now: SystemTime, coding: Coding, body: &[u8]) {
+    /// The times of an object that is stale at `now`.
+    fn stale_at(now: SystemTime) -> Times {
+        Times {
+            born: now,
+            fresh: now,
+            while_revalidate: now,
+            if_error: now,
+            keep: now + Duration::from_secs(60),
+        }
+    }
+
+    /// Stores an HTML page, at the time when it is born, whose body came with
+    /// this coding.
+    async fn put(store: &Store, key: &Key, times: Times, coding: Coding, body: &[u8]) {
         let mut headers = HeaderMap::from_iter([(
             header::CONTENT_TYPE,
             header::HeaderValue::from_static("text/html"),
@@ -370,19 +390,24 @@ mod tests {
             headers.insert(header::CONTENT_ENCODING, name);
         }
         let head = Head {
-            times: Times {
-                born: now,
-                fresh: now,
-                while_revalidate: now,
-                if_error: now,
-                keep: now + Duration::from_secs(60),
-            },
+            times,
             status: StatusCode::OK,
             headers,
         };
         let mut writer = store.write(key, head, coding).await.unwrap();
         writer.write(body.to_vec().into()).await.unwrap();
-        writer.end(now, || 0).await.unwrap();
+        writer.end(times.born, || 0).await.unwrap();
+    }
+
+    fn gzip(body: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(body).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    async fn codings(server: &Server, key: &Key) -> Vec<Coding> {
+        let object = server.store.read(key).await.unwrap().unwrap();
+        object.forms().iter().map(|form| form.coding).collect()
     }
 
     #[tokio::test]
@@ -391,18 +416,63 @@ mod tests {
         let now = SystemTime::now();
         let key = Key::new("www.example.com", "/");
         let server = start_in(&dir, now).await;
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(&[b'a'; 1000]).unwrap();
-        let gzip = encoder.finish().unwrap();
-        put(&server.store, &key, now, Coding::Gzip, &gzip).await;
+        let body = gzip(&[b'a'; 1000]);
+        put(&server.store, &key, stale_at(now), Coding::Gzip, &body).await;
         server.shutdown().await;
 
         let server = start_in(&dir, now).await;
         server.forms_are_made().await;
-        let object = server.store.read(&key).await.unwrap().unwrap();
-        let codings: Vec<_> = object.forms().iter().map(|form| form.coding).collect();
-        assert_eq!(codings, [Coding::Gzip, Coding::Identity, Coding::Brotli]);
+        let all = [Coding::Gzip, Coding::Identity, Coding::Brotli];
+        assert_eq!(codings(&server, &key).await, all);
         server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_request_that_no_form_answers_has_the_object_queued() {
+        // It keeps its port and refuses every connection.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let upstream = socket.local_addr().unwrap().to_string();
+        let now = SystemTime::now();
+        let later = now + Duration::from_secs(30);
+        let fresh = Times {
+            fresh: later,
+            ..stale_at(now)
+        };
+        let if_error = Times {
+            if_error: later,
+            ..stale_at(now)
+        };
+        for (times, name) in [
+            (fresh, "one that is passed"),
+            (if_error, "one that has waited for a fetch"),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let server = start_for(&dir, now, &upstream).await;
+            let key = Key::new("www.example.com", "/");
+            // Nothing queues it, as if the job had failed.
+            put(
+                &server.store,
+                &key,
+                times,
+                Coding::Gzip,
+                &gzip(&[b'a'; 1000]),
+            )
+            .await;
+            server.forms_are_made().await;
+            assert_eq!(codings(&server, &key).await, [Coding::Gzip], "{name}");
+
+            let mut client = TcpStream::connect(server.address()).await.unwrap();
+            let request = "GET / HTTP/1.1\r\nHost: www.example.com\r\nConnection: close\r\n\r\n";
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 502 "), "{name}: {response}");
+            server.forms_are_made().await;
+            let all = [Coding::Gzip, Coding::Identity, Coding::Brotli];
+            assert_eq!(codings(&server, &key).await, all, "{name}");
+            server.shutdown().await;
+        }
     }
 
     #[tokio::test]
@@ -412,7 +482,8 @@ mod tests {
         let server = start_in(&dir, now).await;
         let queue = server.forms.queue();
         let key = Key::new("www.example.com", "/");
-        put(&server.store, &key, now, Coding::Identity, &[b'a'; 1000]).await;
+        let body = [b'a'; 1000];
+        put(&server.store, &key, stale_at(now), Coding::Identity, &body).await;
         let object = server.store.read(&key).await.unwrap().unwrap();
         let add = || queue.add(&key, &object);
         add();
