@@ -5204,6 +5204,34 @@ mod tests {
         check_objects(&store, &[]);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn an_object_that_displaces_others_removes_no_file_that_gets_its_name_later() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let ids: Vec<_> = (0..MAX_VARIANTS)
+            .map(|value| by_cookie("/", &value.to_string()))
+            .collect();
+        for id in &ids {
+            put(&store, id, head(), &[b"old"]).await;
+        }
+        let without_names = key("/");
+        let write = |id| store.write(id, head(), Coding::Identity);
+        let displacing = write(&without_names).await.unwrap().file;
+        // The file of this one is removed after those of all the others.
+        let last = ids.last().unwrap();
+        let again = write(last).await.unwrap().file;
+        let writer = Waiter::default();
+        thread::scope(|scope| {
+            let write_again = || {
+                scope.spawn(|| writer.run(|| again.finish(*NOW, || 0).unwrap()));
+                writer.sleeps();
+                0
+            };
+            displacing.finish(*NOW, write_again).unwrap();
+        });
+        check_objects(&store, slice::from_ref(last));
+    }
+
     /// Opens a store with room for so many of `SMALL`, and puts all of them
     /// into it without making room.
     fn open_with_all(dir: &TempDir, room: u64) -> Store {
