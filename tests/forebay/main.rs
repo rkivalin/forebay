@@ -8,6 +8,7 @@ mod conditions;
 mod connections;
 mod eviction;
 mod fetch;
+mod forms;
 mod hit;
 mod host;
 mod lifetime;

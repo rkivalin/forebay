@@ -30,7 +30,8 @@ from them, it says so, and the design holds.
   holds everything else, and the type of the clock.
 - `src/config.rs` reads the configuration file.
 - `src/server.rs` has the listener, on an address or on a socket that systemd
-  hands over, the connections of clients and the shutdown. It checks a
+  hands over, the connections of clients and the shutdown. It starts the job
+  of `forms` with what the store found, and stops it. It checks a
   configuration, and reads that of a forebay that runs again. A test starts
   forebay with its `start`.
 - `src/route.rs` finds the route of a request, and that of the key of an
@@ -48,8 +49,8 @@ from them, it says so, and the design holds.
   its lock, the format of the object files, each of which holds the forms of
   an object, the one who writes an object, from a response or with the forms
   of another, the one who writes a form and its addition to an object, those
-  who read a form or a part of it, what a start finds and removes, and the
-  eviction.
+  who read a form or a part of it, what a start finds, removes and gives to
+  be queued, and the eviction.
 - `src/index.rs` keeps in memory what is stored: the size of each object,
   its times, its `eviction_order`, when it was last used, when a fetch for
   it last failed and the numbers of its file and of its body, which tell
@@ -60,8 +61,12 @@ from them, it says so, and the design holds.
 - `src/fetch.rs` sends the requests to the upstreams, and has the fetch: one
   at a time for a key, which revalidates the object that is there, stores
   what comes or refreshes the object, and tells all who wait. It says whether
-  the fetch for a key has a file to read. It has the purge too, which removes
-  an object and cuts off the fetch for its key.
+  the fetch for a key has a file to read. It gives `forms` the keys of what it
+  stored. It has the purge too, which removes an object and cuts off the fetch
+  for its key.
+- `src/forms.rs` makes the forms that the origin did not send: the queue of the
+  keys, the job that takes one at a time, and the thread of the lowest
+  priority, which compresses and does nothing else.
 - `src/handler.rs` answers one request: from an object, fresh or stale, from
   a fetch, with a pass or with a refusal, gives the part of a body that it asks
   for, adds `Cache-Status` and logs it. It has a purge carried out for one who
@@ -144,7 +149,7 @@ Conventional commits: `type(scope): summary`, e.g.
 - `type` is one of `feat`, `fix`, `docs`, `refactor`, `perf`, `test`,
   `build`, `ci`, `chore`.
 - `scope` is the module touched: `config`, `server`, `route`, `policy`,
-  `store`, `index`, `upstream`, `fetch`, `handler`, `token`. Reuse the
+  `store`, `index`, `upstream`, `fetch`, `forms`, `handler`, `token`. Reuse the
   scopes already in `git log`, and leave the scope out when a change spans
   several.
 - The summary is imperative, starts in lower case, has no final period and

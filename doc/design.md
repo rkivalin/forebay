@@ -731,9 +731,11 @@ upstream. It logs a line when an address goes down and one when it is back.
 
 On SIGTERM forebay stops listening, lets the requests in progress finish
 and leaves. The job that makes a form is abandoned at once and does not
-delay the stop, and the next start finds again what was queued (§8). A
-fetch that is cut leaves a file under `tmp/` for the next start to remove,
-and the job one or two.
+delay the stop, and the next start finds again what was queued (§8). Only
+where the job has written the whole file does a stop wait for its sync, as
+it does for a fetch that ends: the file has its name before another forebay
+takes the directory. A fetch that is cut leaves a file under `tmp/` for the
+next start to remove, and the job one or two.
 
 A forebay that listens on an address of its own takes no connection from
 then until the next one has read the directory (§8). That is as long as

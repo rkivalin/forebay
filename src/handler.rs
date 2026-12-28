@@ -27,6 +27,7 @@ use crate::{
         Answer, Destination, Fetched, Fetcher, NoResponse, NotStored, Timeouts, UpstreamBody,
         add_date, ask_for_no_encoding, has_unknown_coding,
     },
+    forms::Queue,
     policy::{
         self, Key, ObjectDecision, ObjectState, Part, PartDecision, PassReason, RequestDecision,
         RouteTimes, StaleReason,
@@ -168,10 +169,17 @@ pub struct Handler {
 }
 
 impl Handler {
-    pub fn new(routes: Vec<Route>, purge_token: Option<Token>, store: Store, clock: Clock) -> Self {
+    /// `forms` gets the keys of the objects that need a form more.
+    pub fn new(
+        routes: Vec<Route>,
+        purge_token: Option<Token>,
+        store: Store,
+        clock: Clock,
+        forms: Queue,
+    ) -> Self {
         Self {
             rules: RwLock::new(Rules::new(routes, purge_token, &[])),
-            fetcher: Fetcher::new(store.clone(), clock.clone()),
+            fetcher: Fetcher::new(store.clone(), clock.clone(), forms),
             store,
             clock,
         }

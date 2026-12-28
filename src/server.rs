@@ -28,6 +28,7 @@ use tokio::{
 use crate::{
     Clock,
     config::{Cache, Config},
+    forms::{self, Forms},
     handler::Handler,
     route,
     store::Store,
@@ -106,6 +107,7 @@ pub struct Server {
     address: SocketAddr,
     handler: Arc<Handler>,
     store: Store,
+    forms: Forms,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
@@ -129,18 +131,20 @@ pub async fn start(
     let open = move || {
         let order =
             |key: &str| route::find_of_key(&routes, key).map(|at| routes[at].eviction_order);
-        Store::open(&cache.dir, cache.size, now, order, |_, _| false)
+        Store::open(&cache.dir, cache.size, now, order, forms::is_needed)
     };
-    let (store, _) = spawn_blocking(open)
+    let (store, without_form) = spawn_blocking(open)
         .await
         .unwrap_or_else(|error| Err(io::Error::other(error)))?;
     let (listener, first) = place.listen().await?;
     let address = listener.local_addr()?;
+    let forms = Forms::start(store.clone(), clock.clone(), without_form);
     let handler = Arc::new(Handler::new(
         config.routes,
         purge_token,
         store.clone(),
         clock,
+        forms.queue(),
     ));
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(serve(listener, first, handler.clone(), stopped));
@@ -149,6 +153,7 @@ pub async fn start(
         address,
         handler,
         store,
+        forms,
         stop,
         task,
     })
@@ -269,13 +274,21 @@ impl Server {
         self.handler.running_fetches()
     }
 
+    /// Returns when no object waits for a form that forebay makes, and none gets
+    /// one. An object waits for it before the fetch that brings it is over.
+    pub async fn forms_are_made(&self) {
+        self.forms.queue().is_done().await;
+    }
+
     /// Stops listening, and returns when the requests in progress have
     /// finished and another forebay can start on the directory. An object whose
     /// body has ended is stored by then. A removal of objects that makes room
     /// is over too, which [`running_fetches`](Self::running_fetches) does not
     /// show. It waits for no other fetch, and one that still runs stores
-    /// nothing any more.
+    /// nothing any more. A form that is made is abandoned at once, unless its
+    /// object is just stored with it.
     pub async fn shutdown(self) {
+        self.forms.stop();
         let _ = self.stop.send(());
         let _ = self.task.await;
         self.store.close().await;
@@ -322,7 +335,63 @@ fn serve_connection(stream: TcpStream, handler: Arc<Handler>, connections: &Grac
 
 #[cfg(test)]
 mod tests {
+    use std::{future::ready, pin::pin, time::SystemTime};
+
+    use hyper::{HeaderMap, StatusCode, header};
+    use tempfile::TempDir;
+
+    use crate::{
+        policy::{Coding, Form, Key, Times},
+        store::Head,
+    };
+
     use super::*;
+
+    #[tokio::test]
+    async fn a_shutdown_stops_the_job_of_the_forms_before_it_waits() {
+        let dir = TempDir::new().unwrap();
+        let config = format!(
+            "listen = \"127.0.0.1:0\"\n\
+             cache = {{ dir = {:?}, size = \"20MB\" }}\n\
+             route = [{{ upstream = \"192.0.2.10:8080\" }}]",
+            dir.path()
+        );
+        let now = SystemTime::now();
+        let server = start(config.parse().unwrap(), None, Arc::new(move || now)).await;
+        let server = server.unwrap();
+        let queue = server.forms.queue();
+        let head = Head {
+            times: Times {
+                born: now,
+                fresh: now,
+                while_revalidate: now,
+                if_error: now,
+                keep: now,
+            },
+            status: StatusCode::OK,
+            headers: HeaderMap::from_iter([(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("text/html"),
+            )]),
+        };
+        let form = Form {
+            coding: Coding::Identity,
+            length: Some(1000),
+        };
+        let add = || queue.add(&Key::new("www.example.com", "/"), &head, &[form]);
+        add();
+        assert_eq!(queue.waiting().len(), 1);
+
+        let mut shutdown = pin!(server.shutdown());
+        tokio::select! {
+            biased;
+            () = &mut shutdown => panic!("it waits for the listener"),
+            () = ready(()) => {}
+        }
+        add();
+        assert_eq!(queue.waiting(), [], "the job goes on");
+        shutdown.await;
+    }
 
     #[test]
     fn a_process_has_a_socket_when_both_variables_say_so() {

@@ -31,6 +31,7 @@ use tokio::{
 
 use crate::{
     Clock,
+    forms::Queue,
     policy::{
         self, CONNECTION_HEADERS, FetchDecision, Key, NotStoredReason, ObjectState, Revalidated,
         RouteTimes, Times,
@@ -221,11 +222,13 @@ pub struct Fetcher {
     /// The length of the largest body that is stored.
     largest_body: u64,
     clock: Clock,
+    forms: Queue,
     running: Arc<Running>,
 }
 
 impl Fetcher {
-    pub fn new(store: Store, clock: Clock) -> Self {
+    /// `forms` gets the keys of the objects that need a form more.
+    pub fn new(store: Store, clock: Clock, forms: Queue) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
         connector.set_nodelay(true);
@@ -241,6 +244,7 @@ impl Fetcher {
             largest_body: policy::largest_body(store.size()),
             store,
             clock,
+            forms,
             running: Arc::default(),
         }
     }
@@ -520,13 +524,20 @@ impl Fetcher {
     }
 
     /// Ends the body of an object, and puts the object into the store unless
-    /// the fetch is cut off.
+    /// the fetch is cut off. It waits for the form that it needs then.
     async fn end(&self, place: &Place, writer: Writer) {
         let ended = match place.link.change().await {
             Some(_change) => {
                 let link = place.link.clone();
                 let order = move || link.eviction_order.load(Ordering::Relaxed);
-                writer.end((self.clock)(), order).await
+                let object = writer.source().reader();
+                let ended = writer.end((self.clock)(), order).await;
+                if ended.is_ok() {
+                    // Those of this file. The object before may have got one
+                    // more while a 304 was waited for.
+                    self.forms.add(&place.key, object.head(), &object.forms());
+                }
+                ended
             }
             None => writer.end_without_storing(),
         };
@@ -1380,7 +1391,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
         let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
-        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
+        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
         let key = Key::new("www.example.com", "/");
         let writer = store.write(&key, head(over_at(now))).await.unwrap();
         let object = writer.source();
@@ -1477,7 +1488,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
         let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
-        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
+        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
         let key = Key::new("www.example.com", "/");
         let times = over_at(now);
         put(&store, &key, times, "old").await;
@@ -1558,13 +1569,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
         let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
-        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
+        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
         let key = Key::new("www.example.com", "/");
-        let html = Head {
-            headers: header_map(&[("content-type", "text/html")]),
-            ..head(over_at(now))
-        };
-        let mut writer = store.write(&key, html).await.unwrap();
+        let writer = store.write(&key, head_of("text/html", now)).await;
+        let mut writer = writer.unwrap();
         writer.write("body".into()).await.unwrap();
         writer.end(now, || 0).await.unwrap();
         add_brotli(&store, &key, now).await;
@@ -1586,6 +1594,102 @@ mod tests {
         assert_eq!(refreshed.head().times, times);
         assert_eq!(refreshed.body_number(), body);
         [object.reader(), refreshed]
+    }
+
+    /// A body that is just large enough to be compressed.
+    const LARGE: &[u8] = &[b'a'; 1000];
+
+    /// The head of a page of this type.
+    fn head_of(content_type: &'static str, now: SystemTime) -> Head {
+        Head {
+            headers: header_map(&[("content-type", content_type)]),
+            ..head(over_at(now))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_is_queued_once_it_is_stored_where_it_needs_a_form() {
+        for (content_type, body, is_cut, is_closed, is_queued) in [
+            ("text/html", LARGE, false, false, true),
+            ("text/html", &LARGE[1..], false, false, false),
+            ("image/png", LARGE, false, false, false),
+            ("text/html", LARGE, true, false, false),
+            ("text/html", LARGE, false, true, false),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let now = SystemTime::now();
+            let (store, _) =
+                Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
+            let forms = Queue::default();
+            let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), forms.clone());
+            let key = Key::new("www.example.com", "/");
+            let link = Arc::new(Link::default());
+            let place = running_with(&fetcher, &key, link.clone(), 0);
+            let writer = store.write(&key, head_of(content_type, now)).await;
+            let mut writer = writer.unwrap();
+            writer.write(Bytes::from_static(body)).await.unwrap();
+            assert_eq!(forms.waiting(), [], "it is not stored yet");
+            if is_cut {
+                link.cut();
+            }
+            if is_closed {
+                store.close().await;
+            }
+            fetcher.end(&place, writer).await;
+            let expected = if is_queued { vec![key] } else { Vec::new() };
+            let length = body.len();
+            assert_eq!(forms.waiting(), expected, "{content_type}, {length} bytes");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_304_queues_the_object_where_the_file_that_it_wrote_needs_a_form() {
+        // Whether the object has the Brotli form when the fetch opens it, and
+        // whether it gets it while the fetch waits for the 304.
+        for (is_there, comes, header, is_queued) in [
+            (false, false, ("etag", "\"b\""), true),
+            (false, true, ("etag", "\"b\""), true),
+            (true, false, ("etag", "\"b\""), false),
+            (false, false, ("cache-control", "no-transform"), false),
+            (true, false, ("cache-control", "no-transform"), false),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let now = SystemTime::now();
+            let (store, _) =
+                Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
+            let forms = Queue::default();
+            let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), forms.clone());
+            let key = Key::new("www.example.com", "/");
+            let writer = store.write(&key, head_of("text/html", now)).await;
+            let mut writer = writer.unwrap();
+            writer.write(Bytes::from_static(LARGE)).await.unwrap();
+            writer.end(now, || 0).await.unwrap();
+            if is_there {
+                add_brotli(&store, &key, now).await;
+            }
+            let object = store.read(&key).await.unwrap().unwrap();
+            if comes {
+                add_brotli(&store, &key, now).await;
+            }
+            let place = running_with(&fetcher, &key, Arc::default(), 0);
+            let (outcome, _told) = watch::channel(None);
+            let (own, _) = oneshot::channel();
+            let waiters = Waiters { outcome, own };
+            let from = Authority::from_static("192.0.2.10:8080");
+            let headers = header_map(&[header]);
+            let refresh = fetcher.refresh(place, object, over_at(now), &headers, from, waiters);
+            refresh.await;
+            let name = format!("{header:?}, there: {is_there}, comes: {comes}");
+            let object = store.read(&key).await.unwrap().unwrap();
+            let is_compressed = header.0 == "etag";
+            assert_eq!(
+                object.forms().len() == 2,
+                is_there && is_compressed,
+                "{name}"
+            );
+            let expected = if is_queued { vec![key] } else { Vec::new() };
+            assert_eq!(forms.waiting(), expected, "{name}");
+        }
     }
 
     #[tokio::test]
@@ -1616,7 +1720,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
         let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
-        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
+        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
         let key = Key::new("www.example.com", "/");
         let times = over_at(now);
         // Its head has no length.
@@ -1698,7 +1802,7 @@ mod tests {
                 now
             }
         };
-        let fetcher = Fetcher::new(store, Arc::new(clock));
+        let fetcher = Fetcher::new(store, Arc::new(clock), Queue::default());
         let key = Key::new("www.example.com", "/");
         let _place = running_with(&fetcher, &key, link, 1);
         let joined = fetcher.join(&key, None, &Request::new(()), &to_with(-1));
@@ -1718,7 +1822,7 @@ mod tests {
             let now = SystemTime::now();
             let (store, _) =
                 Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
-            let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
+            let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
             let key = Key::new("www.example.com", "/");
             let writer = store.write(&key, head(over_at(now))).await.unwrap();
             let link = Arc::new(Link::default());
@@ -1745,7 +1849,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
         let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
-        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
+        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
         let key = Key::new("www.example.com", "/");
         let to = to_with(0);
         let join = |object| fetcher.join(&key, object, &Request::new(()), &to);

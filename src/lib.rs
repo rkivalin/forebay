@@ -4,6 +4,7 @@ use std::{sync::Arc, time::SystemTime};
 
 pub mod config;
 mod fetch;
+mod forms;
 mod handler;
 pub mod index;
 pub mod policy;
