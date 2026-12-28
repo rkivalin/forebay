@@ -581,6 +581,20 @@ async fn a_response_that_is_not_stored_removes_the_variant_that_was_asked_about_
     }
 }
 
+/// Sends a body of 3 MB, while a tenth of the size of the cache is 2 MB, and has
+/// the client that waits get all of it.
+async fn grow_too_large(mut parts: BodySender, waiting: Waiting) {
+    let sent = async {
+        for _ in 0..3 {
+            parts.send_data(vec![b'a'; 1_000_000].into()).await.unwrap();
+        }
+        drop(parts);
+    };
+    let received = async { body(waiting.await.unwrap()).await.unwrap().len() };
+    let ((), length) = tokio::join!(sent, received);
+    assert_eq!(length, 3_000_000);
+}
+
 #[tokio::test]
 async fn a_body_that_grows_too_large_removes_the_variant_that_was_asked_about_alone() {
     let mut origin = Origin::start().await;
@@ -588,27 +602,36 @@ async fn a_body_that_grows_too_large_removes_the_variant_that_was_asked_about_al
     let forebay = start_with(&mut origin, &lines, &[A, B]).await;
     forebay.clock.advance(60);
     let mut waiting = send_all(&forebay, [asks(&[A]), asks(&[A])]).await;
-    let mut parts = answer_in_parts(next_fetch(&mut origin, A).await, &lines);
-    // A tenth of the size of the cache is 2 MB.
-    let sent = async {
-        for _ in 0..3 {
-            parts.send_data(vec![b'a'; 1_000_000].into()).await.unwrap();
-        }
-        drop(parts);
-    };
-    let mut first = waiting.remove(0);
-    let received = async {
-        let response = (&mut first).await.unwrap();
-        body(response).await.unwrap().len()
-    };
-    let ((), length) = tokio::join!(sent, received);
-    assert_eq!(length, 3_000_000);
+    let parts = answer_in_parts(next_fetch(&mut origin, A).await, &lines);
+    grow_too_large(parts, waiting.remove(0)).await;
     let joined = waiting.remove(0).await.unwrap();
     assert_eq!(body(joined).await.unwrap().len(), 3_000_000);
     forebay.no_fetch_runs().await;
     assert_eq!(count(&forebay), 1);
     fetch_stale(&forebay, &mut origin, B).await;
     fetch_absent(&forebay, &mut origin, A).await;
+}
+
+#[tokio::test]
+async fn a_variant_that_grows_too_large_removes_the_object_without_names_that_was_asked_about() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let old = [FRESH, ("etag", "\"a\"")];
+    fetch(&forebay, &mut origin, &[], &old, FIRST, "old").await;
+    forebay.clock.advance(60);
+    let waiting = wait(&forebay, &[A]).await;
+    let revalidation = next_fetch(&mut origin, A).await;
+    assert!(is_conditional(&revalidation));
+    let parts = answer_in_parts(revalidation, &[FRESH, BY_ORIGIN]);
+    grow_too_large(parts, waiting).await;
+    forebay.no_fetch_runs().await;
+    assert_eq!(count(&forebay), 0, "the old object is still there");
+
+    let waiting = wait(&forebay, &[A]).await;
+    let new = next_fetch(&mut origin, A).await;
+    assert!(!is_conditional(&new), "it asks about the old object");
+    new.answer(response(200, &[FRESH, BY_ORIGIN], "new"));
+    check(waiting.await.unwrap(), FIRST, "new").await;
 }
 
 #[tokio::test]
@@ -935,6 +958,41 @@ async fn an_object_by_another_list_than_a_head_gives_counts_as_absent_for_a_fetc
     check(joined, member, "a").await;
     check_hit(&forebay, &[A], HIT, "a").await;
     assert_eq!(count(&forebay), 1);
+}
+
+#[tokio::test]
+async fn who_has_no_form_of_a_variant_says_what_an_absent_object_does_by_the_list_of_a_head() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let old = [
+        // It never has another form.
+        (
+            "cache-control",
+            "max-age=60, stale-if-error=300, no-transform",
+        ),
+        BY_ORIGIN,
+        ("content-encoding", "gzip"),
+    ];
+    fetch(&forebay, &mut origin, &[A, GZIP], &old, FIRST, "old").await;
+    forebay.clock.advance(60);
+    let mut client = Client::connect(forebay.address()).await;
+    let down = response(503, &[], "down");
+    let failed = exchange(&mut client, &mut origin, asks(&[A, GZIP]), down).await;
+    let member = "forebay; fwd=stale; fwd-status=503; ttl=0; detail=stale-if-error";
+    check(failed, member, "old").await;
+    forebay.no_fetch_runs().await;
+
+    // The failure holds back no fetch for one that no form answers.
+    let waiting = wait(&forebay, &[A]).await;
+    let mut parts = answer_in_parts(next_fetch(&mut origin, A).await, &[FRESH]);
+    let first = waiting.await.unwrap();
+    // The head has no names, and there is no object without names.
+    let joined = send(&forebay, asks(&[A])).await;
+    parts.send_data("new".into()).await.unwrap();
+    drop(parts);
+    check(first, STORED, "new").await;
+    check(joined, &format!("{FIRST}; collapsed"), "new").await;
+    origin.got_nothing();
 }
 
 #[tokio::test]
