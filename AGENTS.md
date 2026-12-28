@@ -68,9 +68,10 @@ from them, it says so, and the design holds.
   keys, the job that takes one at a time, and the thread of the lowest
   priority, which compresses and does nothing else.
 - `src/handler.rs` answers one request: from an object, fresh or stale, from
-  a fetch, with a pass or with a refusal, gives the part of a body that it asks
-  for, adds `Cache-Status` and logs it. It has a purge carried out for one who
-  has the token. It holds the routes and the token, which a reload replaces.
+  a fetch, with a pass or with a refusal, sends the form of an object that
+  `policy` decides, or the part of a body that the request asks for, adds
+  `Cache-Status` and logs it. It has a purge carried out for one who has the
+  token. It holds the routes and the token, which a reload replaces.
 - `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is
   the origin that a test scripts, `client.rs` one connection of a client,
   and `main.rs` starts forebay between the two, with a clock that the test

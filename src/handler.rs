@@ -206,6 +206,7 @@ impl Handler {
             path: request.uri().path().to_owned(),
             status: None,
             cache: None,
+            coding: None,
             bytes: 0,
             upstream: None,
         };
@@ -311,7 +312,7 @@ impl Handler {
                         let _ = self.fetcher.join(key, Some(object), &request, to);
                     }
                 }
-                return Ok((object_response(&request, reader, now), member));
+                return Ok((object_response(&request, reader, now, log), member));
             }
             log.cache = Some("miss");
             // An object that would be served and was not given counts as
@@ -404,7 +405,7 @@ impl Handler {
                 return self.pass_after_a_fetch(request, to, fwd, log).await;
             }
         };
-        Ok((object_response(&request, reader, now), member))
+        Ok((object_response(&request, reader, now, log), member))
     }
 
     /// Gives a reader of the object with this key and says what the object is,
@@ -664,6 +665,10 @@ struct LogLine {
     /// What the cache did: hit, stale, revalidated, miss, pass or purged.
     /// `None` when it had no part.
     cache: Option<&'static str>,
+    /// The content coding of the form of an object that was sent whole, or of
+    /// which a HEAD got the headers. `None` for the identity form and for any
+    /// other response.
+    coding: Option<&'static str>,
     bytes: usize,
     /// The address that gave the response that the request waited for. `None`
     /// when it waited for none, or none came.
@@ -678,6 +683,7 @@ impl Drop for LogLine {
             path = self.path,
             status = self.status,
             cache = self.cache,
+            coding = self.coding,
             bytes = self.bytes,
             time = ?self.start.elapsed(),
             upstream = self.upstream.as_ref().map(Authority::as_str),
@@ -879,20 +885,25 @@ fn upstream_response(
     }
 }
 
-/// The response that an object is at `now` to a request: the whole object or a
-/// part of it, or a 304 when the request has conditions that match it. hyper
-/// leaves the body out for a HEAD.
+/// The response that an object is at `now` to a request: the form that the
+/// request gets or a part of it, or a 304 when the request has conditions that
+/// match the object. hyper leaves the body out for a HEAD.
 fn object_response<B>(
     request: &Request<B>,
-    mut reader: Reader,
+    reader: Reader,
     now: SystemTime,
+    log: &mut LogLine,
 ) -> Response<Content> {
     let head = reader.head();
+    let forms = reader.forms();
+    let coding = policy::decide_form(request.headers(), &forms);
+    let is_made = forms.first().is_none_or(|sent| sent.coding != coding);
+    let mut headers = policy::form_headers(head.status, &head.headers, coding, is_made);
     let age = head.times.age(now).into();
     if policy::is_not_modified(request.headers(), head.status, &head.headers) {
         let mut response = Response::new(Content::Own(Full::default()));
         *response.status_mut() = StatusCode::NOT_MODIFIED;
-        *response.headers_mut() = policy::not_modified_headers(&head.headers);
+        *response.headers_mut() = policy::not_modified_headers(&headers);
         response.headers_mut().insert(header::AGE, age);
         return response;
     }
@@ -900,18 +911,16 @@ fn object_response<B>(
     if let PartDecision::Outside { length } = decision {
         return outside_response(length, now);
     }
-    let mut response = Response::new(());
-    *response.status_mut() = head.status;
-    *response.headers_mut() = head.headers.clone();
-    let headers = response.headers_mut();
     headers.insert(header::AGE, age);
-    headers.remove(header::ACCEPT_RANGES);
-    if head.status == StatusCode::OK {
-        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    }
-    if let Some(length) = reader.body_length() {
+    let form = forms.iter().find(|form| form.coding == coding);
+    if let Some(length) = form.and_then(|form| form.length) {
         headers.insert(header::CONTENT_LENGTH, length.into());
     }
+    let mut response = Response::new(());
+    *response.status_mut() = head.status;
+    *response.headers_mut() = headers;
+    log.coding = coding.name();
+    let mut reader = reader.of_form(coding).expect("it is one of the forms");
     if let PartDecision::Part { part, length } = decision {
         set_part(&mut response, part, length);
         reader = reader.of_part(part);
@@ -993,4 +1002,89 @@ fn own_response((status, text): OwnResponse, now: SystemTime) -> Response<Conten
     );
     add_date(response.headers_mut(), now);
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use tempfile::TempDir;
+
+    use crate::{
+        policy::{Coding, Times},
+        store::{Addition, Head},
+    };
+
+    use super::*;
+
+    const NOW: SystemTime = UNIX_EPOCH;
+
+    /// The head of an object that forebay compresses, whose body has 9 bytes.
+    fn head() -> Head {
+        let kept = NOW + Duration::from_secs(60);
+        Head {
+            times: Times {
+                born: NOW,
+                fresh: kept,
+                while_revalidate: kept,
+                if_error: kept,
+                keep: kept,
+            },
+            status: StatusCode::OK,
+            headers: HeaderMap::from_iter([
+                (header::CONTENT_LENGTH, 9.into()),
+                (header::CONTENT_TYPE, HeaderValue::from_static("text/html")),
+                (header::ETAG, HeaderValue::from_static("\"a\"")),
+            ]),
+        }
+    }
+
+    fn log() -> LogLine {
+        LogLine {
+            start: Instant::now(),
+            method: Method::GET,
+            host: None,
+            path: "/".to_owned(),
+            status: None,
+            cache: None,
+            coding: None,
+            bytes: 0,
+            upstream: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_form_that_is_not_copied_yet_has_its_own_length() {
+        let dir = TempDir::new().unwrap();
+        let (store, _) = Store::open(dir.path(), u64::MAX, NOW, |_| None, |_, _| false).unwrap();
+        let key = Key::new("www.example.com", "/");
+        let mut writer = store.write(&key, head()).await.unwrap();
+        writer.write("some text".into()).await.unwrap();
+        writer.end(NOW, || 0).await.unwrap();
+        let object = store.read(&key).await.unwrap().unwrap();
+        let body = object.body_number().unwrap();
+        let mut form = store.write_form(Coding::Brotli).await.unwrap();
+        form.write("short".into()).await.unwrap();
+        let added = store.add_form(&key, body, form, NOW, |_| true).await;
+        assert_eq!(added.unwrap(), Addition::Added);
+
+        // As after a 304, before the first byte is copied.
+        let object = store.read(&key).await.unwrap().unwrap();
+        let bodies = object.of_every_form();
+        let writer = store.write_again(&key, head(), &bodies).await.unwrap();
+        for (accepted, coding, length, etag) in [
+            ("br", Some("br"), "5", "W/\"a\""),
+            ("gzip", None, "9", "\"a\""),
+        ] {
+            let request = Request::get("/").header(header::ACCEPT_ENCODING, accepted);
+            let request = request.body(()).unwrap();
+            let reader = writer.source().reader();
+            let response = object_response(&request, reader, NOW, &mut log());
+            let headers = response.headers();
+            let sent = headers.get(header::CONTENT_ENCODING);
+            assert_eq!(sent.map(|coding| coding.to_str().unwrap()), coding);
+            assert_eq!(headers[header::CONTENT_LENGTH], length, "{accepted}");
+            assert_eq!(headers[header::ETAG], etag, "{accepted}");
+        }
+    }
 }
