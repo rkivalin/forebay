@@ -1,6 +1,8 @@
+use std::fs;
+
 use hyper::{
     Response, StatusCode,
-    header::{CACHE_CONTROL, ETAG},
+    header::{ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, ETAG, HeaderValue},
 };
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -104,6 +106,44 @@ async fn an_object_that_was_hit_stays_when_others_make_room() {
         let uri = format!("/{number}");
         assert_eq!(is_hit(&forebay, &mut origin, &uri).await, expected, "{uri}");
     }
+}
+
+#[tokio::test]
+async fn an_object_counts_as_used_when_a_request_is_passed_that_no_form_of_it_answers() {
+    let mut origin = Origin::start().await;
+    let forebay = start(TempDir::new().unwrap(), TestClock::new(), "100kB", &origin).await;
+    // The body is no gzip, so forebay makes no identity form of it.
+    let mut in_gzip = lasting(&BODY);
+    let gzip = HeaderValue::from_static("gzip");
+    in_gzip.headers_mut().insert(CONTENT_ENCODING, gzip.clone());
+    let mut request = get("/0");
+    request.headers_mut().insert(ACCEPT_ENCODING, gzip);
+    let mut client = Client::connect(forebay.address()).await;
+    let response = exchange(&mut client, &mut origin, request, in_gzip).await;
+    client::body(response).await.unwrap();
+    forebay.no_fetch_runs().await;
+    for number in 1..9 {
+        store(&forebay, &mut origin, &format!("/{number}")).await;
+    }
+    forebay.clock.advance(1);
+    let passed = "forebay; fwd=vary-miss; fwd-status=200";
+    assert_eq!(status_of(&forebay, &mut origin, "/0").await, passed);
+    store(&forebay, &mut origin, "/9").await;
+    let Forebay { server, dir, .. } = forebay;
+    server.shutdown().await;
+    let objects = object_files(dir.path());
+    assert_eq!(objects.len(), 8);
+    let has = |key: &str| {
+        let is_in = |file| {
+            fs::read(file)
+                .unwrap()
+                .windows(key.len())
+                .any(|at| at == key.as_bytes())
+        };
+        objects.iter().any(is_in)
+    };
+    assert!(has("www.example.com/0"), "it was used last");
+    assert!(!has("www.example.com/1"));
 }
 
 #[tokio::test]

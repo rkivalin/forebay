@@ -251,6 +251,15 @@ pub fn decide_asked_codings(request: &HeaderMap) -> AskedCodings {
     }
 }
 
+/// The codings that the `Accept-Encoding` of a request accepts, whatever its
+/// `Range` is. For the headers of a fetch they are those that it asks for.
+pub fn accepted_codings(request: &HeaderMap) -> AskedCodings {
+    AskedCodings {
+        brotli: accepts(request, Coding::Brotli),
+        gzip: accepts(request, Coding::Gzip),
+    }
+}
+
 /// The body of an object in one content coding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Form {
@@ -2961,6 +2970,12 @@ mod tests {
         for &(lines, brotli, gzip) in ACCEPTED {
             let expected = AskedCodings { brotli, gzip };
             assert_eq!(decide_asked_codings(&headers(lines)), expected, "{lines:?}");
+            assert_eq!(accepted_codings(&headers(lines)), expected, "{lines:?}");
+            let ranged = headers(&[lines, &["range: bytes=0-4"]].concat());
+            assert_eq!(accepted_codings(&ranged), expected, "{lines:?}");
+            let sent = HeaderValue::from_static(expected.accept_encoding());
+            let sent = HeaderMap::from_iter([(header::ACCEPT_ENCODING, sent)]);
+            assert_eq!(accepted_codings(&sent), expected, "{lines:?}");
         }
         let cases: &[(&[&str], &str)] = &[
             (&[], "identity"),

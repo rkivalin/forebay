@@ -454,8 +454,8 @@ impl Fetcher {
             decision,
             from,
         } = answer;
-        if let FetchDecision::Stored { times, .. } = decision {
-            if let Some(writer) = self.write_head(key, times, &response).await {
+        if let FetchDecision::Stored { times, coding } = decision {
+            if let Some(writer) = self.write_head(key, times, coding, &response).await {
                 waiters.tell(Outcome::Stored {
                     object: writer.source(),
                     from: from.clone(),
@@ -569,11 +569,11 @@ impl Fetcher {
     }
 
     /// Stores an object again, with new times and with the headers of a 304 laid
-    /// over its own, unless the fetch is cut off. It has every form that it had,
-    /// or the first alone when it is one now that forebay does not compress. Its
-    /// head says how long the body is while that is still copied. When one of
-    /// its forms cannot be read, the object is removed. When it cannot be stored
-    /// for another reason, the store stays as it was.
+    /// over its own, unless the fetch is cut off. It keeps the forms that it may
+    /// have by these headers. Its head says how long the origin's form is while
+    /// that is still copied. When one of its forms cannot be read, the object is
+    /// removed. When it cannot be stored for another reason, the store stays as
+    /// it was.
     async fn refresh(
         &self,
         place: Place,
@@ -593,10 +593,7 @@ impl Fetcher {
             status: object.head().status,
             headers,
         };
-        let mut codings: Vec<_> = object.forms().iter().map(|form| form.coding).collect();
-        if !policy::compresses(head.status, &head.headers) {
-            codings.truncate(1);
-        }
+        let codings = policy::decide_kept_forms(head.status, &head.headers, &object.forms());
         let key = &place.key;
         let written = self.store.write_again(key, head, &object, &codings).await;
         let (mut writer, mut bodies) = match written {
@@ -632,12 +629,13 @@ impl Fetcher {
         self.end(&place, writer).await;
     }
 
-    /// Starts to store a response, or gives `None` when the store does not
-    /// take it.
+    /// Starts to store a response whose body has this coding, or gives `None`
+    /// when the store does not take it.
     async fn write_head(
         &self,
         key: &Key,
         times: Times,
+        coding: Coding,
         response: &Response<UpstreamBody>,
     ) -> Option<Writer> {
         let mut headers = response.headers().clone();
@@ -651,7 +649,7 @@ impl Fetcher {
             status: response.status(),
             headers,
         };
-        match self.store.write(key, head, Coding::Identity).await {
+        match self.store.write(key, head, coding).await {
             Ok(writer) => Some(writer),
             Err(error) => {
                 log_not_stored(key, &error);
@@ -824,6 +822,7 @@ impl Fetcher {
             );
         }
 
+        let codings = policy::accepted_codings(request.headers());
         let sent = (self.clock)();
         let (moved, last_move) = watch::channel(Instant::now());
         let request = request.map(|incoming| RequestBody { incoming, moved });
@@ -857,7 +856,7 @@ impl Fetcher {
         }
         let (status, headers) = (response.status(), response.headers());
         let asked = Asked {
-            codings: AskedCodings::default(),
+            codings,
             revalidated,
         };
         let decision = policy::decide_fetch(
@@ -1257,28 +1256,27 @@ impl HttpBody for UpstreamBody {
     }
 }
 
-/// The request that a fetch sends when `request` starts it.
+/// The request that a fetch sends when `request` starts it. It asks for the
+/// codings that this accepts.
 fn fetch_request<B>(request: &Request<B>) -> Request<()> {
     let mut fetch = Request::new(());
     *fetch.uri_mut() = request.uri().clone();
     *fetch.headers_mut() = request.headers().clone();
     let headers = fetch.headers_mut();
-    ask_for_no_encoding(headers);
+    ask_for(headers, policy::decide_asked_codings(headers));
     for name in &CONDITIONS {
         headers.remove(name);
     }
     fetch
 }
 
-/// Has a request without a body ask for the form that an object has, whatever
-/// it asked for before. The headers of its connection are removed.
-pub fn ask_for_no_encoding(headers: &mut HeaderMap) {
+/// Has a request without a body ask for these codings, whatever it asked for
+/// before. The headers of its connection are removed.
+pub fn ask_for(headers: &mut HeaderMap, codings: AskedCodings) {
     // First, as `Connection` may name what is added.
     remove_connection_headers(headers);
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("identity"),
-    );
+    let codings = HeaderValue::from_static(codings.accept_encoding());
+    headers.insert(header::ACCEPT_ENCODING, codings);
 }
 
 fn log_not_read(key: &Key, error: &io::Error) {

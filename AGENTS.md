@@ -64,8 +64,9 @@ from them, it says so, and the design holds.
 - `src/upstream.rs` has the addresses of the upstreams. It keeps which of them
   are down, and tries to connect to those until it can.
 - `src/fetch.rs` sends the requests to the upstreams, and has the fetch: one
-  at a time for a key, which revalidates the object that is there, stores
-  what comes or refreshes the object, and tells all who wait. What each of them
+  at a time for a key, which asks for the codings that the request accepts and
+  revalidates the object that is there, stores what comes, in the coding that it
+  came with, or refreshes the object, and tells all who wait. What each of them
   gets goes by whether a form of the object answers it. It says whether the
   fetch for a key has a file to read. It gives `forms` the keys of what it
   stored and of an object that has no form for a request. It has the purge too,

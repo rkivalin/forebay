@@ -23,17 +23,19 @@ use crate::{
     passed, route_to, send_all, start_for, store, whole,
 };
 
+/// An `Accept-Encoding` that no fetch sends.
+const MARK: HeaderValue = HeaderValue::from_static("gzip, deflate");
+
 /// A request for `/` whose `Accept-Encoding` tells it from that of a fetch.
 fn marked(method: Method) -> Request<Body> {
     let mut request = get("/");
     *request.method_mut() = method;
-    let gzip = HeaderValue::from_static("gzip");
-    request.headers_mut().insert(ACCEPT_ENCODING, gzip);
+    request.headers_mut().insert(ACCEPT_ENCODING, MARK);
     request
 }
 
 fn is_of_a_fetch(headers: &HeaderMap) -> bool {
-    headers[ACCEPT_ENCODING] == "identity"
+    headers[ACCEPT_ENCODING] != MARK
 }
 
 /// Starts forebay with an object for `/`, which is stale.
@@ -1032,15 +1034,15 @@ async fn a_head_gets_no_body_of_a_get_that_is_not_stored() {
 }
 
 #[tokio::test]
-async fn a_fetch_asks_for_the_whole_response_without_an_encoding() {
+async fn a_fetch_asks_for_the_whole_response_in_the_codings_of_its_request() {
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
-    for (method, connection) in [
-        (Method::GET, "close"),
-        // It finds the object of the first, which is stale.
-        (Method::HEAD, "close"),
+    for (method, connection, codings) in [
+        (Method::GET, "close", "br, gzip"),
+        // It finds the object of the first, which is stale, and has a `Range`.
+        (Method::HEAD, "close", "identity"),
         // It names a header that only the fetch has.
-        (Method::GET, "accept-encoding"),
+        (Method::GET, "accept-encoding", "identity"),
     ] {
         let mut client = Client::connect(forebay.address()).await;
         let mut request = Request::builder()
@@ -1088,7 +1090,7 @@ async fn a_fetch_asks_for_the_whole_response_without_an_encoding() {
                     ("cookie", "a=1"),
                     ("cache-control", "no-cache"),
                     ("x-forwarded-for", "192.0.2.1"),
-                    ("accept-encoding", "identity"),
+                    ("accept-encoding", codings),
                 ])
             );
             exchange.answer(fresh("some text"));

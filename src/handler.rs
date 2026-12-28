@@ -25,12 +25,12 @@ use crate::{
     config::{Route, UpstreamHost},
     fetch::{
         Answer, Answering, Destination, Fetched, Fetcher, NoResponse, NotStored, Timeouts,
-        UpstreamBody, add_date, ask_for_no_encoding, has_unknown_coding,
+        UpstreamBody, add_date, ask_for, has_unknown_coding,
     },
     forms::Queue,
     policy::{
-        self, Coding, Key, LookedUpPass, ObjectDecision, ObjectState, Part, PartDecision,
-        PassReason, RequestDecision, RouteTimes, StaleReason, UnansweredDecision,
+        self, AskedCodings, Coding, Key, LookedUpPass, ObjectDecision, ObjectState, Part,
+        PartDecision, PassReason, RequestDecision, RouteTimes, StaleReason, UnansweredDecision,
     },
     route,
     store::{Reader, Store},
@@ -491,7 +491,7 @@ impl Handler {
         let headers = request.headers_mut();
         match decision {
             LookedUpPass::AsItCame => {}
-            LookedUpPass::PartOfIdentity => ask_for_no_encoding(headers),
+            LookedUpPass::PartOfIdentity => ask_for(headers, AskedCodings::default()),
             LookedUpPass::Whole => {
                 headers.remove(header::RANGE);
                 headers.remove(header::IF_RANGE);

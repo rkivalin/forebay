@@ -4,6 +4,7 @@
 mod addresses;
 mod cache_status;
 mod client;
+mod codings;
 mod conditions;
 mod connections;
 mod eviction;
