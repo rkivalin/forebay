@@ -381,7 +381,7 @@ impl Handler {
                 detail,
                 from,
             }) => {
-                let decision = policy::decide_part(
+                let decision = policy::decide_part_of_not_stored(
                     request.method(),
                     request.headers(),
                     response.status(),

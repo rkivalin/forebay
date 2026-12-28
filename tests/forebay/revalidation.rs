@@ -162,6 +162,40 @@ async fn a_304_refreshes_the_object_for_everyone_and_after_a_restart() {
 }
 
 #[tokio::test]
+async fn an_object_keeps_its_tag_and_its_digests_when_the_304_has_others() {
+    for (own, other) in [("\"a\"", "W/\"a\""), ("W/\"a\"", "\"a\"")] {
+        let mut origin = Origin::start().await;
+        let forebay = start_for(origin.address()).await;
+        let lines = &[
+            ("cache-control", "max-age=60"),
+            ("etag", own),
+            ("content-md5", "YQ=="),
+        ];
+        let answer = response(StatusCode::OK, lines, "some text");
+        store(&forebay, &mut origin, answer).await;
+        forebay.clock.advance(60);
+        let mut waiting = send_all(&forebay, [get("/")]).await;
+        let exchange = origin.request().await;
+        assert_eq!(exchange.request.headers[IF_NONE_MATCH], own);
+        exchange.answer(not_modified(&[
+            ("etag", other),
+            ("content-md5", "Yg=="),
+            ("repr-digest", "sha-256=:Yg==:"),
+        ]));
+        let refreshed = waiting.remove(0).await.unwrap();
+        let expected = "forebay; fwd=stale; fwd-status=304; stored";
+        assert_eq!(cache_status(&refreshed), expected, "{own}");
+        for response in [refreshed, forebay.get_after_fetch("/").await] {
+            assert_eq!(response.headers()["etag"], own);
+            assert_eq!(response.headers()["content-md5"], "YQ==", "{own}");
+            assert!(!response.headers().contains_key("repr-digest"), "{own}");
+            assert_eq!(status_and_text(response).await.1, "some text");
+        }
+        origin.got_nothing();
+    }
+}
+
+#[tokio::test]
 async fn the_age_and_the_time_of_a_304_count_to_the_age_of_the_object() {
     let mut origin = Origin::start().await;
     let forebay = start_with_stale(&mut origin).await;
@@ -188,6 +222,7 @@ async fn a_304_that_does_not_refresh_the_object_removes_it_and_everyone_passes()
             ("cache-control", "private"),
         ],
         &[("etag", "\"b\"")],
+        &[("etag", "W/\"b\"")],
     ] {
         let mut origin = Origin::start().await;
         let forebay = start_with_stale(&mut origin).await;

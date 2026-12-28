@@ -2,7 +2,7 @@ use std::sync::LazyLock;
 
 use http_body_util::{BodyExt, Full};
 use hyper::{
-    HeaderMap, Method, Request, Response, StatusCode,
+    HeaderMap, Method, Request, Response, StatusCode, Uri,
     body::{Bytes, Incoming},
 };
 use tempfile::TempDir;
@@ -47,6 +47,13 @@ fn ranged(range: &str) -> Request<Body> {
     request
         .headers_mut()
         .insert("range", range.parse().unwrap());
+    request
+}
+
+/// The same from a client that accepts no coding.
+fn ranged_without_coding(range: &str) -> Request<Body> {
+    let mut request = ranged(range);
+    request.headers_mut().remove("accept-encoding");
     request
 }
 
@@ -323,7 +330,6 @@ async fn an_if_range_that_is_not_the_validator_of_the_object_gets_the_whole() {
     let etag = ("etag", "\"a\"");
     let max_age = ("cache-control", "max-age=60");
     let modified = ("last-modified", MODIFIED);
-    let png = ("content-type", "image/png");
     let html = ("content-type", "text/html");
     for (object, if_range, is_part) in [
         (&[max_age, etag][..], "\"a\"", true),
@@ -332,15 +338,11 @@ async fn an_if_range_that_is_not_the_validator_of_the_object_gets_the_whole() {
         (&[max_age, ("etag", "W/\"a\"")], "W/\"a\"", false),
         (&[max_age, ("etag", "W/\"a\"")], "\"a\"", false),
         (&[max_age], "\"a\"", false),
-        (&[max_age, png, modified, ("date", DATE)], MODIFIED, true),
-        (
-            &[max_age, png, modified, ("date", MODIFIED)],
-            MODIFIED,
-            false,
-        ),
-        (&[max_age, png, modified, ("date", DATE)], DATE, false),
-        // No date holds for one that forebay compresses, and a tag still does.
-        (&[max_age, html, modified, ("date", DATE)], MODIFIED, false),
+        (&[max_age, modified, ("date", DATE)], MODIFIED, true),
+        (&[max_age, modified, ("date", MODIFIED)], MODIFIED, false),
+        (&[max_age, modified, ("date", DATE)], DATE, false),
+        // One that forebay compresses is no other.
+        (&[max_age, html, modified, ("date", DATE)], MODIFIED, true),
         (&[max_age, html, etag], "\"a\"", true),
         (&[max_age, etag, ("date", DATE)], MODIFIED, false),
     ] {
@@ -352,7 +354,7 @@ async fn an_if_range_that_is_not_the_validator_of_the_object_gets_the_whole() {
             ("bytes=0-3", StatusCode::PARTIAL_CONTENT, "some"),
             ("bytes=9-", StatusCode::RANGE_NOT_SATISFIABLE, ""),
         ] {
-            let mut request = ranged(range);
+            let mut request = ranged_without_coding(range);
             let if_range = if_range.parse().unwrap();
             request.headers_mut().insert("if-range", if_range);
             let response = send(&forebay, request).await;
@@ -366,6 +368,53 @@ async fn an_if_range_that_is_not_the_validator_of_the_object_gets_the_whole() {
         }
         origin.got_nothing();
     }
+}
+
+#[tokio::test]
+async fn a_date_in_an_if_range_holds_only_for_a_client_that_accepts_no_coding() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let object = [
+        ("cache-control", "max-age=60"),
+        ("content-type", "image/png"),
+        ("date", DATE),
+        ("etag", "\"a\""),
+        ("last-modified", MODIFIED),
+    ];
+    let answer = response(StatusCode::OK, &object, whole("some text"));
+    store(&forebay, &mut origin, answer).await;
+    let not_stored = || response(StatusCode::OK, NOT_STORED, whole("some text"));
+    for (accepted, date_holds) in [
+        ("identity", true),
+        ("identity;q=1, *;q=0", true),
+        ("gzip;q=0", true),
+        ("gzip", false),
+        ("zstd", false),
+        ("*", false),
+    ] {
+        for (if_range, holds) in [("\"a\"", true), (MODIFIED, date_holds)] {
+            let request = |path| {
+                let mut request = ranged("bytes=0-3");
+                *request.uri_mut() = Uri::from_static(path);
+                let more = [("accept-encoding", accepted), ("if-range", if_range)];
+                request.headers_mut().extend(headers(&more));
+                request
+            };
+            let expected = if holds {
+                (StatusCode::PARTIAL_CONTENT, "some".to_owned())
+            } else {
+                (StatusCode::OK, "some text".to_owned())
+            };
+            let hit = send(&forebay, request("/")).await;
+            let about = format!("{accepted} {if_range}");
+            assert_eq!(status_and_text(hit).await, expected, "{about}");
+            let mut client = Client::connect(forebay.address()).await;
+            let request = request("/other");
+            let missed = exchange(&mut client, &mut origin, request, not_stored()).await;
+            assert_eq!(status_and_text(missed).await, expected, "{about}");
+        }
+    }
+    origin.got_nothing();
 }
 
 #[tokio::test]
@@ -852,7 +901,7 @@ async fn a_response_that_is_not_stored_goes_as_it_comes_where_no_part_of_it_is_a
         ("bytes=9-", ("if-range", "\"b\""), ok, "some text", true),
         ("bytes=0-3", ("if-range", DATE), ok, "some text", true),
     ] {
-        let mut request = ranged(range);
+        let mut request = ranged_without_coding(range);
         request.headers_mut().extend(headers(&[more]));
         let mut client = Client::connect(forebay.address()).await;
         let (response, ()) = tokio::join!(client.send(request), async {
@@ -877,7 +926,7 @@ async fn a_response_that_is_not_stored_goes_as_it_comes_where_no_part_of_it_is_a
         ("if-range", MODIFIED),
         ("if-none-match", "\"a\""),
     ] {
-        let mut request = ranged("bytes=0-3");
+        let mut request = ranged_without_coding("bytes=0-3");
         request.headers_mut().extend(headers(&[more]));
         let mut client = Client::connect(forebay.address()).await;
         let answer = response(ok, NOT_STORED, whole("some text"));
@@ -886,17 +935,18 @@ async fn a_response_that_is_not_stored_goes_as_it_comes_where_no_part_of_it_is_a
         assert_eq!(status_and_text(response).await, expected, "{more:?}");
     }
 
-    // No date holds for a type that forebay compresses, stored or not.
-    let mut request = ranged("bytes=0-3");
-    let condition = headers(&[("if-range", MODIFIED)]);
-    request.headers_mut().extend(condition);
-    let mut answer = response(ok, NOT_STORED, whole("some text"));
-    let html = "text/html".parse().unwrap();
-    answer.headers_mut().insert("content-type", html);
-    let mut client = Client::connect(forebay.address()).await;
-    let response = exchange(&mut client, &mut origin, request, answer).await;
-    let expected = (ok, "some text".to_owned());
-    assert_eq!(status_and_text(response).await, expected);
+    // The client counts its bytes in another form.
+    for range in ["bytes=0-3", "bytes=9-"] {
+        let mut answer = response(ok, NOT_STORED, whole("some text"));
+        let encoded = headers(&[("content-encoding", "gzip")]);
+        answer.headers_mut().extend(encoded);
+        let mut client = Client::connect(forebay.address()).await;
+        let response = exchange(&mut client, &mut origin, ranged(range), answer).await;
+        assert_eq!(response.headers()["accept-ranges"], "none", "{range}");
+        assert_eq!(response.headers()["content-encoding"], "gzip", "{range}");
+        let expected = (ok, "some text".to_owned());
+        assert_eq!(status_and_text(response).await, expected, "{range}");
+    }
     origin.got_nothing();
 }
 

@@ -602,9 +602,13 @@ fn decide_refresh(
         return None;
     }
     let object = object.headers;
-    let is_of_another = headers
+    let own = object
         .get(header::ETAG)
-        .is_some_and(|etag| !is_weak(etag.as_bytes()) && object.get(header::ETAG) != Some(etag));
+        .map(|etag| without_weakness(etag.as_bytes()));
+    let is_of_another = headers
+        .get_all(header::ETAG)
+        .iter()
+        .any(|etag| Some(without_weakness(etag.as_bytes())) != own);
     if is_of_another {
         return None;
     }
@@ -613,16 +617,17 @@ fn decide_refresh(
 }
 
 /// The headers of an object once a 304 has refreshed it: those of the 304
-/// laid over its own, but for those that describe the body. The object's own
-/// `Date` and `Age` go in any case, as they are not about the 304.
+/// laid over its own, but for the `ETag` and those that describe the body or
+/// hold a digest of it. The object's own `Date` and `Age` go in any case, as
+/// they are not about the 304.
 pub fn refreshed_headers(object: &HeaderMap, headers: &HeaderMap) -> HeaderMap {
     let mut refreshed = object.clone();
     refreshed.remove(header::DATE);
     refreshed.remove(header::AGE);
     let laid_over = || {
-        headers
-            .iter()
-            .filter(|(name, _)| !BODY_HEADERS.contains(name))
+        headers.iter().filter(|(name, _)| {
+            *name != header::ETAG && !BODY_HEADERS.contains(name) && !DIGEST_HEADERS.contains(name)
+        })
     };
     for (name, _) in laid_over() {
         refreshed.remove(name);
@@ -824,9 +829,9 @@ pub fn asked_part(method: &Method, headers: &HeaderMap) -> Option<AskedPart> {
     }
 }
 
-/// Says how much of the body of a response answers a request. Only a 200 is
-/// given in parts. `status` and `response` are the status and the headers of
-/// the response, and `length` is the length of its body, or `None` when it is
+/// Says how much of the identity form of an object answers a request. Only a
+/// 200 is given in parts. `status` and `object` are the status and the headers
+/// of the object, and `length` is the length of that form, or `None` when it is
 /// not known.
 ///
 /// It doesn't look at the conditions that [`is_not_modified`] is for, which go
@@ -835,11 +840,11 @@ pub fn decide_part(
     method: &Method,
     request: &HeaderMap,
     status: StatusCode,
-    response: &HeaderMap,
+    object: &HeaderMap,
     length: Option<u64>,
 ) -> PartDecision {
     let asked = asked_part(method, request)
-        .filter(|_| status == StatusCode::OK && if_range_holds(request, status, response));
+        .filter(|_| status == StatusCode::OK && if_range_holds(request, object));
     let (Some(asked), Some(length @ 1..)) = (asked, length) else {
         return PartDecision::Whole;
     };
@@ -855,6 +860,22 @@ pub fn decide_part(
     PartDecision::Part { part, length }
 }
 
+/// Says how much of the body of a response that is not stored answers a
+/// request, by the rules of [`decide_part`]. One with a `Content-Encoding` is
+/// given whole. The arguments are those of [`decide_part`], for the response.
+pub fn decide_part_of_not_stored(
+    method: &Method,
+    request: &HeaderMap,
+    status: StatusCode,
+    response: &HeaderMap,
+    length: Option<u64>,
+) -> PartDecision {
+    if response.contains_key(header::CONTENT_ENCODING) {
+        return PartDecision::Whole;
+    }
+    decide_part(method, request, status, response, length)
+}
+
 /// Whether a client waits for a part of a body that begins at the byte `first`
 /// where a file has the first `written` bytes. Otherwise the upstream is asked
 /// for the part.
@@ -862,29 +883,33 @@ pub fn is_near(first: u64, written: u64) -> bool {
     first <= written.saturating_add(NEAR)
 }
 
-/// Whether the part that a request asks for is one of the response with this
-/// status and these headers, by the `If-Range` of the request. It is without
-/// one. No date holds where forebay compresses: every form has the same, and the
-/// client may hold bytes of another form.
-fn if_range_holds(request: &HeaderMap, status: StatusCode, response: &HeaderMap) -> bool {
+/// Whether the part that a request asks for is one of the identity form of the
+/// object with these headers, by the `If-Range` of the request. It is without
+/// one. Nothing holds where forebay made that form, and a date only for a client
+/// that accepts no coding: every form has the same `Last-Modified`, and another
+/// client may hold bytes of a form with a coding.
+fn if_range_holds(request: &HeaderMap, object: &HeaderMap) -> bool {
     if !request.contains_key(header::IF_RANGE) {
         return true;
+    }
+    if object.contains_key(header::CONTENT_ENCODING) {
+        return false;
     }
     let Some(validator) = only_line(request, header::IF_RANGE) else {
         return false;
     };
     if is_strong_tag(validator) {
-        return response
+        return object
             .get(header::ETAG)
             .is_some_and(|etag| etag == validator);
     }
-    if compresses(status, response) {
+    if accepts_some_coding(request) {
         return false;
     }
     let (Some(asked), Some(modified), Some(date)) = (
         http_date(request, header::IF_RANGE),
-        http_date(response, header::LAST_MODIFIED),
-        http_date(response, header::DATE),
+        http_date(object, header::LAST_MODIFIED),
+        http_date(object, header::DATE),
     ) else {
         return false;
     };
@@ -941,6 +966,14 @@ fn accepts(request: &HeaderMap, coding: Coding) -> bool {
     is_accepted_as(names)
         .or_else(|| is_accepted_as(&["*"]))
         .unwrap_or(false)
+}
+
+/// Whether the `Accept-Encoding` of a request gives a weight above zero to
+/// anything but `identity`, be it a coding that forebay doesn't know or `*`.
+fn accepts_some_coding(request: &HeaderMap) -> bool {
+    members(request, header::ACCEPT_ENCODING)
+        .filter_map(accepted_coding)
+        .any(|(coding, is_above_zero)| is_above_zero && !coding.eq_ignore_ascii_case(b"identity"))
 }
 
 /// The coding that a member of `Accept-Encoding` names, and whether its weight
@@ -2027,6 +2060,8 @@ mod tests {
             "x-b: 1",
             "content-length: 9",
             "content-type: text/plain",
+            "content-md5: a",
+            "content-digest: sha-256=:YQ==:",
         ]);
         let cases: &[(&[&str], &[&str])] = &[
             (
@@ -2038,6 +2073,8 @@ mod tests {
                     "x-b: 1",
                     "content-length: 9",
                     "content-type: text/plain",
+                    "content-md5: a",
+                    "content-digest: sha-256=:YQ==:",
                 ],
             ),
             (
@@ -2053,17 +2090,23 @@ mod tests {
                     "content-encoding: br",
                     "content-range: bytes 0-1/9",
                     "content-type: text/html",
+                    "content-md5: b",
+                    "content-digest: sha-256=:Yg==:",
+                    "repr-digest: sha-256=:Yg==:",
+                    "digest: sha-256=Yg==",
                 ],
                 &[
                     "date: Tue, 14 Nov 2023 22:13:20 GMT",
                     "age: 7",
-                    "etag: W/\"a\"",
+                    "etag: \"a\"",
                     "x-a: 3",
                     "x-b: 4",
                     "x-b: 5",
                     "x-c: 6",
                     "content-length: 9",
                     "content-type: text/html",
+                    "content-md5: a",
+                    "content-digest: sha-256=:YQ==:",
                 ],
             ),
         ];
@@ -2086,7 +2129,7 @@ mod tests {
             // Its own old `Date` and `Age` say nothing any more.
             (&[], [0, 60, 60, 90, kept]),
             (&["etag: \"a\""], [0, 60, 60, 90, kept]),
-            (&["etag: W/\"b\""], [0, 60, 60, 90, kept]),
+            (&["etag: W/\"a\""], [0, 60, 60, 90, kept]),
             (&["age: 7"], [-7, 53, 53, 83, kept - 7]),
             (
                 &["date: Tue, 14 Nov 2023 22:13:10 GMT"],
@@ -2126,10 +2169,6 @@ mod tests {
     fn a_304_that_does_not_refresh_the_object() {
         let max_age = "cache-control: max-age=60";
         let cases: &[(&[&str], &[&str])] = &[
-            (&[max_age, "etag: \"a\""], &["etag: \"b\""]),
-            (&[max_age, "etag: W/\"a\""], &["etag: \"a\""]),
-            (&[max_age, "etag: \"a\""], &["etag: a"]),
-            (&[max_age, "last-modified: x"], &["etag: \"a\""]),
             (
                 &[max_age, "etag: \"a\""],
                 &["cache-control: max-age=60, no-store"],
@@ -2150,6 +2189,50 @@ mod tests {
                 LARGEST_BODY,
             );
             assert_eq!(refreshed, None, "{object:?} {lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_304_is_about_the_object_unless_its_tag_differs_in_more_than_the_weakness() {
+        let (strong, weak) = ("etag: \"a\"", "etag: W/\"a\"");
+        let max_age = "cache-control: max-age=60";
+        let cases: &[(&[&str], &[&str], bool)] = &[
+            (&[strong], &[], true),
+            (&[strong], &[strong], true),
+            (&[strong], &[weak], true),
+            (&[strong], &["etag: \"b\""], false),
+            (&[strong], &["etag: W/\"b\""], false),
+            (&[strong], &["etag: \"A\""], false),
+            (&[strong], &["etag: a"], false),
+            (&[strong], &["etag: w/\"a\""], false),
+            (&[strong], &["etag:"], false),
+            (&[strong], &[strong, "etag: \"b\""], false),
+            (&[weak], &[], true),
+            (&[weak], &[strong], true),
+            (&[weak], &[weak], true),
+            (&[weak], &["etag: \"b\""], false),
+            (&[weak], &["etag: W/\"b\""], false),
+            (&["etag: a"], &["etag: a"], true),
+            (&["last-modified: x"], &[], true),
+            (&["last-modified: x"], &[strong], false),
+            (&["last-modified: x"], &[weak], false),
+            (&["last-modified: x"], &["etag:"], false),
+        ];
+        for &(validator, lines, is_about_it) in cases {
+            let object = headers(&[&[max_age], validator].concat());
+            let decision = decide_refresh(
+                at(0),
+                at(0),
+                whole(&object),
+                &headers(lines),
+                RouteTimes::default(),
+                LARGEST_BODY,
+            );
+            assert_eq!(decision.is_some(), is_about_it, "{validator:?} {lines:?}");
+            if is_about_it {
+                let refreshed = refreshed_headers(&object, &headers(lines));
+                assert_eq!(refreshed, object, "{validator:?} {lines:?}");
+            }
         }
     }
 
@@ -2950,19 +3033,10 @@ mod tests {
                 false,
             ),
             (&[modified, later], &[if_modified, if_modified], false),
-            // No date holds where forebay compresses, and a tag still does.
-            (&[html, modified, later], &[if_modified], false),
-            (&[html, modified, later], &["if-range: \"a\""], false),
+            // The type says nothing.
+            (&[html, modified, later], &[if_modified], true),
             (&[html, "etag: \"a\""], &["if-range: \"a\""], true),
-            (&[html, "etag: \"a\""], &["if-range: \"b\""], false),
-            (&[html, "etag: \"a\""], &["if-range: W/\"a\""], false),
-            (&[html], &[], true),
             (&[png, modified, later], &[if_modified], true),
-            (
-                &[html, "cache-control: no-transform", modified, later],
-                &[if_modified],
-                true,
-            ),
         ];
         for &(response, condition, holds) in cases {
             let request = [&["range: bytes=0-4"], condition].concat();
@@ -2986,6 +3060,58 @@ mod tests {
             );
             let is_outside = found == PartDecision::Outside { length: 9 };
             assert_eq!(is_outside, holds, "{response:?} {condition:?}");
+        }
+    }
+
+    #[test]
+    fn an_if_range_holds_by_who_made_the_identity_form_and_what_the_client_accepts() {
+        let object = &[
+            "etag: \"a\"",
+            "last-modified: Tue, 14 Nov 2023 22:13:20 GMT",
+            "date: Tue, 14 Nov 2023 22:13:21 GMT",
+        ];
+        let tag = "if-range: \"a\"";
+        let date = "if-range: Tue, 14 Nov 2023 22:13:20 GMT";
+        // Whether the date holds where the identity form is the origin's.
+        let cases: &[(&[&str], bool)] = &[
+            (&[], true),
+            (&["accept-encoding:"], true),
+            (&["accept-encoding: identity"], true),
+            (&["accept-encoding: IDENTITY;q=0.5"], true),
+            (&["accept-encoding: identity;q=0"], true),
+            (&["accept-encoding: identity;q=1, *;q=0"], true),
+            (&["accept-encoding: gzip;q=0"], true),
+            (&["accept-encoding: gzip;q=x"], true),
+            (&["accept-encoding: br gzip, ;q=1"], true),
+            (&["accept-encoding: gzip"], false),
+            (&["accept-encoding: br;q=0.001"], false),
+            (&["accept-encoding: identity, br"], false),
+            (&["accept-encoding: identity", "accept-encoding: br"], false),
+            (&["accept-encoding: x-gzip"], false),
+            (&["accept-encoding: zstd"], false),
+            (&["accept-encoding: *"], false),
+            (&["accept-encoding: *, gzip;q=0, br;q=0"], false),
+            (&["accept-encoding: gzip, gzip;q=0"], false),
+        ];
+        for &(accepted, date_holds) in cases {
+            for (condition, holds) in [(&[][..], true), (&[tag], true), (&[date], date_holds)] {
+                let request = headers(&[&["range: bytes=0-4"], accepted, condition].concat());
+                let are_parts = |more: &[&'static str]| {
+                    let object = headers(&[object, more].concat());
+                    let (get, ok, length) = (Method::GET, StatusCode::OK, Some(9));
+                    [
+                        decide_part(&get, &request, ok, &object, length),
+                        decide_part_of_not_stored(&get, &request, ok, &object, length),
+                    ]
+                    .map(|decision| decision != PartDecision::Whole)
+                };
+                let about = format!("{accepted:?} {condition:?}");
+                assert_eq!(are_parts(&[]), [holds, holds], "{about}");
+                for coding in ["content-encoding: gzip", "content-encoding: br"] {
+                    let expected = [condition.is_empty(), false];
+                    assert_eq!(are_parts(&[coding]), expected, "{coding} {about}");
+                }
+            }
         }
     }
 
