@@ -496,6 +496,10 @@ impl Store {
     ///
     /// The error is the first of those that came. The objects that could not be
     /// removed are still there, and no other.
+    ///
+    /// The file of a variant that the store does not know stays, without an error:
+    /// one that the start could not read, or one that another object displaced and
+    /// that could not be removed then. A later start may bring its object back.
     pub async fn remove_all(&self, key: &Key) -> io::Result<()> {
         let key = id_of_key(key);
         let files = self.files.clone();
