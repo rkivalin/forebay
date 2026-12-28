@@ -22,9 +22,10 @@ Everything else is, and a change to it is made here first.
   its size and an upstream is complete. A route may give a lifetime, and a
   time to serve stale, only where the origin gives none.
 - A client does not wait for the origin where the headers allow a stored
-  response, a stale one included, and an origin that fails does not take
-  away what the cache may still serve.
-- Many requests for one missing object cost the origin one request.
+  response in a coding that it accepts, a stale one included, and an origin
+  that fails does not take away what the cache may still serve.
+- Many requests for one missing object that accept the same codings cost
+  the origin one request.
 - The path of a hit stays short. The prototype is not tuned, but it makes
   no choice that tuning would have to undo.
 
@@ -40,9 +41,9 @@ reaches.
   share with it to be answered by it.
 - A **form** is the body of an object in one content coding or without one.
   The **identity form** is the one without, and a form with a coding is any
-  other. An object has the form that the origin sent, which is always the
-  identity form, as no response with a `Content-Encoding` is stored (§6),
-  and may have forms that forebay made from it.
+  other. The **origin's form** is the one that the origin sent: the
+  identity form, or one with gzip or Brotli (§6). It is the first in the
+  file, and forebay made every other.
 - An object is **fresh** until a time that its headers give, or its route
   where they give none, and **stale** after it.
 - A **validator** is the `ETag` or `Last-Modified` of an object. A
@@ -52,7 +53,7 @@ reaches.
 - A **pass** is a request that goes to the upstream and back with no part
   of the cache involved.
 - A **hit** is answered from an object, and a **miss** has none to be
-  answered from.
+  answered from, or one that has no form for it (§5).
 
 ## 3. Architecture
 
@@ -77,10 +78,11 @@ Two rules shape the rest.
 
 **A client reads a cacheable response from the store, never from the
 upstream connection.** A fetch is a task of its own. It writes a file, and
-every client that wants the object follows the file as it grows, the first
-as much as the tenth. So a miss, a miss that joins another and a
-revalidation in the background are one path. The only other path is the
-pass, which a response that may not be stored takes too (§7).
+every client that wants the object, and that the form in the file answers
+(§5), follows it as it grows, the first as much as the tenth. So a miss, a
+miss that joins another and a revalidation in the background are one path.
+The only other path is the pass, which a response that may not be stored
+takes too (§7).
 
 **A decision is a value.** The rules are functions of `policy`, and
 `handler`, `fetch` and `forms` act on what they return. Two of them are the
@@ -90,11 +92,12 @@ The other takes a request and a response and says whether the response is
 stored, when it was born and the four times of §6. The rest say what an
 object is at a given time, whether a client's conditions match it, which
 part of it a request asks for and whether a file is near enough to that
-part, what a response means to a fetch, which objects forebay compresses,
-which form a request gets, and what headers a form has. A setting or a
-script changes a decision and never the code that acts on it. The first
-such settings are the `lifetime` of a route and its two times to serve
-stale (§4), which the decision on a response takes.
+part, which codings a fetch asks for, what a response means to it, which
+objects forebay compresses, which forms an object is to have, which form a
+request gets, and what headers a form has. A setting or a script changes a
+decision and never the code that acts on it. The first such settings are
+the `lifetime` of a route and its two times to serve stale (§4), which the
+decision on a response takes.
 
 The time comes from a clock that is handed in. A test moves it by a month
 without waiting.
@@ -239,7 +242,8 @@ late_after = "8s"
    | stale, and may be served while it is revalidated | the object | one, in the background, unless one runs |
    | stale otherwise, or absent | what the fetch gives (§7) | the one that runs, or a new one |
 
-   A HEAD for an absent object is passed and starts no fetch.
+   A HEAD for an absent object is passed and starts no fetch. A request
+   that no form of the object answers does not get the object (below).
 
 An object is sent with its stored status and headers, but for `Vary` and
 what the form changes (both below), with an `Age` that is computed and a
@@ -248,65 +252,91 @@ without one its `If-Modified-Since`, with a 304 when they match, also while
 the object is still being written. A HEAD gets no body, whatever answers
 it.
 
-A request gets the smallest form of the object that it accepts where that
-is smaller than the identity form, and the identity form otherwise. It
-accepts a coding that its `Accept-Encoding` names with a weight above zero,
-and any coding when the header has `*` with a weight above zero and does
-not name that coding with zero. A weight that cannot be read counts as zero,
-a coding that is named more than once is accepted only where no member gives
-it zero, and `x-gzip` is gzip. A request without `Accept-Encoding` accepts
-no coding. That departs from RFC 9110, which lets a server choose any
-coding then, and it is what servers do. A request that accepts no form of
-the object, such as one with `identity;q=0` where there is no smaller
-Brotli form, gets the identity form: forebay answers no 406. While an
-object is written from a response it has the origin's form alone, and
-everyone who follows the file gets that.
+The identity form answers every request, also one with `identity;q=0`:
+forebay answers no 406. A form with a coding answers a request that
+accepts the coding and has no `Range`, as the bytes of a part are counted
+in the identity form. A request gets the smallest of the forms of the
+object that answer it, and the identity form where none is smaller than
+that. While an object is written from a response it has the origin's form
+alone, and everyone who follows the file gets that.
+
+A request accepts a coding that its `Accept-Encoding` names with a weight
+above zero, and any coding when the header has `*` with a weight above
+zero and does not name that coding with zero. A weight that cannot be read
+counts as zero, a coding that is named more than once is accepted only
+where no member gives it zero, and `x-gzip` is gzip. A request without
+`Accept-Encoding` accepts no coding. That departs from RFC 9110, which
+lets a server choose any coding then, and it is what servers do.
+
+An object has no identity form where the origin's form has a coding and
+forebay has made none from it: until the job has done so, and for good
+where the object has `no-transform` or its body gives none (§8). A request
+that no form of the object answers is then passed where the object would
+have answered it: a fresh one, a stale one that may be served while it is
+revalidated, for which it starts that fetch as any request does, and one
+that a fetch has stored or refreshed while the request waited. It is
+passed as it came, but for what is said of a GET with a `Range` below, and
+its response is not stored.
+
+Where a fetch has failed or is late (§7), the object counts as absent for
+such a request, which gets what a request gets that found no object. In
+every case it queues the object for its identity form, unless it is to
+have none or its body gave none (§8). So an object whose job has failed,
+as on a full disk, does not cost the origin a request for each such client
+until the next 304 or the next start.
 
 The stored headers are the origin's, and what a form changes is made when
 it is sent:
 
-- A form with a coding has its `Content-Encoding` and the `Content-Length`
-  of its bytes.
-- The form that the origin sent has the origin's `ETag` as it is. A form
-  that forebay made has it weak, as its bytes are others: `"abc"` becomes
-  `W/"abc"`, and a weak one stays. Without an `ETag` there is none. A
-  revalidation sends the upstream the origin's own (§6). `Last-Modified` is
-  the same for every form.
+- The origin's form has the origin's `Content-Encoding`, `ETag` and digests
+  as they are.
+- A form that forebay made has its own `Content-Encoding`, or none where
+  it is the identity form, and the `Content-Length` of its bytes.
+- A form that forebay made has the origin's `ETag` weak, as its bytes are
+  others: `"abc"` becomes `W/"abc"`, and a weak one stays. Without an
+  `ETag` there is none. A revalidation sends the upstream the origin's own
+  (§6). `Last-Modified` is the same for every form.
 - A form that forebay made is sent without the origin's `Content-MD5`,
   `Content-Digest`, `Repr-Digest` and `Digest`, which are of other bytes.
 
-A 200, a 206 or a 304 from an object that is a 200 of a type that forebay
-compresses and has no `no-transform` (§8) names `Accept-Encoding` in its
-`Vary`. A 416 has no headers of the object, and so no `Vary`. forebay adds
-the name unless the origin's `Vary` has it, and writes one `Vary` line. It
-does so whatever the size of the object and whether the Brotli form is
-there or not, on a miss too, as the next response for the URL may have
-another coding.
+A response from an object names `Accept-Encoding` in its `Vary` where the
+object is a 200 of a type that forebay compresses and has no
+`no-transform` (§8), or where the origin's form has a coding. A 416 has no
+headers of the object, and so no `Vary`. forebay adds the name unless the
+origin's `Vary` has it, and writes one `Vary` line. It does so whatever
+the size of the object and whichever forms are there, on a miss too, as
+the next response for the URL may have another coding.
 
-`If-None-Match` is compared weakly, so a 304 answers whichever form the
-client has. The 304 has the `ETag` of the form that the request would have
-got. A HEAD that an object answers gets the headers of the form that the
-GET would get.
+`If-None-Match` is compared weakly, and with the origin's `ETag`, so a 304
+answers whichever form the client has. The 304 has the `ETag` of the form
+that the request would have got. A HEAD that an object answers gets the
+headers of the form that the GET would get. A request that no form answers
+is passed with its conditions, and a HEAD is passed where the GET would
+be.
 
 A GET may ask for a part of the body with `Range`: one range of bytes,
 given by its first and its last byte, by its first byte alone, or as a
 number of bytes at the end. An object that is a 200 answers with a 206,
 which has the headers of the object and a `Content-Range`, or with a 416
-when no byte of the body is in the part. A 304 goes before both. A request
-with a `Range` always gets the identity form, whatever it accepts, as the
-bytes of a part are counted in one form. In four cases the client gets the
-whole of it instead of a part, as RFC 9110 allows:
+when no byte of the body is in the part. A 304 goes before both. In four
+cases the client gets the whole of the identity form instead of a part, as
+RFC 9110 allows:
 
 - The `Range` is anything else, such as several ranges or another unit.
 - The length of the body is not known: the object is still being written
   from a response that had no `Content-Length`.
 - The body is empty.
-- The request has an `If-Range` that is neither the `ETag` of the identity
-  form, which must not be weak, nor its `Last-Modified`, which must be at
-  least a second before its `Date`. No date holds for an object that is a
-  200 of a type that forebay compresses and has no `no-transform`, whatever
-  its size: `Last-Modified` is the same for every form, and the client may
-  hold the bytes of another one.
+- The request has an `If-Range` that does not hold. Neither a tag nor a
+  date holds where forebay made the identity form. A tag holds if it is
+  the `ETag` of that form, which must not be weak. A date holds if it is
+  the `Last-Modified`, which must be at least a second before the `Date`,
+  and only from a request that accepts no coding: its `Accept-Encoding`,
+  if it has one, gives a weight above zero to nothing but `identity`. Such
+  a client has asked for no form with a coding, from forebay or through
+  it, but an origin that sends a coding to everyone has given it the bytes
+  of that form, and so no date holds where the origin's form has one. Any
+  other client may hold the bytes of one, and `Last-Modified` is the same
+  for every form and for whatever the origin sent before.
 
 The whole of the identity form of an object that is a 200 and a part of it
 are sent with `Accept-Ranges: bytes`, to a HEAD too. No other response from
@@ -315,13 +345,13 @@ bytes are not the ones that a `Range` counts.
 
 A part is read from the file of the object, where it waits for the bytes
 that are not written yet. It is read there when it begins no more than
-8 MB beyond what the file has. Otherwise the request is passed with its
-`Range`: a client does not wait for a large body to arrive up to the part
-that it wants. So what is there decides:
+8 MB beyond what the file has. Otherwise the request is passed: a client
+does not wait for a large body to arrive up to the part that it wants. So
+what is there decides:
 
-- An object in the store has its whole body, and a part of it is always
-  read from the file. So is a part of an object that a 304 has refreshed,
-  while its body is still copied.
+- An identity form in the store is whole, and a part of it is always read
+  from the file. So is a part of one in an object that a 304 has refreshed,
+  while it is still copied.
 - A file that a fetch writes has what is written so far.
 - Where no fetch writes a file for the key, there is nothing. A part that
   begins within the first 8 MB starts a fetch or joins one, as any
@@ -333,8 +363,11 @@ whatever part it asks for, as a 304 costs no body, and the rule holds for
 what the fetch gives (§7).
 
 A GET that was looked up and is passed with a `Range` asks the upstream
-for `Accept-Encoding: identity`, as a fetch does: the client counts its
-bytes in the identity form. Any other pass sends a `Range` on as it came.
+for `Accept-Encoding: identity`, as a fetch that it starts does (§6): the
+client counts its bytes in the identity form. Where it accepts a coding
+and its `If-Range` is a date, which does not hold then (above), it is
+passed without its `Range` and its `If-Range`, as it came otherwise, and
+gets the whole. Any other pass sends a `Range` on as it came.
 
 A GET with a `Range` and an `If-Match` or an `If-Unmodified-Since` is
 passed. With them a client asks whether the part that it has is still a
@@ -365,9 +398,22 @@ its URL as it is.
 ## 6. What is stored, and for how long
 
 A fetch sends a GET with the headers of the request that started it, but
-without the client's conditions and `Range`, and with `Accept-Encoding:
-identity`. A revalidation adds `If-None-Match` and `If-Modified-Since`
-from the object's validators.
+without the client's conditions and `Range`, and with an `Accept-Encoding`
+that names those of Brotli and gzip that this request accepts (§5):
+`br, gzip`, `br` or `gzip`, and `identity` where it accepts neither or has
+a `Range`. So the request that started the fetch can take the response,
+and the origin is asked for nothing that forebay cannot store. Most
+responses of an application are not stored, and each of them goes to its
+client in a coding that the client asked for, at the cost of one request
+to the origin.
+
+A revalidation adds `If-None-Match` and `If-Modified-Since` from the
+object's validators, which are those of the origin's form. Its
+`Accept-Encoding` follows the request that started it, by the same rule,
+so it may ask for another coding than the origin's form has. An origin
+whose tag matches whatever the coding answers with a 304 all the same. One
+that has a tag for each coding and compares them strictly answers with a
+200, which replaces the object together with the forms that forebay made.
 
 A response is stored when all of this holds:
 
@@ -377,8 +423,12 @@ A response is stored when all of this holds:
   quote, keeps the response out, as forebay does not guess what it
   forbids.
 - It has no `Set-Cookie`.
-- It has no `Content-Encoding`, and no `Vary` other than
-  `Accept-Encoding`.
+- It has no `Content-Encoding`, or a single line of it that names one
+  coding, in any case of letters, and the fetch asked for that coding:
+  `br` or `gzip`. An origin that answers a fetch for `identity` with gzip
+  sends that coding to everyone, and its response goes to the request that
+  started the fetch as it came (§7).
+- It has no `Vary` other than `Accept-Encoding`.
 - It says how long it is fresh, with `s-maxage`, `max-age` or `Expires`,
   or it says `no-cache`, or it is a 200 and its route has a `lifetime`
   (§4). A response that says none of these and gets none from its route is
@@ -387,8 +437,8 @@ A response is stored when all of this holds:
   its head arrived. That is, it is fresh for some time, or may be served
   stale for some time, or has a validator and is not more than 7 days
   past both.
-- Its body is not larger than a tenth of `size`, as far as its
-  `Content-Length` says. A body without one is measured as it arrives
+- Its body, as it comes, is not larger than a tenth of `size`, as far as
+  its `Content-Length` says. A body without one is measured as it arrives
   (§7).
 
 A stored object has a time when it was **born**: when its head arrived,
@@ -448,20 +498,27 @@ request that started it: a client that goes away stops nothing.
 When the head of the response has arrived, the fetch is one of these:
 
 - **Stored.** The response may be stored. Its head is written to a
-  temporary file and the body follows as it arrives. Everyone who waits
-  reads that file as it grows (§8). At the end the file becomes the
-  object, in place of the one before.
-- **Refreshed.** A 304 answered a revalidation. Its headers are laid over
-  the object's own, except those that describe the stored body, such as
-  `Content-Length`, and the result is judged by §6 as a response is, with
-  the settings of its route. If it may be stored, the object is written
-  again with it and with new times, every form copied from the old file,
-  and everyone who waits reads the new file as it is written. Where the 304
-  makes it an object that forebay does not compress (§8), only the form
-  that the origin sent is copied. The lengths of the forms are known from
-  the old file, so a reader of any of them waits for its bytes. If it may
-  not be stored, the object is removed and everyone who waits asks the
-  upstream itself, as a pass.
+  temporary file and the body follows as it arrives, as the origin's form.
+  Everyone who waits and whom that form answers (§5) reads the file as it
+  grows (§8), and everyone else who waits is passed. At the end the file
+  becomes the object, in place of the one before.
+- **Refreshed.** A 304 answered a revalidation, and is about the object
+  (below). Its headers are laid over the object's own, except those that
+  describe the stored body, such as `Content-Length`, `Content-Encoding`
+  and the four headers with a digest (§5): a revalidation may ask for
+  another coding than the origin's form has, and a digest of the 304 is
+  then of other bytes. The result is judged by §6 as a response is, with
+  the settings of its route, but the coding of the object may be another
+  than the fetch asked for. If it may be stored, the object is written
+  again with it and with new times, and everyone who waits and whom a form
+  of it answers (§5) reads the new file as it is written. Everyone else
+  who waits is passed. The forms that the object may still have by its new
+  headers are copied from the old file: the origin's form always, the
+  identity form that forebay made unless they have `no-transform`, and the
+  Brotli form that forebay made where forebay compresses the object (§8).
+  The lengths of the forms are known from the old file, so a reader of any
+  of them waits for its bytes. If it may not be stored, the object is
+  removed and everyone who waits asks the upstream itself, as a pass.
 - **Not stored.** The response may not be stored. It goes, as it comes, to
   the request that started the fetch, if that one still waits. Every other
   request that waits asks the upstream itself, as a pass. The object that
@@ -469,17 +526,30 @@ When the head of the response has arrived, the fetch is one of these:
 - **Failed.** No response came: the connection did not open, broke or
   timed out. A 500, 502, 503 or 504 is a failure too. The object that was
   there stays in every case. Who waits gets it if its if-error time has
-  not passed. Otherwise a 5xx goes to the request that started the fetch
-  and the others ask the upstream themselves, and with no response at all
-  everyone gets a 502, or a 504 after a timeout.
+  not passed and a form of it answers the request (§5). Otherwise a 5xx
+  goes to the request that started the fetch and the others ask the
+  upstream themselves, and with no response at all everyone gets a 502, or
+  a 504 after a timeout.
+
+A 304 is about the object that the revalidation asked about, unless it has
+an `ETag` that is not the object's own. Such a 304, and so one with an
+`ETag` for an object that has none, is about another object: the object is
+removed, and everyone who waits asks the upstream itself, as a pass. Two
+tags are the same where they differ in nothing but the `W/` of a weak one,
+and the object keeps its own `ETag`: that of the 304 is not laid over it.
+That a strong and a weak tag count as the same departs from RFC 9111.
+nginx sends the tag of a response that it compressed weak, and that of the
+304 strong. forebay asked with one tag, and the 304 answers it.
 
 A response that is not stored answers the `Range` of the request that
-started the fetch as an object does (§5), where it is a 200 with a
-`Content-Length`: with a 206, with a 416 or whole. For a 206 forebay
-drops the bytes before the part as they arrive and reads none after it,
-which closes the connection to the upstream unless the rest has arrived
-already. It drops no more than 8 MB: for a part that begins later, the
-response is dropped and the request is passed.
+started the fetch as an object does, by the same rules on `If-Range` (§5),
+where it is a 200 with a `Content-Length` and no `Content-Encoding`: with
+a 206, with a 416 or whole. For a 206 forebay drops the bytes before the
+part as they arrive and reads none after it, which closes the connection
+to the upstream unless the rest has arrived already. It drops no more than
+8 MB: for a part that begins later, the response is dropped and the
+request is passed. A response with a `Content-Encoding` goes whole and as
+it came, as the client counts its bytes in the identity form.
 
 A fetch that fails after the body began removes its temporary file, and
 the clients that read it lose their connection: the response that they
@@ -494,17 +564,20 @@ for a response that may not be stored.
 After a failure no new fetch starts for that key for 10 seconds if the
 object may still be served by its if-error time: requests get the object
 at once. Without this every request would wait for an origin that is down
-before it got the stale object.
+before it got the stale object. A request that no form of it answers
+starts a fetch or joins one all the same, as the object counts as absent
+for it (§5).
 
 A fetch for an object that is there is **late** when the head of a
 response has not arrived by the `late_after` of its route, counted from
 when the fetch started: 15 seconds unless the route says otherwise (§4).
 If the object's if-error time has not passed then, everyone who waits gets
 the object, and so does every request that comes while the fetch still
-runs. The fetch goes on behind them, and what it gives in the end counts
-as above: it may store, refresh or remove the object, and when it fails,
-the 10 seconds begin. So an origin that takes a request and does not
-answer costs a client that time, and not the time that the head has. A
+runs. Those that no form of it answers wait for the fetch, as without an
+object (§5). The fetch goes on behind the others, and what it gives in the
+end counts as above: it may store, refresh or remove the object, and when
+it fails, the 10 seconds begin. So an origin that takes a request and does
+not answer costs a client that time, and not the time that the head has. A
 route whose clients give up sooner than that has a shorter one. An object
 whose if-error time has passed is not served so, and its requests wait for
 the fetch. Neither is a fetch late that a purge has cut off (§9): the
@@ -579,9 +652,9 @@ header are little-endian:
 
 A coding is written as a number: 0 for the identity form, which has none, 1
 for gzip and 2 for Brotli. Each is there at most once, and a place beyond
-the number of forms is zero. The first place is the form that the origin
-sent, and its length is written when its body has ended. Where a form
-begins follows from the lengths before it, and the header, the meta and the
+the number of forms is zero. The first place is the origin's form, and
+its length is written when its body has ended. Where a form begins
+follows from the lengths before it, and the header, the meta and the
 forms together are as long as the file.
 
 The meta has the key, the place for a variant, when the object was born,
@@ -591,7 +664,15 @@ headers that a `Vary` names (§13): their number, and for each its name,
 whether the request had it, and its value. The number is zero in every file
 that forebay writes.
 
-forebay writes the identity form first and at most a Brotli form after it.
+forebay writes the origin's form first, then the identity form if the first
+is not it, then a Brotli form if the first is not it. It makes every form
+after the first itself (below), and a Brotli form only from an identity
+form. So a file has one of these:
+
+- identity; identity and Brotli
+- gzip; gzip and identity; gzip, identity and Brotli
+- Brotli; Brotli and identity
+
 The format has room for more, and a file that uses it was written by rules
 that this forebay does not have, so a start removes it (below). The
 encoding is forebay's own and may change: a file of another version is not
@@ -601,9 +682,9 @@ read, and is removed at start.
 synced, and renamed into place, and that is the only way an object comes
 to be: from a response, from a 304, which copies the forms of the old file
 into a new one with `copy_file_range`, and from the job that adds a form
-(below), which copies the identity form so. Removing an object unlinks its
-file. A client that reads a file keeps reading it after it is replaced or
-removed. So nothing locks a file, and no file is half an object.
+(below), which copies the forms that are there so. Removing an object
+unlinks its file. A client that reads a file keeps reading it after it is
+replaced or removed. So nothing locks a file, and no file is half an object.
 
 A file under `tmp/` has a writer and any number of readers. The writer
 says how many bytes it has written and when it has finished. A reader
@@ -622,18 +703,19 @@ header, the meta and a form from the file, and compares the key in the meta
 with its own: on a difference the object is treated as absent.
 
 At start forebay finds the file `forebay_marker` or writes it, and takes
-the lock on it (§4), before it changes anything else. A directory that
-it may not use, or that another forebay holds, is left as it was. Then
-it empties `tmp/`, reads the header and the meta of every file under
+the lock on it (§4), before it changes anything else. A directory that it
+may not use, or that another forebay holds, is left as it was. Then it
+empties `tmp/`, reads the header and the meta of every file under
 `objects/` and fills the index. It removes a file that is not an object,
 one of another version, one whose length is not what its header says and
 one past its keep time. It removes one that has anything but what forebay
 writes, too: a number of forms outside 1 to 4, a coding that it does not
-know or one that is there twice, a first form that is not the identity
-form, another form after it than a Brotli form, a place beyond the number
-of forms or one of the three bytes that are not used that is not zero, or a
-variant that is not empty. A file that the system does not let it read
-stays, and is logged. It listens when that is done.
+know, forms that are not one of the sequences above, a first form of
+another coding than the stored `Content-Encoding` says (without that
+header it is the identity form), a place beyond the number of forms or one
+of the three bytes that are not used that is not zero, or a variant that
+is not empty. A file that the system does not let it read stays, and is
+logged. It listens when that is done.
 
 When the files together pass `size`, forebay removes objects until they
 are at nine tenths of it: first those past their keep time, then those
@@ -643,8 +725,9 @@ number is left, and a route with a low number may keep nothing while the
 others fill the cache. The room that is made is the same whatever the
 numbers are: where the objects of the low numbers are not enough to come
 down to nine tenths, those of the next go too. A hit writes the time of
-use without a lock. A new object counts as last used when its body ended,
-and after a restart an object counts as last used when it was born.
+use without a lock, and so does a request that is passed as no form of the
+object answers it (§5). A new object counts as last used when its body
+ended, and after a restart an object counts as last used when it was born.
 
 An object has the `eviction_order` of the route that the last request for
 it took. The number is in the index and not in the file: at a start an
@@ -653,8 +736,29 @@ others when no route does. So after a configuration that was read again
 (§10), an object that no request asks for keeps the number that it had
 until the next start.
 
-forebay compresses an object, and gives it a Brotli form, when all of this
-holds:
+forebay gives an object an identity form when the origin's form has a
+coding and the `Cache-Control` has no `no-transform`, whatever the status,
+the type and the size of the object: without it every request that does
+not accept the coding costs the origin a request. The form is made only up
+to 100 MB, and no longer than the largest body that forebay stores (§6): a
+small cache is not emptied for one decoded body.
+
+A body that is longer than that when it is decoded gives no identity form,
+nor does one that cannot be decoded to its end: one that is cut short, is
+damaged or has bytes after its last gzip member. A gzip body is read with
+every member that it has. That a body gave none is logged once, and the
+job (below) does not try that body again while forebay runs: `forms` keeps
+in memory the last 10000 bodies that gave none, and tries one that it has
+forgotten once more. An origin's form without a byte, as that of a 301
+that has a `Content-Encoding` all the same, is not decoded and gives an
+identity form without a byte.
+
+An origin that sends a file that is compressed in itself, as a `.tar.gz`,
+with `Content-Encoding: gzip` has said that the file is the tar, and the
+identity form is the tar. `no-transform` keeps a response as it came.
+
+forebay compresses an object, and gives it a Brotli form unless the origin's
+form is one, when all of this holds:
 
 - It is a 200.
 - Its `Content-Type` is worth compressing: any `text/*`,
@@ -666,40 +770,51 @@ holds:
 - Its `Cache-Control` has no `no-transform`.
 - Its identity form is at least 1 kB and at most 100 MB.
 
-There is no setting for any of this. A job of `forms` makes the form, with
-Brotli at quality 11 and a window of 4 MiB (22 bits). One job runs at a
-time, on one thread of its own at the lowest priority: it takes a core only
-when no request wants it.
+There is no setting for any of this. forebay does not compress again what
+the origin compressed with Brotli, and it makes no gzip form.
 
-The job reads the identity form and writes the Brotli form into a file of
-its own under `tmp/`. That may take long, and a 304 that refreshes the
-object meanwhile costs it nothing: a 304 changes no byte of the body, so
-the form still fits. Then the job writes the object again as every writer
-does: a file with a header of two forms, the meta and the identity form of
-the object as it is by then, and the Brotli form after them, both forms
-copied with `copy_file_range`. It makes room as every writer does, and the
-object keeps its `eviction_order` and the times of its last use and its
-last failure, as no request asked for it.
+A job of `forms` makes the forms that an object lacks, one at a time: the
+identity form first, from the origin's form, and then the Brotli form,
+from the identity form, with Brotli at quality 11 and a window of 4 MiB
+(22 bits). One job runs at a time, on one thread of its own at the lowest
+priority: it takes a core only when no request wants it.
+
+The job writes each form into a file of its own under `tmp/`. That may
+take long, and a 304 that refreshes the object meanwhile costs it nothing:
+a 304 changes no byte of the body, so the form still fits. Then the job
+writes the object again as every writer does: a file with a header of one
+form more, the meta and the forms of the object as it is by then, and the
+made form after them, all forms copied with `copy_file_range`. It makes
+room as every writer does, and the object keeps its `eviction_order` and
+the times of its last use and its last failure, as no request asked for
+it.
 
 The file takes the name only if the object did not change while the job
 wrote it again. When a 304 refreshed it in that time, the job writes it
 again from the refreshed object, up to three times in all, and then gives
 it up: the 304 has queued it again. A response that replaced the object, a
-purge or the eviction wins at any time since the job read the identity
-form, and so does a 304 that made it an object that forebay does not
-compress: the Brotli form is dropped. A job that fails, as on a full disk,
-is logged, and the object waits for the next 304 or the next start to queue
-it.
+purge or the eviction wins at any time since the job read the body, and so
+does a 304 after which the object is not to have the form: the form is
+dropped. A job that fails, as on a full disk, is logged, and the object
+waits until something queues it again (below).
 
 The Brotli form is kept whatever its size. One that is not smaller than the
 identity form is never sent (§5), and as it is there, the object is not
 compressed again.
 
-The queue of the job is in memory. An object that forebay compresses and
-that has no Brotli form joins it when it gets its name from a response, or
-from a 304 that refreshed it. A start queues the ones that it finds, behind
-those that a fetch brings. It knows them by the header and the meta, and
-reads no body for it.
+The queue of the job is in memory. An object that lacks a form that it is
+to have joins it when it gets its name from a response, or from a 304 that
+refreshed it, and when no form of it answers a request (§5). One with an
+identity form to make goes before those that lack only the Brotli form, as
+decoding is cheap and saves the origin requests. It goes first in the
+queue only: it waits for the form that is being made, which takes minutes
+for a Brotli form of a large body. With its identity form made, the object
+goes back into the queue, among those that lack only the Brotli form.
+
+A start queues the ones that it finds, in each of the two groups behind
+those that a fetch or a request brings. An object that goes back into the
+queue keeps to the side that it came from. The start knows the objects by
+the header and the meta, and reads no body for it.
 
 ## 9. Purge
 
@@ -711,7 +826,8 @@ failure just after the answer may bring the object back.
 
 A fetch that runs for the key at that moment is cut off from it. It stores
 nothing, and a request that comes later starts a new fetch. Those who wait
-for it get its response, or ask the upstream themselves if it was a 304.
+for it get its response, or ask the upstream themselves if it was a 304 or
+if its form does not answer them (§5).
 
 ## 10. What forebay tells
 
@@ -720,8 +836,11 @@ Every response that comes from an object or from the upstream has a
 time it stays fresh, a miss and whether it was stored, a revalidation and
 how it ended, a stale object and why, a pass and why, a part that the
 upstream was asked for as the file was far from it, and whether the
-request joined a fetch of another. A response that forebay makes itself,
-such as the 404 without a route, has none.
+request joined a fetch of another. A request that is passed as no form of
+the object answers it (§5) has `fwd=vary-miss` and the status of its own
+pass, and neither `stored` nor `collapsed`, also where it waited for a
+fetch, and the log says a miss. A response that forebay makes itself, such
+as the 404 without a route, has none.
 
 forebay logs one line for each request on standard error: the method,
 the host and the path, the status, what the cache did, the coding of the
@@ -777,9 +896,11 @@ the next start refuses it.
   out.
 - `store` is tested in a temporary directory: write, follow, replace,
   remove, start again, and files that are cut short or damaged.
-- The job of `forms` is tested with an object in and a file with both forms
-  out, with a new response and a purge that come while it runs and win, and
-  with a 304 that comes then and costs it nothing.
+- The job of `forms` is tested with an object in, for each coding of the
+  origin's form, and a file with the forms that it lacked out, with a body
+  that gives no identity form, with a new response and a purge that come
+  while it runs and win, and with a 304 that comes then and costs it
+  nothing.
 - forebay as a whole is tested in one process against an origin that the
   test scripts, with a clock that the test moves. The cases are the lines of
   this document: one request to the origin for many clients, a stale
@@ -810,6 +931,10 @@ the next start refuses it.
 9. **Forms.** The body of an object in more than one content coding in its
    one file, and the Brotli form that forebay makes of what is worth
    compressing.
+10. **Codings from the upstream.** A fetch that asks for the codings that
+    its request accepts, a response with gzip or Brotli that is stored as
+    it came, the identity form that forebay makes of it, and the pass for
+    a request that no form that is there answers.
 
 After the third the prototype is tried in front of a real origin and
 measured against an established cache. The fourth is what that trial asks
@@ -821,7 +946,10 @@ server to go to while forebay is away: every client of it meets a restart.
 The eighth is for a cache that large files share with small ones that
 matter more. The ninth is for origins that send their files uncompressed,
 where the front proxy otherwise compresses each response anew and at its
-fastest level.
+fastest level. The tenth is for origins that compress what they send: a
+response that is not stored, as most of an application are, reaches the
+client compressed, and one that is stored does so before forebay has made a
+form.
 
 ## 13. Later
 
@@ -836,20 +964,17 @@ Each says where it would meet the code that the prototype has.
   and all of this is behind that call.
 - **The upstream otherwise**: TLS, a `Host` of its own, the time to open
   a connection as a setting, more tries of a fetch.
-- **Codings from the upstream.** A fetch asks for Brotli and gzip, whoever
-  the client is. A response that comes with one of them is stored as it
-  came, as the first form of its object, and the job makes the identity
-  form from it, and Brotli from gzip. A request that accepts no form that
-  is there is passed. The format has the codings and the places for it.
 - **Variants.** A response whose `Vary` names request headers other than
   `Accept-Encoding` is stored as a variant: an object for the key and the
   values of those headers, with a file of its own; a bound on the variants
   of a key; a fetch for each; a purge that takes them all. The meta has the
   place for the names and the values, and `index` would know the names for
   each key.
-- **More of forms.** Zstandard and gzip forms; the types, the bounds and
-  the quality as settings; a route whose objects forebay does not compress.
-  `policy` decides all of it but the quality, and `forms` makes the forms.
+- **More of forms.** Zstandard forms; a gzip form of forebay's own; a
+  Brotli form of forebay's quality in place of the origin's; an identity
+  form above 100 MB; the types, the bounds and the quality as settings; a
+  route whose objects forebay does not compress. `policy` decides all of
+  it but the quality, and `forms` makes the forms.
 - **Settings of a route** that change a decision of `policy`: a key
   without the query, or without some of its parameters; a floor, a cap or
   a fixed value for each of the four times, also against what the origin
