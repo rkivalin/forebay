@@ -587,6 +587,12 @@ whose if-error time has passed is not served so, and its requests wait for
 the fetch. Neither is a fetch late that a purge has cut off (§9): the
 object is gone for those who wait.
 
+Where a fetch gives those who wait the object that was there, refreshed or
+as it failed or is late, that object has the forms that it had when the
+fetch began. So a form that the job (§8) adds while the fetch runs answers
+nobody who waits for that fetch. A 304 writes the object again without that
+form, and the job makes it once more if the object may still have it.
+
 A fetch whose connection breaks before the head of a response has arrived
 is sent once more to the same address, on a new connection. The upstream
 may have closed a connection that forebay kept just as the request was
