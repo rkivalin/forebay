@@ -44,9 +44,10 @@ from them, it says so, and the design holds.
   time, whether the conditions of a client match it, which objects forebay
   compresses, which form it makes next for one, which forms one keeps after a
   304, which form of an object a request gets, if any, and with which headers,
-  which part of a body a request asks for and whether a file is near enough to
-  it, what a looked-up request that is passed asks for, and what a response
-  means to a fetch. It has the types of a form and of its content coding, too.
+  what happens to one that no form answers, which part of a body a request asks
+  for and whether a file is near enough to it, what a looked-up request that is
+  passed asks for, and what a response means to a fetch. It has the types of a
+  form and of its content coding, too.
 - `src/store.rs` has the cache directory: the file that marks it and holds
   its lock, the format of the object files, each of which holds the origin's
   form of an object, with or without a coding, and those that forebay made,
@@ -64,20 +65,22 @@ from them, it says so, and the design holds.
   are down, and tries to connect to those until it can.
 - `src/fetch.rs` sends the requests to the upstreams, and has the fetch: one
   at a time for a key, which revalidates the object that is there, stores
-  what comes or refreshes the object, and tells all who wait. It says whether
-  the fetch for a key has a file to read. It gives `forms` the keys of what it
-  stored. It has the purge too, which removes an object and cuts off the fetch
-  for its key.
+  what comes or refreshes the object, and tells all who wait. What each of them
+  gets goes by whether a form of the object answers it. It says whether the
+  fetch for a key has a file to read. It gives `forms` the keys of what it
+  stored and of an object that has no form for a request. It has the purge too,
+  which removes an object and cuts off the fetch for its key.
 - `src/forms.rs` makes the forms that the origin did not send: the queue of the
   keys, with the objects that lack their identity form first, the job that
   takes one at a time, the thread of the lowest priority, which decodes or
   compresses and does nothing else, and the memory of the bodies that gave no
   identity form.
 - `src/handler.rs` answers one request: from an object, fresh or stale, from
-  a fetch, with a pass or with a refusal, sends the form of an object that
-  `policy` decides, or the part of a body that the request asks for, adds
-  `Cache-Status` and logs it. It has a purge carried out for one who has the
-  token. It holds the routes and the token, which a reload replaces.
+  a fetch, with a pass, also where no form of the object answers it, or with a
+  refusal. It sends the form of an object that `policy` decides, or the part of
+  a body that the request asks for, adds `Cache-Status` and logs the request. It
+  has a purge carried out for one who has the token. It holds the routes and the
+  token, which a reload replaces.
 - `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is
   the origin that a test scripts, `client.rs` one connection of a client,
   and `main.rs` starts forebay between the two, with a clock that the test

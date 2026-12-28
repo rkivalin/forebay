@@ -175,12 +175,31 @@ pub struct NotStored {
     pub from: Authority,
 }
 
+/// An object with the form of it that a request gets.
+pub struct Answering {
+    pub reader: Reader,
+    pub coding: Coding,
+}
+
+impl Answering {
+    /// Gives `None` where no form of the object, which has this key, answers a
+    /// request with these headers. `forms` gets the key then, where the object
+    /// lacks a form that it is to have.
+    pub fn of(reader: Reader, key: &Key, request: &HeaderMap, forms: &Queue) -> Option<Self> {
+        let Some(coding) = policy::decide_form(request, &reader.forms()) else {
+            forms.add(key, &reader);
+            return None;
+        };
+        Some(Self { reader, coding })
+    }
+}
+
 /// What a fetch gives to a request. `from` is the address that gave the
 /// response of the upstream.
 pub enum Fetched {
     /// The object, which may still be written.
     Stored {
-        object: Reader,
+        object: Answering,
         /// Why it is not in the store, or not for long, as a token of
         /// `Cache-Status`: its body is too large, or a purge cut the fetch
         /// off. `None` as long as neither is known.
@@ -188,17 +207,19 @@ pub enum Fetched {
         from: Authority,
     },
     /// The object that a 304 refreshed, which may still be written.
-    Refreshed { object: Reader, from: Authority },
+    Refreshed { object: Answering, from: Authority },
     /// The stale object that may be served although the fetch failed or is
     /// late.
     Stale {
-        object: Reader,
+        object: Answering,
         /// What the upstream gave, or `None` when it gave no response, or none
         /// yet.
         failure: Option<Failure>,
     },
     /// The response, for the request that started the fetch.
     NotStored(NotStored),
+    /// Nothing: there is an object, and no form of it answers this request.
+    Unanswered,
     /// Nothing: there is neither an object nor a response for this request.
     Nothing,
 }
@@ -258,13 +279,15 @@ impl Fetcher {
 
     /// Whether a fetch runs for `key` and has told of a file to read: the one
     /// that it writes, or that of an object that is served as it failed or is
-    /// late. A fetch that waits for a head and is not late has told of none.
-    /// This does not wait.
-    pub fn has_file(&self, key: &Key) -> bool {
+    /// late, where a form of that answers a request with these headers. A fetch
+    /// that waits for a head and is not late has told of none. This does not
+    /// wait.
+    pub fn has_file(&self, key: &Key, request: &HeaderMap) -> bool {
         match self.running.lock().get(key) {
-            Some(Occupant::Fetch { outcome, .. }) => {
-                outcome.borrow().as_ref().is_some_and(Outcome::has_file)
-            }
+            Some(Occupant::Fetch { outcome, .. }) => outcome
+                .borrow()
+                .as_ref()
+                .is_some_and(|outcome| outcome.has_file(request)),
             Some(Occupant::Purge(_)) | None => false,
         }
     }
@@ -293,6 +316,8 @@ impl Fetcher {
                 link.set_eviction_order(to.eviction_order);
                 self.mark_used(key, to);
                 return Some(Waiting {
+                    key: key.clone(),
+                    forms: self.forms.clone(),
                     outcome: outcome.clone(),
                     link: link.clone(),
                     own: None,
@@ -324,6 +349,8 @@ impl Fetcher {
         let (request, to) = (fetch_request(request), to.clone());
         tokio::spawn(async move { fetcher.fetch(place, request, &to, waiters).await });
         Some(Waiting {
+            key: key.clone(),
+            forms: self.forms.clone(),
             outcome: receiver,
             link,
             own: Some(own_receiver),
@@ -405,7 +432,7 @@ impl Fetcher {
                     {
                         waiters.tell(Outcome::Stale {
                             object: object.source(),
-                            failure: None,
+                            why: WhyStale::Late,
                         });
                     }
                     sent.await
@@ -415,7 +442,8 @@ impl Fetcher {
         let answer = match sent {
             Ok(answer) => answer,
             Err(why) => {
-                let stale = self.fail(&place, object, None).await;
+                let why_stale = WhyStale::NoResponse(why);
+                let stale = self.fail(&place, object, why_stale).await;
                 drop(place);
                 return waiters.tell(stale.unwrap_or(Outcome::NoResponse(why)));
             }
@@ -453,45 +481,39 @@ impl Fetcher {
                 status: response.status(),
                 from: from.clone(),
             };
-            let stale = self.fail(&place, object, Some(failure)).await;
+            let stale = self.fail(&place, object, WhyStale::Status(failure)).await;
             drop(place);
-            return match stale {
-                Some(stale) => waiters.tell(stale),
-                None => waiters.give(NotStored {
-                    response,
-                    detail,
-                    from,
-                }),
+            let response = NotStored {
+                response,
+                detail,
+                from,
             };
+            return waiters.give(response, stale.unwrap_or(Outcome::NotStored));
         }
         self.remove(&place).await;
         drop(place);
         if decision == FetchDecision::NotRefreshed {
             return waiters.tell(Outcome::Nothing);
         }
-        waiters.give(NotStored {
+        let response = NotStored {
             response,
             detail,
             from,
-        });
+        };
+        waiters.give(response, Outcome::NotStored);
     }
 
     /// Notes that a fetch has just failed. Gives what those who wait learn
-    /// when `object`, the one that was there, may still be served. `failure`
-    /// is what the upstream gave, if it gave a response.
-    async fn fail(
-        &self,
-        place: &Place,
-        object: Option<Reader>,
-        failure: Option<Failure>,
-    ) -> Option<Outcome> {
+    /// when `object`, the one that was there, may still be served. `why` is how
+    /// it failed.
+    async fn fail(&self, place: &Place, object: Option<Reader>, why: WhyStale) -> Option<Outcome> {
         let now = (self.clock)();
         let _change = place.link.change().await?;
         self.store.mark_failed(&place.key, now);
         let object = object.filter(|object| object.head().times.is_served_on_failure(now))?;
         Some(Outcome::Stale {
             object: object.source(),
-            failure,
+            why,
         })
     }
 
@@ -668,7 +690,8 @@ impl Fetcher {
                 // Trailers are not stored.
                 Ok(Err(_)) => Ok(()),
                 Err(_) => {
-                    self.fail(&place, None, None).await;
+                    let why = WhyStale::NoResponse(NoResponse::Broken);
+                    self.fail(&place, None, why).await;
                     // A request that comes now is not to join.
                     drop(place);
                     return;
@@ -1009,10 +1032,11 @@ enum Outcome {
         from: Authority,
     },
     /// The fetch failed or is late, and the object that was there may be
-    /// served. `failure` is what the upstream gave, if it gave a response.
+    /// served. Where the upstream gave a response, that goes to the request that
+    /// started the fetch if no form of the object answers it.
     Stale {
         object: Source,
-        failure: Option<Failure>,
+        why: WhyStale,
     },
     /// There is no object to give. The response goes to the request that
     /// started the fetch.
@@ -1022,14 +1046,26 @@ enum Outcome {
     NoResponse(NoResponse),
 }
 
+/// Why those who wait for a fetch may get the object that was there.
+#[derive(Clone)]
+enum WhyStale {
+    /// The fetch is late, and still runs.
+    Late,
+    /// The upstream gave a response that says that it failed.
+    Status(Failure),
+    /// The upstream gave no response.
+    NoResponse(NoResponse),
+}
+
 impl Outcome {
-    /// Whether there is a file to read.
-    fn has_file(&self) -> bool {
+    /// Whether there is a file to read. A stale object has one for a request
+    /// with these headers where a form of it answers that.
+    fn has_file(&self, request: &HeaderMap) -> bool {
         match self {
-            Self::Stored { .. }
-            | Self::TooLarge { .. }
-            | Self::Refreshed { .. }
-            | Self::Stale { .. } => true,
+            Self::Stored { .. } | Self::TooLarge { .. } | Self::Refreshed { .. } => true,
+            Self::Stale { object, .. } => {
+                policy::decide_form(request, &object.reader().forms()).is_some()
+            }
             Self::NotStored | Self::Nothing | Self::NoResponse(_) => false,
         }
     }
@@ -1049,15 +1085,17 @@ impl Waiters {
     }
 
     /// Gives a response that is not stored to the request that started the
-    /// fetch, if that one still waits.
-    fn give(self, response: NotStored) {
+    /// fetch, if that one still waits, and tells everyone `outcome`.
+    fn give(self, response: NotStored, outcome: Outcome) {
         let _ = self.own.send(response);
-        self.outcome.send_replace(Some(Outcome::NotStored));
+        self.outcome.send_replace(Some(outcome));
     }
 }
 
 /// A request that waits for a fetch.
 pub struct Waiting {
+    key: Key,
+    forms: Queue,
     outcome: watch::Receiver<Option<Outcome>>,
     link: Arc<Link>,
     /// Gives a response that is not stored, to the request that started the
@@ -1071,47 +1109,77 @@ impl Waiting {
         self.own.is_none()
     }
 
-    /// Waits for what the fetch gives. An object that was purged since is not
-    /// given: what the upstream sent for it is, and else nothing.
-    pub async fn fetched(mut self) -> Result<Fetched, NoResponse> {
-        let outcome = match self.outcome.wait_for(Option::is_some).await {
-            Ok(outcome) => outcome.clone(),
-            Err(_) => None,
-        };
-        let is_purged = self.link.is_cut();
-        match outcome {
-            Some(Outcome::Stored { object, from }) => Ok(Fetched::Stored {
-                object: object.reader(),
-                detail: is_purged.then_some("purged"),
-                from,
-            }),
-            Some(Outcome::TooLarge { object, from }) => Ok(Fetched::Stored {
-                object: object.reader(),
-                detail: Some(NotStoredReason::TooLarge.token()),
-                from,
-            }),
-            Some(Outcome::Refreshed { .. } | Outcome::Stale { .. }) if is_purged => {
-                Ok(Fetched::Nothing)
-            }
-            Some(Outcome::Refreshed { object, from }) => Ok(Fetched::Refreshed {
-                object: object.reader(),
-                from,
-            }),
-            Some(Outcome::Stale { object, failure }) => Ok(Fetched::Stale {
-                object: object.reader(),
-                failure,
-            }),
-            Some(Outcome::Nothing) => Ok(Fetched::Nothing),
-            Some(Outcome::NotStored) => match self.own {
-                Some(own) => own
-                    .await
-                    .map(Fetched::NotStored)
-                    .map_err(|_| NoResponse::Broken),
-                None => Ok(Fetched::Nothing),
-            },
-            Some(Outcome::NoResponse(why)) => Err(why),
-            None => Err(NoResponse::Broken),
+    /// Waits for what the fetch gives to the request that waits, which has these
+    /// headers. An object that was purged since is not given: what the upstream
+    /// sent for it is, and else nothing.
+    ///
+    /// Where no form of an object answers the request, that one is given
+    /// nothing if the fetch stored or refreshed the object. A stale object
+    /// counts as absent for it: it waits on while the fetch is late, and gets
+    /// what a failure gives without an object.
+    pub async fn fetched(mut self, request: &HeaderMap) -> Result<Fetched, NoResponse> {
+        loop {
+            let told = self.outcome.wait_for(Option::is_some).await;
+            let Some(outcome) = told.ok().and_then(|outcome| outcome.clone()) else {
+                return Err(NoResponse::Broken);
+            };
+            let is_purged = self.link.is_cut();
+            let answering =
+                |object: Source| Answering::of(object.reader(), &self.key, request, &self.forms);
+            let stored = |object, detail, from| {
+                answering(object).map_or(Fetched::Unanswered, |object| Fetched::Stored {
+                    object,
+                    detail,
+                    from,
+                })
+            };
+            return Ok(match outcome {
+                Outcome::Stored { object, from } => {
+                    stored(object, is_purged.then_some("purged"), from)
+                }
+                Outcome::TooLarge { object, from } => {
+                    stored(object, Some(NotStoredReason::TooLarge.token()), from)
+                }
+                Outcome::Refreshed { .. } if is_purged => Fetched::Nothing,
+                Outcome::Refreshed { object, from } => {
+                    answering(object).map_or(Fetched::Unanswered, |object| Fetched::Refreshed {
+                        object,
+                        from,
+                    })
+                }
+                Outcome::Stale { object, why } => match (answering(object), why) {
+                    (Some(_), _) if is_purged => Fetched::Nothing,
+                    (Some(object), why) => Fetched::Stale {
+                        object,
+                        failure: match why {
+                            WhyStale::Status(failure) => Some(failure),
+                            WhyStale::Late | WhyStale::NoResponse(_) => None,
+                        },
+                    },
+                    (None, WhyStale::Late) => {
+                        let changed = self.outcome.changed().await;
+                        changed.map_err(|_| NoResponse::Broken)?;
+                        continue;
+                    }
+                    (None, WhyStale::Status(_)) => match self.own {
+                        Some(own) => Self::own_response(own).await?,
+                        None => Fetched::Unanswered,
+                    },
+                    (None, WhyStale::NoResponse(why)) => return Err(why),
+                },
+                Outcome::NotStored => match self.own {
+                    Some(own) => Self::own_response(own).await?,
+                    None => Fetched::Nothing,
+                },
+                Outcome::Nothing => Fetched::Nothing,
+                Outcome::NoResponse(why) => return Err(why),
+            });
         }
+    }
+
+    async fn own_response(own: oneshot::Receiver<NotStored>) -> Result<Fetched, NoResponse> {
+        let response = own.await.map_err(|_| NoResponse::Broken)?;
+        Ok(Fetched::NotStored(response))
     }
 }
 
@@ -1348,10 +1416,10 @@ mod tests {
             .unwrap();
         let object = writer.source();
         let from = Authority::from_static("192.0.2.10:8080");
-        let failure = Some(Failure {
+        let failure = Failure {
             status: StatusCode::BAD_GATEWAY,
             from: from.clone(),
-        });
+        };
         for (outcome, before, after) in [
             (
                 Outcome::Stored {
@@ -1377,7 +1445,14 @@ mod tests {
                 "refreshed",
                 "nothing",
             ),
-            (Outcome::Stale { object, failure }, "stale", "nothing"),
+            (
+                Outcome::Stale {
+                    object,
+                    why: WhyStale::Status(failure),
+                },
+                "stale",
+                "nothing",
+            ),
             (Outcome::Nothing, "nothing", "nothing"),
         ] {
             for (is_cut, expected) in [(false, before), (true, after)] {
@@ -1386,23 +1461,153 @@ mod tests {
                 if is_cut {
                     link.cut();
                 }
-                let waiting = Waiting {
-                    outcome: receiver,
-                    link,
-                    own: None,
-                };
-                let (got, named) = match waiting.fetched().await {
+                let waiting = waiting(&key, receiver, link);
+                let (got, named) = match waiting.fetched(&HeaderMap::new()).await {
                     Ok(Fetched::Stored { detail, from, .. }) => {
                         (detail.unwrap_or("stored"), Some(from))
                     }
                     Ok(Fetched::Refreshed { from, .. }) => ("refreshed", Some(from)),
                     Ok(Fetched::Stale { failure, .. }) => ("stale", failure.map(|by| by.from)),
                     Ok(Fetched::Nothing) => ("nothing", None),
-                    Ok(Fetched::NotStored(_)) | Err(_) => ("something else", None),
+                    Ok(Fetched::NotStored(_) | Fetched::Unanswered) | Err(_) => {
+                        ("something else", None)
+                    }
                 };
                 assert_eq!(got, expected, "{before}, purged: {is_cut}");
                 let expected = (got != "nothing").then_some(&from);
                 assert_eq!(named.as_ref(), expected, "{before}, purged: {is_cut}");
+            }
+        }
+    }
+
+    /// A request that waits for a fetch of another for the object with this key.
+    fn waiting(key: &Key, outcome: watch::Receiver<Option<Outcome>>, link: Arc<Link>) -> Waiting {
+        Waiting {
+            key: key.clone(),
+            forms: Queue::default(),
+            outcome,
+            link,
+            own: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn who_waits_gets_an_object_only_where_a_form_of_it_answers() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = open(&dir, now);
+        let key = Key::new("www.example.com", "/");
+        let writer = store.write(&key, head(over_at(now)), Coding::Gzip).await;
+        let object = writer.unwrap().source();
+        let from = Authority::from_static("192.0.2.10:8080");
+        let failure = Failure {
+            status: StatusCode::BAD_GATEWAY,
+            from: from.clone(),
+        };
+        let stale = |why| Outcome::Stale {
+            object: object.clone(),
+            why,
+        };
+        let stored = Outcome::Stored {
+            object: object.clone(),
+            from: from.clone(),
+        };
+        let too_large = Outcome::TooLarge {
+            object: object.clone(),
+            from: from.clone(),
+        };
+        let refreshed = Outcome::Refreshed {
+            object: object.clone(),
+            from,
+        };
+        for (outcome, is_cut, answered, unanswered) in [
+            (stored.clone(), false, "stored", "unanswered"),
+            (stored, true, "stored", "unanswered"),
+            (too_large, false, "stored", "unanswered"),
+            (refreshed.clone(), false, "refreshed", "unanswered"),
+            (refreshed, true, "nothing", "nothing"),
+            (stale(WhyStale::Late), false, "stale", "waits"),
+            (stale(WhyStale::Late), true, "nothing", "waits"),
+            (
+                stale(WhyStale::Status(failure)),
+                false,
+                "stale",
+                "unanswered",
+            ),
+            (
+                stale(WhyStale::NoResponse(NoResponse::NotInTime)),
+                false,
+                "stale",
+                "no response",
+            ),
+            (
+                stale(WhyStale::NoResponse(NoResponse::NotInTime)),
+                true,
+                "nothing",
+                "no response",
+            ),
+        ] {
+            for (accepted, expected) in [("gzip", answered), ("br", unanswered)] {
+                let (_sender, receiver) = watch::channel(Some(outcome.clone()));
+                let link = Arc::new(Link::default());
+                if is_cut {
+                    link.cut();
+                }
+                let request = header_map(&[("accept-encoding", accepted)]);
+                let fetched = waiting(&key, receiver, link).fetched(&request);
+                let got = tokio::select! {
+                    biased;
+                    fetched = fetched => match fetched {
+                        Ok(Fetched::Stored { .. }) => "stored",
+                        Ok(Fetched::Refreshed { .. }) => "refreshed",
+                        Ok(Fetched::Stale { .. }) => "stale",
+                        Ok(Fetched::NotStored(_)) => "the response",
+                        Ok(Fetched::Unanswered) => "unanswered",
+                        Ok(Fetched::Nothing) => "nothing",
+                        Err(NoResponse::NotInTime) => "no response",
+                        Err(_) => "another reason",
+                    },
+                    () = ready(()) => "waits",
+                };
+                assert_eq!(got, expected, "{answered}, {accepted}, purged: {is_cut}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn who_waits_on_while_a_fetch_is_late_gets_what_it_gives_in_the_end() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = open(&dir, now);
+        let key = Key::new("www.example.com", "/");
+        let gzip = store.write(&key, head(over_at(now)), Coding::Gzip).await;
+        let identity = store
+            .write(&key, head(over_at(now)), Coding::Identity)
+            .await;
+        for is_told in [true, false] {
+            let (told, receiver) = watch::channel(Some(Outcome::Stale {
+                object: gzip.as_ref().unwrap().source(),
+                why: WhyStale::Late,
+            }));
+            let request = HeaderMap::new();
+            let mut fetched = pin!(waiting(&key, receiver, Arc::default()).fetched(&request));
+            tokio::select! {
+                biased;
+                _ = &mut fetched => panic!("the fetch still runs"),
+                () = ready(()) => {}
+            }
+            if is_told {
+                told.send_replace(Some(Outcome::Stored {
+                    object: identity.as_ref().unwrap().source(),
+                    from: Authority::from_static("192.0.2.10:8080"),
+                }));
+            }
+            drop(told);
+            let fetched = fetched.await;
+            if is_told {
+                assert!(matches!(fetched, Ok(Fetched::Stored { .. })));
+            } else {
+                assert!(matches!(fetched, Err(NoResponse::Broken)));
             }
         }
     }
@@ -1419,14 +1624,16 @@ mod tests {
             .await
             .unwrap();
         let object = writer.source();
+        let writer = store.write(&key, head(over_at(now)), Coding::Gzip).await;
+        let in_gzip = writer.unwrap().source();
         let from = Authority::from_static("192.0.2.10:8080");
-        assert!(!fetcher.has_file(&key), "nothing runs");
+        assert!(!fetcher.has_file(&key, &HeaderMap::new()), "nothing runs");
 
         let (told, outcome) = watch::channel(None);
         let link = Arc::new(Link::default());
         let fetch = Occupant::Fetch { outcome, link };
         fetcher.running.lock().insert(key.clone(), fetch);
-        assert!(!fetcher.has_file(&key), "it has no head");
+        assert!(!fetcher.has_file(&key, &HeaderMap::new()), "it has no head");
         for (outcome, expected) in [
             (
                 Outcome::Stored {
@@ -1452,24 +1659,31 @@ mod tests {
             (
                 Outcome::Stale {
                     object,
-                    failure: None,
+                    why: WhyStale::Late,
                 },
                 true,
+            ),
+            (
+                Outcome::Stale {
+                    object: in_gzip,
+                    why: WhyStale::Late,
+                },
+                false,
             ),
             (Outcome::NotStored, false),
             (Outcome::Nothing, false),
             (Outcome::NoResponse(NoResponse::NotInTime), false),
         ] {
             told.send_replace(Some(outcome));
-            assert_eq!(fetcher.has_file(&key), expected);
+            assert_eq!(fetcher.has_file(&key, &HeaderMap::new()), expected);
         }
 
         let other = Key::new("www.example.com", "/other");
-        assert!(!fetcher.has_file(&other));
+        assert!(!fetcher.has_file(&other, &HeaderMap::new()));
         let Ok((_place, _)) = fetcher.running.take_for_purge(&key) else {
             panic!("no other purge runs");
         };
-        assert!(!fetcher.has_file(&key), "a purge runs");
+        assert!(!fetcher.has_file(&key, &HeaderMap::new()), "a purge runs");
     }
 
     #[tokio::test]

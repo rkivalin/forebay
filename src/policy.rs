@@ -375,6 +375,37 @@ pub fn decide_object(object: &ObjectState, now: SystemTime) -> ObjectDecision {
     ObjectDecision::NeedsFetch
 }
 
+/// What happens to a request that finds an object of which no form
+/// [answers](decide_form) it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnansweredDecision {
+    /// It is passed.
+    Pass {
+        /// Whether a fetch is to run in the background.
+        needs_fetch: bool,
+    },
+    /// It gets what a request gets that finds no object.
+    AsIfAbsent,
+}
+
+/// Says what happens to a request that no form of an object answers. `object` is
+/// what the object is to it otherwise.
+///
+/// It is passed where it would get the object, but not while a failure holds
+/// back the next fetch: the object counts as absent for it then.
+pub fn decide_unanswered(object: ObjectDecision) -> UnansweredDecision {
+    match object {
+        ObjectDecision::Fresh => UnansweredDecision::Pass { needs_fetch: false },
+        ObjectDecision::Stale {
+            needs_fetch: true, ..
+        } => UnansweredDecision::Pass { needs_fetch: true },
+        ObjectDecision::Stale {
+            needs_fetch: false, ..
+        }
+        | ObjectDecision::NeedsFetch => UnansweredDecision::AsIfAbsent,
+    }
+}
+
 /// What happens to a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RequestDecision {
@@ -2178,6 +2209,28 @@ mod tests {
             };
             let decision = decide_object(&object, at(now));
             assert_eq!(decision, expected, "{distances:?} {failed:?} at {now}");
+        }
+    }
+
+    #[test]
+    fn a_request_that_no_form_answers_is_passed_unless_a_failure_holds_back_a_fetch() {
+        // Fresh until 60, revalidated in the background until 80, and served on
+        // a failure until 100.
+        let times = times([0, 60, 80, 100, 200]);
+        let pass = |needs_fetch| UnansweredDecision::Pass { needs_fetch };
+        for (now, failed, expected) in [
+            (59, None, pass(false)),
+            (59, Some(55), pass(false)),
+            (60, None, pass(true)),
+            (79, Some(69), pass(true)),
+            (79, Some(70), UnansweredDecision::AsIfAbsent),
+            (80, Some(71), UnansweredDecision::AsIfAbsent),
+            (80, None, UnansweredDecision::AsIfAbsent),
+            (100, Some(99), UnansweredDecision::AsIfAbsent),
+        ] {
+            let failed = failed.map(at);
+            let object = decide_object(&ObjectState { times, failed }, at(now));
+            assert_eq!(decide_unanswered(object), expected, "{now} {failed:?}");
         }
     }
 

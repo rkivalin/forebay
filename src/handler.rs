@@ -24,13 +24,13 @@ use crate::{
     Clock,
     config::{Route, UpstreamHost},
     fetch::{
-        Answer, Destination, Fetched, Fetcher, NoResponse, NotStored, Timeouts, UpstreamBody,
-        add_date, ask_for_no_encoding, has_unknown_coding,
+        Answer, Answering, Destination, Fetched, Fetcher, NoResponse, NotStored, Timeouts,
+        UpstreamBody, add_date, ask_for_no_encoding, has_unknown_coding,
     },
     forms::Queue,
     policy::{
-        self, Coding, Key, ObjectDecision, ObjectState, Part, PartDecision, PassReason,
-        RequestDecision, RouteTimes, StaleReason,
+        self, Coding, Key, LookedUpPass, ObjectDecision, ObjectState, Part, PartDecision,
+        PassReason, RequestDecision, RouteTimes, StaleReason, UnansweredDecision,
     },
     route,
     store::{Reader, Store},
@@ -89,6 +89,10 @@ const NOT_IN_TIME: OwnResponse = (
     StatusCode::GATEWAY_TIMEOUT,
     "the upstream did not respond in time\n",
 );
+
+/// Why the upstream is asked, as `Cache-Status` has it, when there is an object
+/// and no form of it answers the request.
+const NO_FORM: &str = "vary-miss";
 
 /// Where the body of a response comes from.
 enum Content {
@@ -165,6 +169,7 @@ pub struct Handler {
     rules: RwLock<Rules>,
     store: Store,
     clock: Clock,
+    forms: Queue,
     fetcher: Fetcher,
 }
 
@@ -179,7 +184,8 @@ impl Handler {
     ) -> Self {
         Self {
             rules: RwLock::new(Rules::new(routes, purge_token, &[])),
-            fetcher: Fetcher::new(store.clone(), clock.clone(), forms),
+            fetcher: Fetcher::new(store.clone(), clock.clone(), forms.clone()),
+            forms,
             store,
             clock,
         }
@@ -284,67 +290,82 @@ impl Handler {
         let (fwd, waiting) = loop {
             // Before the store is asked: the object of a fetch that ends in
             // between is found there.
-            let is_beyond_reach = is_far && !self.fetcher.has_file(key);
+            let is_beyond_reach = is_far && !self.fetcher.has_file(key, request.headers());
             // In this order: a failure that the state has is not after `now`.
             let object = self.store.state(key);
             let now = (self.clock)();
+            // Why the upstream is asked when the object counts as absent.
+            let mut absence = "uri-miss";
             if let Some(object) = object
                 && let Some((reader, decision)) =
                     self.read(key, object, now, to.eviction_order).await
             {
-                log.cache = Some("hit");
-                let mut member = Member {
-                    is_hit: true,
-                    ttl: Some(reader.head().times.ttl(now)),
-                    ..Member::default()
-                };
-                if let ObjectDecision::Stale {
-                    reason,
-                    needs_fetch,
-                } = decision
-                {
-                    log.cache = Some("stale");
-                    member.detail = Some(reason.token());
-                    if needs_fetch {
-                        // When the store has changed, a fetch or a purge
-                        // has just ended, and when a purge runs, the object
-                        // is as good as gone.
-                        let _ = self.fetcher.join(key, Some(object), &request, to);
+                // When the store has changed, a fetch or a purge has just
+                // ended, and when a purge runs, the object is as good as gone.
+                let start_fetch = || drop(self.fetcher.join(key, Some(object), &request, to));
+                let ttl = reader.head().times.ttl(now);
+                if let Some(object) = Answering::of(reader, key, request.headers(), &self.forms) {
+                    log.cache = Some("hit");
+                    let mut member = Member {
+                        is_hit: true,
+                        ttl: Some(ttl),
+                        ..Member::default()
+                    };
+                    if let ObjectDecision::Stale {
+                        reason,
+                        needs_fetch,
+                    } = decision
+                    {
+                        log.cache = Some("stale");
+                        member.detail = Some(reason.token());
+                        if needs_fetch {
+                            start_fetch();
+                        }
                     }
+                    return Ok((object_response(&request, object, now, log), member));
                 }
-                return Ok((object_response(&request, reader, now, log), member));
+                match policy::decide_unanswered(decision) {
+                    UnansweredDecision::Pass { needs_fetch } => {
+                        if needs_fetch {
+                            start_fetch();
+                        }
+                        log.cache = Some("miss");
+                        return self.pass_unanswered(request, to, log).await;
+                    }
+                    UnansweredDecision::AsIfAbsent => absence = NO_FORM,
+                }
             }
             log.cache = Some("miss");
-            // An object that would be served and was not given counts as
-            // absent.
+            // An object that would be served and was not given, or has no form
+            // for the request, counts as absent.
             let is_absent = object.is_none_or(|object| {
                 policy::decide_object(&object, now) != ObjectDecision::NeedsFetch
             });
             if is_head && is_absent {
                 let response = self.pass(request, to, log).await?.response;
-                let member = Member::forwarded("uri-miss", response.status());
+                let member = Member::forwarded(absence, response.status());
                 return Ok((response.map(Content::Upstream), member));
             }
             if is_absent && is_beyond_reach {
                 let answer = self.pass_looked_up(request, to, log).await?;
-                return Ok(from_upstream(answer.response, "uri-miss", Some("range")));
+                return Ok(from_upstream(answer.response, absence, Some("range")));
             }
             if let Some(waiting) = self.fetcher.join(key, object, &request, to) {
-                break (if is_absent { "uri-miss" } else { "stale" }, waiting);
+                break (if is_absent { absence } else { "stale" }, waiting);
             }
             self.fetcher.purge_is_over(key).await;
         };
 
         let has_joined = waiting.has_joined();
-        let fetched = waiting.fetched().await.map_err(no_response)?;
+        let fetched = waiting.fetched(request.headers()).await;
         let now = (self.clock)();
-        let (reader, member) = match fetched {
+        let (object, member) = match fetched.map_err(no_response)? {
             Fetched::Stored {
                 object,
                 detail,
                 from,
             } => {
-                if is_far_from_what_is_written(&request, &object) {
+                if is_far_from_what_is_written(&request, &object.reader) {
                     let answer = self.pass_looked_up(request, to, log).await?;
                     return Ok(from_upstream(answer.response, "partial", None));
                 }
@@ -352,7 +373,7 @@ impl Handler {
                 let member = Member {
                     is_stored: detail.is_none(),
                     detail,
-                    ..Member::stored(fwd, object.head().status, has_joined)
+                    ..Member::stored(fwd, object.reader.head().status, has_joined)
                 };
                 (object, member)
             }
@@ -370,7 +391,7 @@ impl Handler {
                     fwd: Some(fwd),
                     fwd_status,
                     has_joined,
-                    ttl: Some(object.head().times.ttl(now)),
+                    ttl: Some(object.reader.head().times.ttl(now)),
                     detail: Some(StaleReason::IfError.token()),
                     ..Member::default()
                 };
@@ -401,11 +422,12 @@ impl Handler {
                 };
                 return Ok((upstream_response(response, decision, now), member));
             }
+            Fetched::Unanswered => return self.pass_unanswered(request, to, log).await,
             Fetched::Nothing => {
                 return self.pass_after_a_fetch(request, to, fwd, log).await;
             }
         };
-        Ok((object_response(&request, reader, now, log), member))
+        Ok((object_response(&request, object, now, log), member))
     }
 
     /// Gives a reader of the object with this key and says what the object is,
@@ -447,16 +469,33 @@ impl Handler {
         Ok(from_upstream(answer.response, fwd, detail))
     }
 
-    /// Passes a request that was looked up. A GET with a `Range` asks for no
-    /// encoding: the client counts its bytes in the form that an object has.
+    /// Passes a request that would get an object if a form of that answered it.
+    async fn pass_unanswered(
+        &self,
+        request: Request<Incoming>,
+        to: &Destination,
+        log: &mut LogLine,
+    ) -> Result<(Response<Content>, Member), OwnResponse> {
+        let answer = self.pass_looked_up(request, to, log).await?;
+        Ok(from_upstream(answer.response, NO_FORM, None))
+    }
+
+    /// Passes a request that was looked up.
     async fn pass_looked_up(
         &self,
         mut request: Request<Incoming>,
         to: &Destination,
         log: &mut LogLine,
     ) -> Result<Answer, OwnResponse> {
-        if request.method() == Method::GET && request.headers().contains_key(header::RANGE) {
-            ask_for_no_encoding(request.headers_mut());
+        let decision = policy::decide_looked_up_pass(request.method(), request.headers());
+        let headers = request.headers_mut();
+        match decision {
+            LookedUpPass::AsItCame => {}
+            LookedUpPass::PartOfIdentity => ask_for_no_encoding(headers),
+            LookedUpPass::Whole => {
+                headers.remove(header::RANGE);
+                headers.remove(header::IF_RANGE);
+            }
         }
         self.pass(request, to, log).await
     }
@@ -890,13 +929,12 @@ fn upstream_response(
 /// match the object. hyper leaves the body out for a HEAD.
 fn object_response<B>(
     request: &Request<B>,
-    reader: Reader,
+    Answering { reader, coding }: Answering,
     now: SystemTime,
     log: &mut LogLine,
 ) -> Response<Content> {
     let head = reader.head();
     let forms = reader.forms();
-    let coding = policy::decide_form(request.headers(), &forms).unwrap_or(Coding::Identity);
     let is_made = forms.first().is_none_or(|sent| sent.coding != coding);
     let mut headers = policy::form_headers(head.status, &head.headers, coding, is_made);
     let age = head.times.age(now).into();
@@ -912,8 +950,7 @@ fn object_response<B>(
         return outside_response(length, now);
     }
     headers.insert(header::AGE, age);
-    let form = forms.iter().find(|form| form.coding == coding);
-    if let Some(length) = form.and_then(|form| form.length) {
+    if let Some(length) = length_of_form(&reader, coding) {
         headers.insert(header::CONTENT_LENGTH, length.into());
     }
     let mut response = Response::new(());
@@ -928,19 +965,26 @@ fn object_response<B>(
     response.map(|()| Content::Object(ObjectBody::new(reader)))
 }
 
-/// How much of the body of an object answers a request that has no conditions
-/// that match it.
+/// The length of the form of an object with this coding, or `None` when there is
+/// none or its length is not known. A response that is still written has the
+/// length that its headers say.
+fn length_of_form(reader: &Reader, coding: Coding) -> Option<u64> {
+    let forms = reader.forms();
+    let form = forms.iter().find(|form| form.coding == coding)?;
+    form.length
+        .or_else(|| policy::content_length(&reader.head().headers))
+}
+
+/// How much of the identity form of an object answers a request that has no
+/// conditions that match it.
 fn part_of_object<B>(request: &Request<B>, reader: &Reader) -> PartDecision {
     let head = reader.head();
-    let length = reader
-        .body_length()
-        .or_else(|| policy::content_length(&head.headers));
     policy::decide_part(
         request.method(),
         request.headers(),
         head.status,
         &head.headers,
-        length,
+        length_of_form(reader, Coding::Identity),
     )
 }
 
@@ -1008,6 +1052,7 @@ fn own_response((status, text): OwnResponse, now: SystemTime) -> Response<Conten
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
+    use http_body_util::{BodyExt, Collected};
     use tempfile::TempDir;
 
     use crate::{
@@ -1069,12 +1114,7 @@ mod tests {
         let mut writer = store.write(&key, head(), Coding::Identity).await.unwrap();
         writer.write("some text".into()).await.unwrap();
         writer.end(NOW, || 0).await.unwrap();
-        let object = store.read(&key).await.unwrap().unwrap();
-        let body = object.body_number().unwrap();
-        let mut form = store.write_form(Coding::Brotli).await.unwrap();
-        form.write("short".into()).await.unwrap();
-        let added = store.add_form(&key, body, form, NOW, |_| true).await;
-        assert_eq!(added.unwrap(), Addition::Added);
+        add_form(&store, &key, Coding::Brotli, "short").await;
 
         // As after a 304, before the first byte is copied.
         let object = store.read(&key).await.unwrap().unwrap();
@@ -1088,12 +1128,133 @@ mod tests {
             let request = Request::get("/").header(header::ACCEPT_ENCODING, accepted);
             let request = request.body(()).unwrap();
             let reader = writer.source().reader();
-            let response = object_response(&request, reader, NOW, &mut log());
+            let forms = Queue::default();
+            let answering = Answering::of(reader, &key, request.headers(), &forms).unwrap();
+            let response = object_response(&request, answering, NOW, &mut log());
             let headers = response.headers();
             let sent = headers.get(header::CONTENT_ENCODING);
             assert_eq!(sent.map(|coding| coding.to_str().unwrap()), coding);
             assert_eq!(headers[header::CONTENT_LENGTH], length, "{accepted}");
             assert_eq!(headers[header::ETAG], etag, "{accepted}");
+        }
+    }
+
+    /// Adds a form with this coding and this body to the object with this key.
+    async fn add_form(store: &Store, key: &Key, coding: Coding, body: &'static str) {
+        let object = store.read(key).await.unwrap().unwrap();
+        let mut form = store.write_form(coding).await.unwrap();
+        form.write(body.into()).await.unwrap();
+        let number = object.body_number().unwrap();
+        let added = store.add_form(key, number, form, NOW, |_| true).await;
+        assert_eq!(added.unwrap(), Addition::Added);
+    }
+
+    #[tokio::test]
+    async fn a_request_gets_the_smallest_form_that_answers_it_with_the_headers_of_that() {
+        let dir = TempDir::new().unwrap();
+        let coding = |_: &Head| Some(Coding::Gzip);
+        let opened = Store::open(
+            dir.path(),
+            u64::MAX,
+            NOW,
+            |_| None,
+            coding,
+            |_, _| None::<()>,
+        );
+        let store = opened.unwrap().0;
+        let key = Key::new("www.example.com", "/");
+        let mut in_gzip = head();
+        let gzip = HeaderValue::from_static("gzip");
+        in_gzip.headers.insert(header::CONTENT_ENCODING, gzip);
+        in_gzip.headers.insert(header::CONTENT_LENGTH, 7.into());
+        let mut writer = store.write(&key, in_gzip, Coding::Gzip).await.unwrap();
+        writer.write("in gzip".into()).await.unwrap();
+        writer.end(NOW, || 0).await.unwrap();
+        add_form(&store, &key, Coding::Identity, "the whole text").await;
+        add_form(&store, &key, Coding::Brotli, "small").await;
+
+        let (strong, weak) = ("\"a\"", "W/\"a\"");
+        let accept = |codings| (header::ACCEPT_ENCODING, codings);
+        let range = |range| (header::RANGE, range);
+        let whole = "the whole text";
+        for (lines, status, etag, coding, content_range, body) in [
+            (&[][..], 200, weak, None, None, whole),
+            (
+                &[accept("gzip")],
+                200,
+                strong,
+                Some("gzip"),
+                None,
+                "in gzip",
+            ),
+            (&[accept("gzip, br")], 200, weak, Some("br"), None, "small"),
+            (
+                &[accept("gzip"), range("bytes=4-8")],
+                206,
+                weak,
+                None,
+                Some("bytes 4-8/14"),
+                "whole",
+            ),
+            (
+                &[range("bytes=-4")],
+                206,
+                weak,
+                None,
+                Some("bytes 10-13/14"),
+                "text",
+            ),
+            (
+                &[range("bytes=4-8"), (header::IF_RANGE, strong)],
+                200,
+                weak,
+                None,
+                None,
+                whole,
+            ),
+            (
+                &[accept("gzip"), (header::IF_NONE_MATCH, weak)],
+                304,
+                strong,
+                None,
+                None,
+                "",
+            ),
+            (
+                &[(header::IF_NONE_MATCH, strong)],
+                304,
+                weak,
+                None,
+                None,
+                "",
+            ),
+        ] {
+            let mut request = Request::new(());
+            for (name, value) in lines {
+                let value = HeaderValue::from_static(value);
+                request.headers_mut().insert(name, value);
+            }
+            let reader = store.read(&key).await.unwrap().unwrap();
+            let forms = Queue::default();
+            let object = Answering::of(reader, &key, request.headers(), &forms).unwrap();
+            let response = object_response(&request, object, NOW, &mut log());
+            assert_eq!(response.status(), status, "{lines:?}");
+            let line = |name| {
+                let line = response.headers().get(name);
+                line.map(|line| line.to_str().unwrap())
+            };
+            assert_eq!(line(header::ETAG), Some(etag), "{lines:?}");
+            assert_eq!(line(header::VARY), Some("Accept-Encoding"), "{lines:?}");
+            assert_eq!(line(header::CONTENT_ENCODING), coding, "{lines:?}");
+            assert_eq!(line(header::CONTENT_RANGE), content_range, "{lines:?}");
+            let is_identity = status != 304 && coding.is_none();
+            let ranges = is_identity.then_some("bytes");
+            assert_eq!(line(header::ACCEPT_RANGES), ranges, "{lines:?}");
+            let length = (status != 304).then(|| body.len().to_string());
+            assert_eq!(line(header::CONTENT_LENGTH), length.as_deref(), "{lines:?}");
+            let got = response.into_body().collect().await;
+            let got = got.ok().map(Collected::to_bytes);
+            assert_eq!(got.as_deref(), Some(body.as_bytes()), "{lines:?}");
         }
     }
 }

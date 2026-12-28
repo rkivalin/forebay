@@ -742,6 +742,38 @@ async fn a_pass_with_a_range_asks_for_no_encoding_whatever_its_connection_names(
 }
 
 #[tokio::test]
+async fn a_pass_goes_without_its_range_where_only_a_strong_tag_would_tell_the_forms_apart() {
+    let mut origin = Origin::start().await;
+    let forebay = start_for(origin.address()).await;
+    let accepted = ("accept-encoding", "gzip");
+    let range = ("range", "bytes=-5");
+    for (if_range, is_whole) in [
+        (MODIFIED, true),
+        // A date that forebay cannot read.
+        ("Tue, 1 Dec 2026 09:59:58 GMT", true),
+        ("W/\"a\"", true),
+        ("\"a\"", false),
+    ] {
+        let more = [("if-range", if_range), ("if-none-match", "\"b\"")];
+        let request = with(&[&[accepted, range], &more[..]].concat());
+        let (response, ()) = tokio::join!(send(&forebay, request), async {
+            let exchange = origin.request().await;
+            let mut expected = headers(&[("host", "www.example.com"), more[1]]);
+            expected.extend(headers(&if is_whole {
+                vec![accepted]
+            } else {
+                vec![("accept-encoding", "identity"), range, more[0]]
+            }));
+            assert_eq!(exchange.request.headers, expected);
+            exchange.answer(fresh("passed"));
+        });
+        let member = "forebay; fwd=uri-miss; fwd-status=200; detail=range";
+        assert_eq!(cache_status(&response), member);
+        assert_eq!(status_and_text(response).await.1, "passed");
+    }
+}
+
+#[tokio::test]
 async fn a_part_of_a_body_whose_length_is_not_known_yet_is_the_whole() {
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
