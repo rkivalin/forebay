@@ -5,14 +5,14 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype and **not ready for use**. It has the nine milestones of
+It is a prototype and **not ready for use**. It has the ten milestones of
 [doc/design.md](doc/design.md):
 
 - It stores the response to a GET where the headers of the origin allow it
   and say for how long, and answers from the object while that is fresh, also
   after a restart.
-- Many requests for one missing object cost the origin one request, and every
-  client gets the body while it arrives.
+- Many requests for one missing object that accept the same content codings cost
+  the origin one request, and every client gets the body while it arrives.
 - It asks the origin whether a stale 200 still stands when that has an
   `ETag` or a `Last-Modified`, and keeps the body when the answer is a 304.
 - With `stale-while-revalidate` a client gets a stale object at once while
@@ -27,6 +27,12 @@ It is a prototype and **not ready for use**. It has the nine milestones of
   than 8 MB beyond what is there, or when it is counted from the end and
   nothing is there, forebay asks the origin for that part alone and does not
   store it. A request for several ranges gets the whole.
+- It asks the origin for Brotli and gzip where the client accepts them, and
+  stores a compressed response as it came. After that it makes a form without a
+  coding from it, of up to 100 MB and no more than a tenth of `size`, unless its
+  `Cache-Control` has `no-transform`. Until that is there, a request of a client
+  that does not accept the coding goes to the origin, and its response is not
+  stored.
 - It compresses what it stores with Brotli where that is worth it: a 200 of
   1 kB to 100 MB that is text, JavaScript, JSON, XML, SVG, WebAssembly or a TTF
   or OTF font, unless its `Cache-Control` has `no-transform`. The Brotli form is
