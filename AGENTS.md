@@ -52,18 +52,21 @@ from them, it says so, and the design holds.
   the types of a form and of its content coding, too, and those of a list of
   names, of a variant and of what says which object is meant.
 - `src/store.rs` has the cache directory: the file that marks it and holds
-  its lock, the format of the object files, each of which holds the origin's
-  form of an object, with or without a coding, and those that forebay made,
-  the sequences of forms that a file may have, the one who writes an object,
-  from a response or with some forms of another, the one who writes a form and
-  its addition to an object, those who read a form or a part of it, what a
-  start finds and removes, the keys that it gives of the objects that a function
-  chooses, and the eviction.
+  its lock, the format of the object files, each of which holds the key of an
+  object, the names and values of a variant, the origin's form, with or without
+  a coding, and those that forebay made, the sequences of forms that a file may
+  have, the one who writes an object, from a response or with some forms of
+  another, and removes what its key cannot have next to it, the one who writes
+  a form and its addition to an object, those who read a form or a part of it,
+  the removal of one object and of all that a key has, what a start finds and
+  removes, also of variants that do not go together, which of the objects it
+  gives that a function chooses, and the eviction.
 - `src/index.rs` keeps in memory what is stored: the size of each object,
   its times, its `eviction_order`, when it was last used, when a fetch for
   it last failed and the numbers of its file and of its body, which tell
-  whether it has changed, and the order in which they are evicted. It knows
-  nothing of forms.
+  whether it has changed, which objects are the variants of a key and by which
+  names, those that must go when another is stored, and the order in which
+  objects are evicted. It knows nothing of forms.
 - `src/upstream.rs` has the addresses of the upstreams. It keeps which of them
   are down, and tries to connect to those until it can.
 - `src/fetch.rs` sends the requests to the upstreams, and has the fetch: one

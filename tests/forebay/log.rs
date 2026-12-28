@@ -9,7 +9,7 @@ use std::{
 };
 
 use forebay::{
-    policy::{Coding, Key, Times},
+    policy::{Coding, Key, ObjectId, Times},
     store::{Head, Store, Writer},
 };
 use hyper::{HeaderMap, Method, Response, StatusCode, header::HOST};
@@ -385,8 +385,8 @@ async fn write_object(store: &Store, path: &str, now: SystemTime) -> Writer {
         status: StatusCode::OK,
         headers: HeaderMap::new(),
     };
-    let key = Key::new("www.example.com", path);
-    store.write(&key, head, Coding::Identity).await.unwrap()
+    let id = ObjectId::without_names(Key::new("www.example.com", path));
+    store.write(&id, head, Coding::Identity).await.unwrap()
 }
 
 /// Stores an object with this path in its key and no body.
@@ -400,7 +400,7 @@ async fn a_start_names_a_file_that_it_cannot_read_and_leaves_it_alone() {
     collect();
     let dir = TempDir::new().unwrap();
     let now = SystemTime::now();
-    let key = Key::new("www.example.com", "/");
+    let id = ObjectId::without_names(Key::new("www.example.com", "/"));
     store_object(&open_store(dir.path(), u64::MAX, now), "/", now).await;
     let files = object_files(dir.path());
     fs::set_permissions(&files[0], Permissions::from_mode(0o000)).unwrap();
@@ -410,7 +410,7 @@ async fn a_start_names_a_file_that_it_cannot_read_and_leaves_it_alone() {
     }
 
     let store = open_store(dir.path(), u64::MAX, now);
-    assert_eq!(store.state(&key), None);
+    assert_eq!(store.state(&id), None);
     assert_eq!(object_files(dir.path()), files);
     let expected = format!(
         "WARN forebay::store: cannot read {}: Permission denied (os error 13)",
@@ -425,7 +425,7 @@ async fn a_start_names_a_file_that_it_cannot_read_and_leaves_it_alone() {
     fs::set_permissions(&files[0], Permissions::from_mode(0o600)).unwrap();
     drop(store);
     let store = open_store(dir.path(), u64::MAX, now);
-    assert!(store.state(&key).is_some());
+    assert!(store.state(&id).is_some());
 }
 
 #[tokio::test]
@@ -510,7 +510,8 @@ fn a_file_that_cannot_be_removed_to_make_room_is_named() {
         eprintln!("nothing is checked: this user may remove every file");
         return;
     }
-    assert!(store.state(&Key::new("www.example.com", "/")).is_some());
+    let id = ObjectId::without_names(Key::new("www.example.com", "/"));
+    assert!(store.state(&id).is_some());
     let expected = format!(
         "WARN forebay::store: cannot remove {}: Permission denied (os error 13)",
         file.display()

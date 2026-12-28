@@ -11,7 +11,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::policy::{ObjectState, Times};
+use crate::policy::{MAX_VARIANTS, Names, ObjectState, Times};
 
 /// What is known of an object without reading its file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,8 +38,32 @@ pub struct Version {
     pub body: u64,
 }
 
-/// The objects by 128 bits of the hash of their keys, and the sum of their
-/// sizes.
+/// Which object of which key an object is, by ids. An id is 128 bits of the hash
+/// of what an object is named by.
+#[derive(Clone, Debug)]
+pub struct Place {
+    pub id: u128,
+    /// The id that the object without names of its key has, whether that is there
+    /// or not. For that object it is `id`.
+    pub key: u128,
+    /// Those of a variant. They are empty for an object without names.
+    pub names: Names,
+}
+
+#[cfg(test)]
+impl Place {
+    /// That of the object without names that has this id.
+    fn without_names(id: u128) -> Self {
+        let names = Names::default();
+        Self { id, key: id, names }
+    }
+}
+
+/// The objects by their ids, the sum of their sizes, and which of them are the
+/// variants of a key.
+///
+/// A key has either an object without names or variants by one list of names, and
+/// no more than [`MAX_VARIANTS`].
 #[derive(Default)]
 pub struct Index {
     objects: RwLock<Objects>,
@@ -52,15 +76,69 @@ pub struct Index {
 #[derive(Default)]
 struct Objects {
     entries: HashMap<u128, Entry>,
+    /// By the key of their [`Place`]. Only keys that have variants are here.
+    variants: HashMap<u128, Variants>,
     size: u64,
     /// The last number that a file or a body got.
     last_number: u64,
+}
+
+/// The variants of a key, of which there is at least one.
+struct Variants {
+    names: Names,
+    ids: Vec<u128>,
 }
 
 impl Objects {
     fn next_number(&mut self) -> u64 {
         self.last_number += 1;
         self.last_number
+    }
+
+    /// The objects that cannot stay next to one with this place: all that its key
+    /// has by another list of names, or by none where this one has names, and
+    /// those of its other variants that are too many, which are the ones that
+    /// were used longest ago.
+    fn displaced_by(&self, place: &Place) -> Vec<u128> {
+        let variants = self.variants.get(&place.key);
+        if let Some(variants) = variants
+            && variants.names == place.names
+        {
+            let last_used = |id: &u128| {
+                let entry = self.entries.get(id);
+                entry.map(|entry| entry.last_used.load(Ordering::Relaxed))
+            };
+            let mut others = variants.ids.clone();
+            others.retain(|id| *id != place.id);
+            others.sort_by_key(last_used);
+            others.truncate((others.len() + 1).saturating_sub(MAX_VARIANTS));
+            return others;
+        }
+        let mut all = self.of_key(place.key);
+        all.retain(|id| *id != place.id);
+        all
+    }
+
+    fn of_key(&self, key: u128) -> Vec<u128> {
+        let variants = self.variants.get(&key);
+        let mut all = variants.map_or_else(Vec::new, |variants| variants.ids.clone());
+        if self.entries.contains_key(&key) {
+            all.push(key);
+        }
+        all
+    }
+
+    fn remove(&mut self, id: u128) {
+        let Some(removed) = self.entries.remove(&id) else {
+            return;
+        };
+        self.size -= removed.size;
+        if let Some(variants) = self.variants.get_mut(&removed.key) {
+            variants.ids.retain(|other| *other != id);
+            if variants.ids.is_empty() {
+                self.variants.remove(&removed.key);
+            }
+        }
     }
 }
 
@@ -71,6 +149,8 @@ const NEVER: i64 = i64::MIN;
 const NO_ROUTE: i64 = i64::MIN;
 
 struct Entry {
+    /// That of its [`Place`].
+    key: u128,
     size: u64,
     version: Version,
     times: Times,
@@ -117,12 +197,32 @@ impl Index {
         self.read().entries.get(&id).map(|entry| entry.version)
     }
 
-    /// Adds an object, in place of the one that `id` has.
-    pub fn insert(&self, id: u128, object: Object) {
-        self.insert_with(id, None, || object);
+    /// The list of names that a key has its variants by, which is empty where it
+    /// has none. `key` is that of a [`Place`].
+    pub fn names(&self, key: u128) -> Names {
+        let objects = self.read();
+        let variants = objects.variants.get(&key);
+        variants.map_or_else(Names::default, |variants| variants.names.clone())
     }
 
-    /// Adds the object that `object` gives, in place of the one that `id` has.
+    /// The ids of all objects that a key has. `key` is that of a [`Place`].
+    pub fn of_key(&self, key: u128) -> Vec<u128> {
+        self.read().of_key(key)
+    }
+
+    /// Adds an object without names, in place of the one that `id` has.
+    #[cfg(test)]
+    pub fn insert(&self, id: u128, object: Object) {
+        self.insert_with(&Place::without_names(id), None, || object);
+    }
+
+    /// Adds the object that `object` gives, in place of the one that has its id,
+    /// and forgets, at the same moment, what the key cannot have next to it: all
+    /// that it has by another list of names, or by none where this object has
+    /// names, and the variant that was used longest ago of the others when there
+    /// would be more than [`MAX_VARIANTS`]. It gives the ids of those, whose files
+    /// are to be removed.
+    ///
     /// No use is marked while `object` is called. So it sees what was written
     /// before a use was marked, or that use is marked on the new object.
     ///
@@ -130,7 +230,13 @@ impl Index {
     /// one. It keeps the number when the object that it replaces has that body.
     /// Otherwise it gets another, like an object with a new body: the one who
     /// copied may have read the number just before the body was replaced.
-    pub fn insert_with(&self, id: u128, copied: Option<u64>, object: impl FnOnce() -> Object) {
+    pub fn insert_with(
+        &self,
+        place: &Place,
+        copied: Option<u64>,
+        object: impl FnOnce() -> Object,
+    ) -> Vec<u128> {
+        let id = place.id;
         let mut objects = self.write();
         let replaced = objects.entries.get(&id).map(|entry| entry.version.body);
         let version = Version {
@@ -141,7 +247,12 @@ impl Index {
             },
         };
         let object = object();
+        let displaced = objects.displaced_by(place);
+        for id in &displaced {
+            objects.remove(*id);
+        }
         let entry = Entry {
+            key: place.key,
             size: object.size,
             version,
             times: object.state.times,
@@ -153,7 +264,18 @@ impl Index {
         if let Some(replaced) = objects.entries.insert(id, entry) {
             objects.size -= replaced.size;
         }
+        if !place.names.is_empty() {
+            let variants = objects.variants.entry(place.key);
+            let variants = variants.or_insert_with(|| Variants {
+                names: place.names.clone(),
+                ids: Vec::new(),
+            });
+            if !variants.ids.contains(&id) {
+                variants.ids.push(id);
+            }
+        }
         self.move_up(id);
+        displaced
     }
 
     /// Gives the object that `id` has, if it has one, another file of `size`
@@ -170,10 +292,7 @@ impl Index {
 
     /// Forgets the object that `id` has, if it has one.
     pub fn remove(&self, id: u128) {
-        let mut objects = self.write();
-        if let Some(removed) = objects.entries.remove(&id) {
-            objects.size -= removed.size;
-        }
+        self.write().remove(id);
     }
 
     /// Marks the object that `id` has, if it has one, as used at `now` by a
@@ -361,6 +480,11 @@ fn time(nanoseconds: i64) -> SystemTime {
 mod tests {
     use std::{iter, sync::mpsc, thread};
 
+    use hyper::{
+        HeaderMap,
+        header::{self, HeaderValue},
+    };
+
     use super::*;
 
     /// An object that was last used `seconds` after 1970.
@@ -401,7 +525,7 @@ mod tests {
     #[test]
     fn no_use_is_marked_while_an_object_is_made() {
         let index = Index::default();
-        index.insert_with(1, None, || {
+        index.insert_with(&Place::without_names(1), None, || {
             assert!(index.is_locked());
             object(10, 100)
         });
@@ -469,24 +593,122 @@ mod tests {
         check(None);
         index.insert(1, object(10, 100));
         let first = check(None);
-        index.insert_with(1, Some(first), || object(10, 100));
+        index.insert_with(&Place::without_names(1), Some(first), || object(10, 100));
         check(Some(first));
         index.resize(1, 20);
         check(Some(first));
         index.insert(1, object(10, 100));
         let second = check(None);
-        index.insert_with(1, Some(first), || object(10, 100));
+        index.insert_with(&Place::without_names(1), Some(first), || object(10, 100));
         let third = check(None);
         assert_ne!(third, second, "a copy of what was replaced is another body");
         index.remove(1);
         assert_eq!(index.version(1), None);
-        index.insert_with(1, Some(third), || object(10, 100));
+        index.insert_with(&Place::without_names(1), Some(third), || object(10, 100));
         check(None);
         let version = index.version(1);
         index.mark_used(1, UNIX_EPOCH, 1);
         index.mark_failed(1, UNIX_EPOCH);
         assert_eq!(index.version(1), version, "a mark changes nothing");
         assert_eq!(index.version(2), Some(of_other));
+    }
+
+    /// The list of names that `Vary` gives with this value.
+    fn names(vary: &'static str) -> Names {
+        let headers = HeaderMap::from_iter([(header::VARY, HeaderValue::from_static(vary))]);
+        Names::of_vary(&headers).unwrap()
+    }
+
+    /// The place of a variant by the list that `Vary` gives with this value.
+    fn place(id: u128, key: u128, vary: &'static str) -> Place {
+        let names = names(vary);
+        Place { id, key, names }
+    }
+
+    fn sorted(mut ids: Vec<u128>) -> Vec<u128> {
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn a_key_has_an_object_without_names_or_variants_by_one_list() {
+        let index = Index::default();
+        let others = [Place::without_names(200), place(301, 300, "cookie")];
+        for other in &others {
+            index.insert_with(other, None, || object(1000, 1));
+        }
+        let of_100 = |id| place(id, 100, "cookie");
+        for (place, displaced, left) in [
+            (Place::without_names(100), vec![], vec![100]),
+            (Place::without_names(100), vec![], vec![100]),
+            (of_100(101), vec![100], vec![101]),
+            (of_100(102), vec![], vec![101, 102]),
+            (of_100(101), vec![], vec![101, 102]),
+            (place(103, 100, "cookie, origin"), vec![101, 102], vec![103]),
+            (place(104, 100, "origin"), vec![103], vec![104]),
+            (place(105, 100, "Origin, Host"), vec![], vec![104, 105]),
+            (Place::without_names(100), vec![104, 105], vec![100]),
+        ] {
+            let gone = index.insert_with(&place, None, || object(10, 100));
+            assert_eq!(sorted(gone), displaced, "{place:?}");
+            assert_eq!(sorted(index.of_key(100)), left, "{place:?}");
+            assert_eq!(index.names(100), place.names);
+            assert_eq!(index.size(), 2000 + 10 * left.len() as u64);
+            for id in 100..=105 {
+                assert_eq!(index.get(id).is_some(), left.contains(&id));
+            }
+        }
+        for other in others {
+            assert_eq!(index.of_key(other.key), [other.id]);
+            assert_eq!(index.names(other.key), other.names);
+        }
+        assert_eq!(index.of_key(400), []);
+        assert!(index.names(400).is_empty());
+    }
+
+    #[test]
+    fn a_key_whose_variants_are_all_removed_has_no_names() {
+        let index = Index::default();
+        for id in 101..=103 {
+            index.insert_with(&place(id, 100, "cookie"), None, || object(10, 100));
+        }
+        index.remove(100);
+        index.remove(104);
+        for (id, left) in [(102, vec![101, 103]), (101, vec![103]), (103, vec![])] {
+            assert_eq!(index.names(100), names("cookie"));
+            index.remove(id);
+            index.remove(id);
+            assert_eq!(sorted(index.of_key(100)), left);
+            assert_eq!(index.size(), 10 * left.len() as u64);
+        }
+        assert!(index.names(100).is_empty());
+        assert!(index.read().variants.is_empty(), "nothing is kept of a key");
+        let origin = place(104, 100, "origin");
+        assert_eq!(index.insert_with(&origin, None, || object(10, 100)), []);
+        assert_eq!(index.names(100), origin.names);
+    }
+
+    #[test]
+    fn a_key_has_no_more_variants_than_the_bound() {
+        let index = Index::default();
+        let most = MAX_VARIANTS as u128;
+        let insert = |id, seconds| {
+            index.insert_with(&place(id, 100, "cookie"), None, || object(10, seconds))
+        };
+        index.insert_with(&place(1, 0, "cookie"), None, || object(10, 0));
+        for id in 0..most {
+            assert_eq!(insert(200 + id, 1000 - id as u64), []);
+        }
+        // One that is there takes no more room, and counts as used now.
+        assert_eq!(insert(200 + most - 1, 2000), []);
+        let later = UNIX_EPOCH + Duration::from_secs(2000);
+        index.mark_used(200 + most - 2, later, -9);
+        assert_eq!(index.of_key(100).len(), MAX_VARIANTS);
+        assert_eq!(insert(300, 1), [200 + most - 3]);
+        assert_eq!(insert(301, 3000), [300]);
+        assert_eq!(insert(302, 3000), [200 + most - 4]);
+        assert_eq!(index.of_key(100).len(), MAX_VARIANTS);
+        assert_eq!(index.of_key(0), [1]);
     }
 
     #[test]

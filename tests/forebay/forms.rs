@@ -2,7 +2,7 @@ use std::{fs, io::Read, os::unix::fs::MetadataExt, sync::LazyLock, time::Duratio
 
 use brotli::Decompressor;
 use forebay::{
-    policy::{Coding, Key, Times},
+    policy::{Coding, Key, ObjectId, Times},
     store::Head,
 };
 use http_body_util::{BodyExt, Full};
@@ -522,8 +522,8 @@ async fn an_object_that_a_start_finds_without_a_form_gets_it() {
         status: StatusCode::OK,
         headers: lines,
     };
-    let key = Key::new("www.example.com", "/");
-    let mut writer = store.write(&key, head, Coding::Identity).await.unwrap();
+    let id = ObjectId::without_names(Key::new("www.example.com", "/"));
+    let mut writer = store.write(&id, head, Coding::Identity).await.unwrap();
     writer.write(TEXT.as_str().into()).await.unwrap();
     writer.end(now, || 0).await.unwrap();
     store.close().await;

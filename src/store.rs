@@ -2,6 +2,7 @@
 
 use std::{
     array,
+    collections::HashMap,
     fs::{self, File, FileType, TryLockError},
     hash::{BuildHasher, RandomState},
     io::{self, Read, Seek, SeekFrom},
@@ -26,8 +27,10 @@ use tokio::{
 };
 
 use crate::{
-    index::{Index, Object, Version},
-    policy::{Coding, Form, Key, ObjectState, Part, Times},
+    index::{Index, Object, Place, Version},
+    policy::{
+        self, Coding, Form, Key, MAX_VARIANTS, Names, ObjectId, ObjectState, Part, Times, Variant,
+    },
 };
 
 // The header, with its numbers in little-endian order:
@@ -45,16 +48,14 @@ use crate::{
 // is the nanoseconds from 1970 in 16 bytes, below zero before it:
 //
 //   string    the key
-//   variant   2 bytes, the number of names, and for each name:
+//   variant   2 bytes, the number of names, 0 for an object without names, and
+//             for each name, in the order of the list:
 //               string   the name
 //               1 byte   1 when the request had the header, 0 when it had none
 //               string   the value, empty where the request had none
 //   5 times   born, fresh, while-revalidate, if-error, keep
 //   2 bytes   the status
 //   strings   the name and the value of each header, up to the end
-//
-// The place for a variant is reserved: the number of names is 0 in every file,
-// and one that has another number is not read.
 //
 // The forms follow the meta in the order of their places. They are one of the
 // sequences that `may_have` lets through, and the first is the one that the
@@ -71,9 +72,6 @@ const UNKNOWN_LENGTH: u64 = u64::MAX;
 
 /// How often a form is tried to be added to an object that changes meanwhile.
 const MAX_TRIES: usize = 3;
-
-/// The place for a variant, with no names.
-const NO_VARIANT: [u8; 2] = 0_u16.to_le_bytes();
 
 /// The largest meta. One that says it is larger is not read.
 const MAX_META_LENGTH: usize = 1 << 20;
@@ -101,6 +99,10 @@ pub struct Head {
 }
 
 /// The objects in a directory. A clone is the same store.
+///
+/// A key has either one object without names or variants by one list of names, and
+/// at most [`MAX_VARIANTS`] of them. An [`ObjectId`] says which object is meant,
+/// and an object is another one than that of the same key for other values.
 ///
 /// Its methods that are `async`, and those of what they give, do their work
 /// on files in threads where they may block, and so does the last to be
@@ -132,9 +134,9 @@ impl Store {
     /// by its head, or `None` where no object may have it. An object whose first
     /// form has another is removed.
     ///
-    /// It gives the keys, too, of the objects for which `choice` gives something
+    /// It gives, too, which objects those are for which `choice` gives something
     /// by their head and their forms, each with what that is, in no order. An
-    /// object that is removed to make room is not among them.
+    /// object that is removed is not among them, for whatever reason.
     ///
     /// The file `forebay_marker` marks the directory. It is written into one
     /// that is empty. One that has anything else and no such file is refused,
@@ -144,7 +146,10 @@ impl Store {
     /// It reads the head of every object, and removes what an earlier
     /// forebay did not finish, every file that is not an object of this
     /// version of the format, and the objects that are past their keep time
-    /// at `now`. A file that the system does not let it read or remove is
+    /// at `now`. Where the files of a key that are left do not agree on one list
+    /// of names, it keeps those with the list of the one that was born last, and
+    /// of more than [`MAX_VARIANTS`] of a key it removes those that were born
+    /// first. A file that the system does not let it read or remove is
     /// logged and left alone, and is not in the store. Then it logs what it
     /// found, and makes room when that passes `size`. It blocks until all of
     /// this is done.
@@ -155,7 +160,7 @@ impl Store {
         eviction_order: impl Fn(&str) -> Option<i32>,
         origin_coding: impl Fn(&Head) -> Option<Coding>,
         choice: impl Fn(&Head, &[Form]) -> Option<T>,
-    ) -> io::Result<(Self, Vec<(Key, T)>)> {
+    ) -> io::Result<(Self, Vec<(ObjectId, T)>)> {
         let lock = lock(dir)?;
         let (changes, changed) = mpsc::channel();
         let files = Files {
@@ -182,7 +187,8 @@ impl Store {
         let choose = |object: &ObjectFile| {
             if let Some(chosen_for) = choice(&object.head, &object.forms) {
                 let key = str::from_utf8(&object.key).ok().and_then(Key::of_text);
-                chosen.extend(key.map(|key| (key, chosen_for)));
+                let variant = object.variant.clone();
+                chosen.extend(key.map(|key| (ObjectId { key, variant }, chosen_for)));
             }
         };
         let (objects, removed) = files.fill_index(now, eviction_order, origin_coding, choose)?;
@@ -193,7 +199,7 @@ impl Store {
             "opened the store"
         );
         files.evict(now);
-        chosen.retain(|(key, _)| files.index.get(id(key.as_str().as_bytes())).is_some());
+        chosen.retain(|(object, _)| files.index.get(id_of(object)).is_some());
         let files = Arc::new(files);
         let store = Self {
             _closer: Arc::new(Closer(files.clone())),
@@ -227,18 +233,27 @@ impl Store {
         self.files.size
     }
 
-    /// The times of the object with this key and the last failure of a fetch
-    /// for it, or `None` when there is none. It reads no file.
-    pub fn state(&self, key: &Key) -> Option<ObjectState> {
-        let object = self.files.index.get(id(key.as_str().as_bytes()))?;
+    /// The list of names by which a key has its variants, which is empty where it
+    /// has none, whether or not it has an object without names. It reads no file.
+    ///
+    /// By this list a request finds its object, as [`ObjectId::of_request`] says,
+    /// and [`state`](Self::state) says whether that is there. The list may change
+    /// between the two: the object is absent then.
+    pub fn names(&self, key: &Key) -> Names {
+        self.files.index.names(id_of_key(key))
+    }
+
+    /// The times of an object and the last failure of a fetch for it, or `None`
+    /// when it is not there. It reads no file.
+    pub fn state(&self, id: &ObjectId) -> Option<ObjectState> {
+        let object = self.files.index.get(id_of(id))?;
         Some(object.state)
     }
 
-    /// The `eviction_order` that the object with this key has in the index.
+    /// The `eviction_order` that an object has in the index.
     #[cfg(test)]
-    pub fn eviction_order(&self, key: &Key) -> Option<i32> {
-        let object = self.files.index.get(id(key.as_str().as_bytes()))?;
-        object.eviction_order
+    pub fn eviction_order(&self, id: &ObjectId) -> Option<i32> {
+        self.files.index.get(id_of(id))?.eviction_order
     }
 
     /// Has `work` done just before each form that goes to its object from now on,
@@ -248,36 +263,34 @@ impl Store {
         *self.files.before_addition.lock().unwrap() = Some(Box::new(work));
     }
 
-    /// Notes that a fetch failed at `now` with the object that has this key,
-    /// if there is one. The note goes away when the object is replaced or
-    /// removed, and with the store.
-    pub fn mark_failed(&self, key: &Key, now: SystemTime) {
-        let id = id(key.as_str().as_bytes());
-        self.files.index.mark_failed(id, now);
+    /// Notes that a fetch for an object failed at `now`, if the object is there.
+    /// The note goes away when the object is replaced or removed, and with the
+    /// store.
+    pub fn mark_failed(&self, id: &ObjectId, now: SystemTime) {
+        self.files.index.mark_failed(id_of(id), now);
     }
 
-    /// Marks the object with this key, if there is one, as used at `now` by a
-    /// request whose route has this `eviction_order`.
-    pub fn mark_used(&self, key: &Key, now: SystemTime, eviction_order: i32) {
-        let id = id(key.as_str().as_bytes());
-        self.files.index.mark_used(id, now, eviction_order);
+    /// Marks an object, if it is there, as used at `now` by a request whose route
+    /// has this `eviction_order`.
+    pub fn mark_used(&self, id: &ObjectId, now: SystemTime, eviction_order: i32) {
+        self.files.index.mark_used(id_of(id), now, eviction_order);
     }
 
-    /// Gives a reader of the object with this key, or `None` when there is
-    /// none. It gives an object that is stale or past its keep time like any
-    /// other, and does not mark it as used.
+    /// Gives a reader of an object, or `None` when it is not there. It gives an
+    /// object that is stale or past its keep time like any other, and does not
+    /// mark it as used.
     ///
     /// An object that has times may be absent here: its file is gone, or it
-    /// is damaged or the one of another key.
-    pub async fn read(&self, key: &Key) -> io::Result<Option<Reader>> {
-        let id = id(key.as_str().as_bytes());
+    /// is damaged or the one of another key, or of other names or values.
+    pub async fn read(&self, id: &ObjectId) -> io::Result<Option<Reader>> {
+        let wanted = id.clone();
+        let id = id_of(id);
         // Before the file is opened, so that it is not the number of a newer
         // body than the one that is read.
         let Some(version) = self.files.index.version(id) else {
             return Ok(None);
         };
         let files = self.files.clone();
-        let key = key.clone();
         blocking(move || {
             #[cfg(test)]
             if let Some(work) = files.before_opening.lock().unwrap().take() {
@@ -285,25 +298,26 @@ impl Store {
             }
             let object = files.open(id)?;
             Ok(object
-                .filter(|object| object.key == key.as_str().as_bytes())
+                .filter(|object| object.is(&wanted))
                 .map(|object| object.reader(version)))
         })
         .await
     }
 
-    /// Starts to write an object, which takes the place of the one with this
-    /// key when the writer ends. It has one form, the origin's, and `coding` is
-    /// that of the body as it came. It is not compared with the headers, but the
-    /// next [`open`](Self::open) removes an object where the two differ.
+    /// Starts to write an object, which takes its place in the store when the
+    /// writer [ends](Writer::end), with all that this means for the others of its
+    /// key. It has one form, the origin's, and `coding` is that of the body as it
+    /// came. It is not compared with the headers, but the next
+    /// [`open`](Self::open) removes an object where the two differ.
     ///
-    /// The error is of the kind `InvalidInput` when the key and the headers
-    /// are too large to be stored.
-    pub async fn write(&self, key: &Key, head: Head, coding: Coding) -> io::Result<Writer> {
+    /// The error is of the kind `InvalidInput` when the key, the names, the values
+    /// and the headers are too large to be stored.
+    pub async fn write(&self, id: &ObjectId, head: Head, coding: Coding) -> io::Result<Writer> {
         let form = Form {
             coding,
             length: None,
         };
-        self.create(key, head, vec![form], None).await
+        self.create(id, head, vec![form], None).await
     }
 
     /// Starts to write an object like [`write`](Self::write), with those forms
@@ -319,7 +333,7 @@ impl Store {
     /// have these alone.
     pub async fn write_again(
         &self,
-        key: &Key,
+        id: &ObjectId,
         head: Head,
         object: &Reader,
         codings: &[Coding],
@@ -337,7 +351,7 @@ impl Store {
         // Those that are let through are always the first ones of the object.
         let copied = 0..forms.len();
         let body = object.body_number();
-        let writer = self.create(key, head, forms, body).await?;
+        let writer = self.create(id, head, forms, body).await?;
         Ok((writer, object.source.reader_of(copied)))
     }
 
@@ -359,17 +373,18 @@ impl Store {
         .await
     }
 
-    /// Adds a form to the object with this key: writes the object as it is now
-    /// again, with one form more. `body` is the
-    /// [number](Reader::body_number) of the body that the form was made from.
-    /// `is_wanted` is asked whether an object with this head is to have the
-    /// form, and may be asked again when the object changes meanwhile.
+    /// Adds a form to an object: writes the object as it is now again, with one
+    /// form more. `body` is the [number](Reader::body_number) of the body that the
+    /// form was made from. `is_wanted` is asked whether an object with this head
+    /// is to have the form, and may be asked again when the object changes
+    /// meanwhile.
     ///
     /// The object keeps its last use, its `eviction_order`, the note of a
     /// failure and the number of its body. Room is made at `now` as after the
     /// [`end`](Writer::end) of a writer. Unless the form is
     /// [added](Addition::Added), the store stays as it was. The file of the form
-    /// is removed in every case.
+    /// is removed in every case. What becomes of another object of the key
+    /// meanwhile matters only where that takes this one away.
     ///
     /// An object whose first form has a coding may get the identity form, and
     /// one that has the identity form may get a Brotli form. It
@@ -377,20 +392,20 @@ impl Store {
     /// with gzip, and a Brotli form where it has lost its identity form.
     pub async fn add_form(
         &self,
-        key: &Key,
+        id: &ObjectId,
         body: u64,
         form: FormWriter,
         now: SystemTime,
         is_wanted: impl Fn(&Head) -> bool + Send,
     ) -> io::Result<Addition> {
-        let added = self.try_to_add(key, body, &form, now, is_wanted).await;
+        let added = self.try_to_add(id, body, &form, now, is_wanted).await;
         form.remove().await;
         added
     }
 
     async fn try_to_add(
         &self,
-        key: &Key,
+        id: &ObjectId,
         body: u64,
         form: &FormWriter,
         now: SystemTime,
@@ -398,7 +413,7 @@ impl Store {
     ) -> io::Result<Addition> {
         form.check()?;
         for _ in 0..MAX_TRIES {
-            let object = self.read(key).await?;
+            let object = self.read(id).await?;
             let Some((object, version)) = object.and_then(|object| {
                 let version = object
                     .source
@@ -420,7 +435,7 @@ impl Store {
                 return Ok(Addition::CannotHave);
             }
             let head = object.head().clone();
-            let mut writer = self.create(key, head, forms, None).await?;
+            let mut writer = self.create(id, head, forms, None).await?;
             let every_form = 0..object.source.forms.len();
             let mut bodies = object.source.reader_of(every_form);
             while writer.copy(&mut bodies).await? {}
@@ -439,7 +454,7 @@ impl Store {
     /// one is.
     async fn create(
         &self,
-        key: &Key,
+        id: &ObjectId,
         head: Head,
         forms: Vec<Form>,
         copied: Option<u64>,
@@ -450,29 +465,41 @@ impl Store {
                 "no object may have these forms",
             ));
         }
-        let meta = encode_meta(key, &head);
-        if meta.len() > MAX_META_LENGTH {
+        let meta = encode_meta(id, &head);
+        let Some(meta) = meta.filter(|meta| meta.len() <= MAX_META_LENGTH) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "the key and the headers are too large to be stored",
+                "the key, the variant and the headers are too large to be stored",
             ));
-        }
-        let id = id(key.as_str().as_bytes());
+        };
+        let place = place(id.key.as_str().as_bytes(), &id.variant);
         let files = self.files.clone();
-        let file =
-            blocking(move || UnfinishedFile::create(files, id, head, forms, copied, &meta)).await?;
+        let create = move || UnfinishedFile::create(files, place, head, forms, copied, &meta);
+        let file = blocking(create).await?;
         Ok(Writer {
             file,
             is_broken: false,
         })
     }
 
-    /// Removes the object with this key, if there is one. After an error the
-    /// object is still there.
-    pub async fn remove(&self, key: &Key) -> io::Result<()> {
-        let id = id(key.as_str().as_bytes());
+    /// Removes one object, if it is there. Every other object of its key stays.
+    /// After an error the object is still there.
+    pub async fn remove(&self, id: &ObjectId) -> io::Result<()> {
+        let id = id_of(id);
         let files = self.files.clone();
         blocking(move || files.remove(id)).await
+    }
+
+    /// Removes all that a key has at one moment: the object without names, or
+    /// every variant. An object whose writer [ends](Writer::end) later is stored
+    /// all the same.
+    ///
+    /// The error is the first of those that came. The objects that could not be
+    /// removed are still there, and no other.
+    pub async fn remove_all(&self, key: &Key) -> io::Result<()> {
+        let key = id_of_key(key);
+        let files = self.files.clone();
+        blocking(move || files.remove_all(key)).await
     }
 }
 
@@ -581,11 +608,18 @@ impl Writer {
         });
     }
 
-    /// Ends the body, and puts the object into the store. The object counts
-    /// as last used at `now` by a request whose route has the `eviction_order`
-    /// that the function of that name gives. That is called when the file is on
-    /// the disk and the object goes into the index, and no use of the object is
-    /// marked meanwhile.
+    /// Ends the body, and puts the object into the store, in place of the one
+    /// with the same key, names and values. What was stored last decides which
+    /// names a key has: all that this one has by another list, or by none where
+    /// the object has names, is removed. When the key would have more than
+    /// [`MAX_VARIANTS`], the one of the others that was used longest ago is, too.
+    /// A file of these that cannot be removed is logged, and its object is not in
+    /// the store any more.
+    ///
+    /// The object counts as last used at `now` by a request whose route has the
+    /// `eviction_order` that the function of that name gives. That is called when
+    /// the file is on the disk and the object goes into the index, and no use of
+    /// the object is marked meanwhile.
     ///
     /// It gives an error when the forms are not as long as the file says, which
     /// it does from the start where they were known.
@@ -1165,8 +1199,9 @@ impl Files {
     }
 
     /// Gives how many objects it found and how many files it removed, and shows
-    /// `found` each object that stays. An object whose first form has another
-    /// coding than `origin_coding` gives for its head does not.
+    /// `found` each object that may stay as far as its file says. An object whose
+    /// first form has another coding than `origin_coding` gives for its head may
+    /// not.
     fn fill_index(
         &self,
         now: SystemTime,
@@ -1175,6 +1210,7 @@ impl Files {
         mut found: impl FnMut(&ObjectFile),
     ) -> io::Result<(u64, u64)> {
         let (mut objects, mut removed) = (0, 0);
+        let mut variants = HashMap::<_, Vec<_>>::new();
         let is_as_sent = |object: &ObjectFile| {
             let first = object.forms.first().map(|form| form.coding);
             first == origin_coding(&object.head)
@@ -1191,49 +1227,97 @@ impl Files {
                 } else {
                     Ok(None)
                 };
-                match read {
-                    Ok(Some(object))
-                        if is_as_sent(&object)
-                            && self.add(&path, &object, now, &eviction_order) =>
-                    {
+                let kept = read.map(|object| {
+                    let object = object.filter(is_as_sent)?;
+                    let indexed = self.indexed(&path, &object, now, &eviction_order)?;
+                    Some((object, indexed))
+                });
+                match kept {
+                    Ok(Some((file, (place, object)))) => {
                         objects += 1;
-                        found(&object);
+                        found(&file);
+                        if place.names.is_empty() {
+                            self.index.insert_with(&place, None, || object);
+                        } else {
+                            let of_key = variants.entry(place.key).or_default();
+                            of_key.push((place, object));
+                        }
                     }
-                    Ok(_) => removed += u64::from(log_if_left(&path, fs::remove_file(&path))),
+                    Ok(None) => removed += u64::from(log_if_left(&path, fs::remove_file(&path))),
                     Err(error) => tracing::warn!("{}", about("read", &path, error)),
                 }
+            }
+        }
+        for (key, found) in variants {
+            for id in self.add_variants(key, found) {
+                let path = self.path(id);
+                objects -= 1;
+                removed += u64::from(log_if_left(&path, fs::remove_file(&path)));
             }
         }
         Ok((objects, removed))
     }
 
-    /// Adds the object in the file at `path` to the index, and says whether
-    /// it may stay.
-    fn add(
+    /// What the index has of the object in the file at `path`, or `None` when it
+    /// may not stay.
+    fn indexed(
         &self,
         path: &Path,
-        object: &ObjectFile,
+        file: &ObjectFile,
         now: SystemTime,
         eviction_order: impl Fn(&str) -> Option<i32>,
-    ) -> bool {
-        let id = id(&object.key);
-        let times = object.head.times;
-        if path != self.path(id) || times.keep <= now {
-            return false;
+    ) -> Option<(Place, Object)> {
+        let place = place(&file.key, &file.variant);
+        let times = file.head.times;
+        if path != self.path(place.id) || times.keep <= now {
+            return None;
         }
-        self.index.insert(
-            id,
-            Object {
-                size: object.size,
-                state: ObjectState {
-                    times,
-                    failed: None,
-                },
-                last_used: times.born,
-                eviction_order: str::from_utf8(&object.key).ok().and_then(eviction_order),
+        let object = Object {
+            size: file.size,
+            state: ObjectState {
+                times,
+                failed: None,
             },
-        );
-        true
+            last_used: times.born,
+            eviction_order: str::from_utf8(&file.key).ok().and_then(eviction_order),
+        };
+        Some((place, object))
+    }
+
+    /// Adds the variants of a key that a start has found to the index, next to
+    /// which that may have the object without names already. Gives the ids of all
+    /// that the key has and that may not stay, which are not in the index: those
+    /// by another list of names than the one that was born last, and of those by
+    /// this list the ones that were born first, where there are too many.
+    fn add_variants(&self, key: u128, mut found: Vec<(Place, Object)>) -> Vec<u128> {
+        let born = |object: &Object| object.state.times.born;
+        found.sort_by_key(|(_, object)| born(object));
+        let without_names = self.index.get(key);
+        let names = match found.last() {
+            Some((place, last)) if without_names.is_none_or(|it| born(&it) <= born(last)) => {
+                place.names.clone()
+            }
+            _ => Names::default(),
+        };
+        let is_kept = |(place, _): &(Place, Object)| place.names == names;
+        let too_many = found.iter().filter(|it| is_kept(it)).count();
+        let mut too_many = too_many.saturating_sub(MAX_VARIANTS);
+        let mut lost = Vec::new();
+        if without_names.is_some() && !names.is_empty() {
+            self.index.remove(key);
+            lost.push(key);
+        }
+        for (place, object) in found {
+            if place.names != names {
+                lost.push(place.id);
+            } else if too_many > 0 {
+                too_many -= 1;
+                lost.push(place.id);
+            } else {
+                self.index.insert_with(&place, None, || object);
+            }
+        }
+        lost
     }
 
     /// Makes a file under `tmp/`, for one who holds a change.
@@ -1270,16 +1354,37 @@ impl Files {
 
     fn remove(&self, id: u128) -> io::Result<()> {
         let _change = self.begin_change()?;
-        // One that is absent costs no wait for the lock. A file that a start
-        // could not read is not in the index, and is removed all the same.
-        if self.index.get(id).is_none()
-            && fs::symlink_metadata(self.path(id))
-                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        {
+        // One that is absent costs no wait for the lock.
+        if self.index.get(id).is_none() && self.has_no_file(id) {
             return Ok(());
         }
         let _names = self.lock_names();
         self.take_name(id)
+    }
+
+    /// Removes all objects of a key, which is that of a [`Place`]. After an error
+    /// it goes on with the others.
+    fn remove_all(&self, key: u128) -> io::Result<()> {
+        let _change = self.begin_change()?;
+        if self.index.of_key(key).is_empty() && self.has_no_file(key) {
+            return Ok(());
+        }
+        let _names = self.lock_names();
+        let mut removed = self.take_name(key);
+        for id in self.index.of_key(key) {
+            if id != key {
+                removed = removed.and(self.take_name(id));
+            }
+        }
+        removed
+    }
+
+    /// Whether an object that the index does not have has no file either. One
+    /// that a start could not read is not in the index, and is removed all the
+    /// same.
+    fn has_no_file(&self, id: u128) -> bool {
+        fs::symlink_metadata(self.path(id))
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     }
 
     /// Removes an object for one who holds the lock of the names, within a
@@ -1355,7 +1460,7 @@ impl Files {
 /// learn after it that no more will come.
 struct UnfinishedFile {
     files: Arc<Files>,
-    id: u128,
+    place: Place,
     tmp_path: PathBuf,
     /// Whether it is still under `tmp/`: it has not got its name in the store,
     /// and was not removed.
@@ -1369,7 +1474,7 @@ struct UnfinishedFile {
 impl UnfinishedFile {
     fn create(
         files: Arc<Files>,
-        id: u128,
+        place: Place,
         head: Head,
         forms: Vec<Form>,
         copied: Option<u64>,
@@ -1384,7 +1489,7 @@ impl UnfinishedFile {
         let start = [&encode_header(meta.len(), &forms)[..], meta].concat();
         let unfinished = Self {
             files,
-            id,
+            place,
             tmp_path,
             is_in_tmp: true,
             source: Source {
@@ -1402,21 +1507,28 @@ impl UnfinishedFile {
         Ok(unfinished)
     }
 
-    /// Gives the file its name in the store, within a change.
+    /// Gives the file its name in the store, within a change, and removes what the
+    /// key cannot have next to it.
     fn finish(mut self, now: SystemTime, eviction_order: impl FnOnce() -> i32) -> io::Result<()> {
         let size = self.complete()?;
         let files = self.files.clone();
         let _names = files.lock_names();
         self.rename()?;
-        files.index.insert_with(self.id, self.copied, || Object {
-            size,
-            state: ObjectState {
-                times: self.source.head.times,
-                failed: None,
-            },
-            last_used: now,
-            eviction_order: Some(eviction_order()),
-        });
+        let displaced = files
+            .index
+            .insert_with(&self.place, self.copied, || Object {
+                size,
+                state: ObjectState {
+                    times: self.source.head.times,
+                    failed: None,
+                },
+                last_used: now,
+                eviction_order: Some(eviction_order()),
+            });
+        for id in displaced {
+            let path = files.path(id);
+            log_if_left(&path, fs::remove_file(&path));
+        }
         Ok(())
     }
 
@@ -1431,14 +1543,14 @@ impl UnfinishedFile {
         }
         let files = self.files.clone();
         let names = files.lock_names();
-        let addition = match files.index.version(self.id) {
+        let addition = match files.index.version(self.place.id) {
             Some(current) if current == version => {
                 #[cfg(test)]
                 if let Some(work) = files.before_added_name.lock().unwrap().take() {
                     work();
                 }
                 self.rename()?;
-                files.index.resize(self.id, size);
+                files.index.resize(self.place.id, size);
                 return Ok(Addition::Added);
             }
             Some(current) if current.body == version.body => Addition::Refreshed,
@@ -1464,7 +1576,7 @@ impl UnfinishedFile {
             file.write_all_at(&written.to_le_bytes(), FIRST_LENGTH_AT)?;
         }
         file.sync_data()?;
-        if let Some(dir) = self.files.path(self.id).parent() {
+        if let Some(dir) = self.files.path(self.place.id).parent() {
             fs::create_dir_all(dir)?;
         }
         Ok(body_start + written)
@@ -1472,7 +1584,7 @@ impl UnfinishedFile {
 
     /// Gives the file its name for one who holds the lock of the names.
     fn rename(&mut self) -> io::Result<()> {
-        fs::rename(&self.tmp_path, self.files.path(self.id))?;
+        fs::rename(&self.tmp_path, self.files.path(self.place.id))?;
         self.is_in_tmp = false;
         Ok(())
     }
@@ -1496,6 +1608,7 @@ impl Drop for UnfinishedFile {
 struct ObjectFile {
     file: File,
     key: Vec<u8>,
+    variant: Variant,
     head: Head,
     body_start: u64,
     forms: Vec<Form>,
@@ -1528,14 +1641,20 @@ impl ObjectFile {
         }
         let mut meta = vec![0; meta_length];
         file.read_exact_at(&mut meta, HEADER_LENGTH as u64)?;
-        Ok(decode_meta(&meta).map(|(key, head)| Self {
+        Ok(decode_meta(&meta).map(|(key, variant, head)| Self {
             file,
             key: key.to_owned(),
+            variant,
             head,
             body_start,
             forms,
             size,
         }))
+    }
+
+    /// Whether it is the file of this object.
+    fn is(&self, id: &ObjectId) -> bool {
+        self.key == id.key.as_str().as_bytes() && self.variant == id.variant
     }
 
     /// `version` is that of the object before this was opened.
@@ -1556,10 +1675,32 @@ impl ObjectFile {
     }
 }
 
-/// The first 128 bits of the SHA-256 of a key.
-fn id(key: &[u8]) -> u128 {
-    let hash = Sha256::digest(key);
+/// The first 128 bits of the SHA-256 of the bytes that an object is named by.
+fn id(name: &[u8]) -> u128 {
+    let hash = Sha256::digest(name);
     u128::from_be_bytes(array::from_fn(|i| hash[i]))
+}
+
+fn id_of(object: &ObjectId) -> u128 {
+    let key = object.key.as_str().as_bytes();
+    id(&policy::name_bytes(key, &object.variant))
+}
+
+/// The id of the object without names of a key, whether there is one or not.
+fn id_of_key(key: &Key) -> u128 {
+    id(&policy::name_bytes(
+        key.as_str().as_bytes(),
+        &Variant::default(),
+    ))
+}
+
+/// The place in the index of an object whose key has this text.
+fn place(key: &[u8], variant: &Variant) -> Place {
+    Place {
+        id: id(&policy::name_bytes(key, variant)),
+        key: id(&policy::name_bytes(key, &Variant::default())),
+        names: variant.names().clone(),
+    }
 }
 
 fn encode_header(meta_length: usize, forms: &[Form]) -> Vec<u8> {
@@ -1617,11 +1758,17 @@ fn decode_form(form: &[u8]) -> Option<Form> {
     })
 }
 
-fn encode_meta(key: &Key, head: &Head) -> Vec<u8> {
+/// The meta, or `None` when there are more names than it can count.
+fn encode_meta(id: &ObjectId, head: &Head) -> Option<Vec<u8>> {
     let mut meta = Vec::new();
     let times = &head.times;
-    encode_string(&mut meta, key.as_str().as_bytes());
-    meta.extend(NO_VARIANT);
+    encode_string(&mut meta, id.key.as_str().as_bytes());
+    meta.extend(u16::try_from(id.variant.names().len()).ok()?.to_le_bytes());
+    for (name, value) in id.variant.iter() {
+        encode_string(&mut meta, name.as_ref());
+        meta.push(value.is_some().into());
+        encode_string(&mut meta, value.unwrap_or_default());
+    }
     for time in [
         times.born,
         times.fresh,
@@ -1636,7 +1783,7 @@ fn encode_meta(key: &Key, head: &Head) -> Vec<u8> {
         encode_string(&mut meta, name.as_ref());
         encode_string(&mut meta, value.as_bytes());
     }
-    meta
+    Some(meta)
 }
 
 /// Adds a string, whose length does not fit only when the meta is too large
@@ -1646,14 +1793,12 @@ fn encode_string(meta: &mut Vec<u8>, string: &[u8]) {
     meta.extend(string);
 }
 
-/// The key and the head, or `None` when the meta is damaged or that of a
-/// variant.
-fn decode_meta(meta: &[u8]) -> Option<(&[u8], Head)> {
+/// The key, the variant and the head, or `None` when the meta is damaged or has
+/// names that are not a list as a `Vary` gives it.
+fn decode_meta(meta: &[u8]) -> Option<(&[u8], Variant, Head)> {
     let mut fields = Fields(meta);
     let key = fields.string()?;
-    if fields.array()? != NO_VARIANT {
-        return None;
-    }
+    let variant = fields.variant()?;
     let times = Times {
         born: fields.time()?,
         fresh: fields.time()?,
@@ -1673,7 +1818,7 @@ fn decode_meta(meta: &[u8]) -> Option<(&[u8], Head)> {
         status,
         headers,
     };
-    Some((key, head))
+    Some((key, variant, head))
 }
 
 /// What is left to decode.
@@ -1691,6 +1836,21 @@ impl<'a> Fields<'a> {
         let (string, rest) = self.0.split_at_checked(length as usize)?;
         self.0 = rest;
         Some(string)
+    }
+
+    fn variant(&mut self) -> Option<Variant> {
+        let mut parts = Vec::new();
+        for _ in 0..u16::from_le_bytes(self.array()?) {
+            let name = self.string()?;
+            let is_there = self.array()?;
+            let value = self.string()?;
+            parts.push(match (is_there, value) {
+                ([1], value) => (name, Some(value)),
+                ([0], b"") => (name, None),
+                _ => return None,
+            });
+        }
+        Variant::of_parts(&parts)
     }
 
     fn time(&mut self) -> Option<SystemTime> {
@@ -1802,7 +1962,8 @@ mod tests {
         collections::{BTreeMap, BTreeSet},
         future::ready,
         os::unix::fs::symlink,
-        pin::pin,
+        pin::{Pin, pin},
+        slice,
         sync::{LazyLock, OnceLock, mpsc},
         thread,
         time::Instant,
@@ -1856,8 +2017,9 @@ mod tests {
         }
     }
 
-    fn key(path: &str) -> Key {
-        Key::new("www.example.com", path)
+    /// The object without names whose key has this path.
+    fn key(path: &str) -> ObjectId {
+        ObjectId::without_names(Key::new("www.example.com", path))
     }
 
     fn open(dir: &TempDir) -> Store {
@@ -1877,8 +2039,8 @@ mod tests {
         store
     }
 
-    fn path(store: &Store, key: &Key) -> PathBuf {
-        store.files.path(id(key.as_str().as_bytes()))
+    fn path(store: &Store, key: &ObjectId) -> PathBuf {
+        store.files.path(id_of(key))
     }
 
     /// The paths of the files under `dir`, relative to it, without its mark.
@@ -1922,7 +2084,7 @@ mod tests {
             .expect("nothing hangs")
     }
 
-    async fn put(store: &Store, key: &Key, head: Head, parts: &[&[u8]]) {
+    async fn put(store: &Store, key: &ObjectId, head: Head, parts: &[&[u8]]) {
         let mut writer = store.write(key, head, Coding::Identity).await.unwrap();
         for part in parts {
             writer.write(Bytes::copy_from_slice(part)).await.unwrap();
@@ -1959,7 +2121,7 @@ mod tests {
     }
 
     /// The body of the object with this key, or `None` when there is none.
-    async fn stored(store: &Store, key: &Key) -> Option<Vec<u8>> {
+    async fn stored(store: &Store, key: &ObjectId) -> Option<Vec<u8>> {
         match store.read(key).await.unwrap() {
             Some(reader) => Some(body(reader).await),
             None => None,
@@ -2083,7 +2245,7 @@ mod tests {
     async fn an_end_is_a_use_and_a_start_counts_the_birth() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
-        let id = id(key("/").as_str().as_bytes());
+        let id = id_of(&key("/"));
         let writer = store
             .write(&key("/"), head(), Coding::Identity)
             .await
@@ -2759,7 +2921,7 @@ mod tests {
             .unwrap();
         writer.write("body".into()).await.unwrap();
         let header = |path: &Path| fs::read(path).unwrap()[..HEADER_LENGTH].to_vec();
-        let meta_length = encode_meta(&key("/"), &head()).len();
+        let meta_length = encode_meta(&key("/"), &head()).unwrap().len();
         assert_eq!(
             header(&writer.file.tmp_path),
             encode_header(meta_length, &[form(Coding::Identity, u64::MAX)])
@@ -2804,13 +2966,13 @@ mod tests {
     }
 
     /// The number of the body of the object with this key.
-    async fn body_number(store: &Store, key: &Key) -> u64 {
+    async fn body_number(store: &Store, key: &ObjectId) -> u64 {
         let object = store.read(key).await.unwrap().unwrap();
         object.body_number().unwrap()
     }
 
     /// Adds a Brotli form with this body to the object with this key.
-    async fn add_brotli(store: &Store, key: &Key, body: &[u8]) {
+    async fn add_brotli(store: &Store, key: &ObjectId, body: &[u8]) {
         let number = body_number(store, key).await;
         let form = brotli_form(store, body).await;
         let added = store.add_form(key, number, form, *NOW, |_| true).await;
@@ -2818,17 +2980,17 @@ mod tests {
     }
 
     /// The form of the object with this key that has this coding.
-    async fn form_of(store: &Store, key: &Key, coding: Coding) -> Reader {
+    async fn form_of(store: &Store, key: &ObjectId, coding: Coding) -> Reader {
         let object = store.read(key).await.unwrap().unwrap();
         object.of_form(coding).unwrap()
     }
 
-    fn index_entry(store: &Store, key: &Key) -> Object {
-        let object = store.files.index.get(id(key.as_str().as_bytes()));
+    fn index_entry(store: &Store, key: &ObjectId) -> Object {
+        let object = store.files.index.get(id_of(key));
         object.unwrap()
     }
 
-    fn file_length(store: &Store, key: &Key) -> u64 {
+    fn file_length(store: &Store, key: &ObjectId) -> u64 {
         fs::metadata(path(store, key)).unwrap().len()
     }
 
@@ -3079,6 +3241,23 @@ mod tests {
                     assert!(store.read(&key).await.unwrap().is_none());
                 }
             }
+        }
+    }
+
+    /// Does `work` with a store in a thread where that may block. The store may
+    /// have this, as it does not keep the store open.
+    fn within<F: Future<Output = ()>>(
+        store: &Store,
+        work: impl FnOnce(Store) -> F + Send + 'static,
+    ) -> impl FnOnce() + Send + 'static {
+        let (files, closer) = (Arc::downgrade(&store.files), Arc::downgrade(&store._closer));
+        let runtime = Handle::current();
+        move || {
+            let store = Store {
+                files: files.upgrade().unwrap(),
+                _closer: closer.upgrade().unwrap(),
+            };
+            runtime.block_on(work(store));
         }
     }
 
@@ -3406,7 +3585,7 @@ mod tests {
     /// Writes an object with this key and these forms of `object`.
     async fn write_again(
         store: &Store,
-        key: &Key,
+        key: &ObjectId,
         head: Head,
         object: &Reader,
         codings: &[Coding],
@@ -3443,7 +3622,7 @@ mod tests {
             .write_again(&key, new_head.clone(), &old, &codings(&old))
             .await;
         let (mut writer, mut bodies) = written.unwrap();
-        let meta_length = encode_meta(&key, &new_head).len();
+        let meta_length = encode_meta(&key, &new_head).unwrap().len();
         let header = fs::read(&writer.file.tmp_path).unwrap()[..HEADER_LENGTH].to_vec();
         assert_eq!(header, encode_header(meta_length, &forms));
 
@@ -3608,7 +3787,7 @@ mod tests {
     }
 
     /// Adds the form with this coding to the object with this key.
-    async fn add_in(store: &Store, key: &Key, coding: Coding) -> io::Result<Addition> {
+    async fn add_in(store: &Store, key: &ObjectId, coding: Coding) -> io::Result<Addition> {
         let number = body_number(store, key).await;
         let form = form_in(store, coding, &body_in(coding)).await;
         store.add_form(key, number, form, *NOW, |_| true).await
@@ -3616,7 +3795,7 @@ mod tests {
 
     /// Stores an object with these forms: the first comes with a response, and
     /// the others are added.
-    async fn put_forms(store: &Store, key: &Key, codings: &[Coding]) {
+    async fn put_forms(store: &Store, key: &ObjectId, codings: &[Coding]) {
         let first = codings[0];
         let mut writer = store.write(key, head_in(first), first).await.unwrap();
         writer.write(body_in(first).into()).await.unwrap();
@@ -3629,7 +3808,7 @@ mod tests {
 
     /// Checks that the object with this key has these forms and no other, each
     /// with its bytes and its length.
-    async fn check_forms(store: &Store, key: &Key, codings: &[Coding]) {
+    async fn check_forms(store: &Store, key: &ObjectId, codings: &[Coding]) {
         let object = store.read(key).await.unwrap().unwrap();
         let expected: Vec<_> = codings
             .iter()
@@ -3911,8 +4090,8 @@ mod tests {
 
     /// The file of an object with these forms, each of which is one byte longer
     /// than the one before.
-    fn file_with(key: &Key, head: &Head, codings: &[Coding]) -> Vec<u8> {
-        let meta = encode_meta(key, head);
+    fn file_with(key: &ObjectId, head: &Head, codings: &[Coding]) -> Vec<u8> {
+        let meta = encode_meta(key, head).unwrap();
         let forms: Vec<_> = (1..)
             .zip(codings)
             .map(|(length, &coding)| form(coding, length))
@@ -4221,7 +4400,7 @@ mod tests {
         put(&store, &key("/a"), head(), &[b"a"]).await;
         put(&store, &key("/b"), head(), &[b"b"]).await;
         fs::copy(path(&store, &key("/a")), path(&store, &key("/b"))).unwrap();
-        let b = id(key("/b").as_str().as_bytes());
+        let b = id_of(&key("/b"));
         let before = store.files.index.get(b);
         let read = store.read(&key("/b")).await.unwrap();
         assert!(read.is_none());
@@ -4236,7 +4415,7 @@ mod tests {
         const CHANGES: usize = 24;
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
-        let id = id(key("/").as_str().as_bytes());
+        let id = id_of(&key("/"));
         for round in 0..200 {
             let mut changes = JoinSet::new();
             let barrier = Arc::new(Barrier::new(CHANGES));
@@ -4279,7 +4458,7 @@ mod tests {
             )]),
             ..head()
         };
-        let most = (1 << 20) - encode_meta(&key("/"), &with_value(0)).len();
+        let most = (1 << 20) - encode_meta(&key("/"), &with_value(0)).unwrap().len();
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         put(&store, &key("/"), with_value(most), &[b"body"]).await;
@@ -4560,8 +4739,8 @@ mod tests {
     }
 
     /// The file of an object with the body `body`.
-    fn file(key: &Key, head: &Head) -> Vec<u8> {
-        let meta = encode_meta(key, head);
+    fn file(key: &ObjectId, head: &Head) -> Vec<u8> {
+        let meta = encode_meta(key, head).unwrap();
         let header = encode_header(meta.len(), &[form(Coding::Identity, 4)]);
         [&header, &meta[..], b"body"].concat()
     }
@@ -4661,7 +4840,7 @@ mod tests {
         ];
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
-        let put_file = |key: &Key, bytes: Vec<u8>| {
+        let put_file = |key: &ObjectId, bytes: Vec<u8>| {
             let path = path(&store, key);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, bytes).unwrap();
@@ -4693,7 +4872,7 @@ mod tests {
             ..head()
         };
         // Its header is as version 1 had it, and its meta too.
-        let mut meta = encode_meta(&key("/version/1"), &head());
+        let mut meta = encode_meta(&key("/version/1"), &head()).unwrap();
         let variant_at = 4 + "www.example.com/version/1".len();
         meta.drain(variant_at..variant_at + 2);
         let version_1 = [
@@ -4991,6 +5170,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_removal_of_all_waits_for_a_change_of_names_and_takes_what_that_adds() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let files = &store.files;
+        let ids = ["a", "b"].map(|value| by_cookie("/", value));
+        let add = |id: &ObjectId| {
+            put_file(&store, id, file(id, &head()));
+            let object = Object {
+                size: file_length(&store, id),
+                state: state(head().times),
+                last_used: *NOW,
+                eviction_order: None,
+            };
+            let place = place(id.key.as_str().as_bytes(), &id.variant);
+            files.index.insert_with(&place, None, || object);
+        };
+        add(&ids[0]);
+        let removal = Waiter::default();
+        thread::scope(|scope| {
+            let names = files.lock_names();
+            scope.spawn(|| removal.run(|| files.remove_all(id_of(&key("/"))).unwrap()));
+            removal.sleeps();
+            add(&ids[1]);
+            check_objects(&store, &ids);
+            drop(names);
+        });
+        check_objects(&store, &[]);
+    }
+
     /// Opens a store with room for so many of `SMALL`, and puts all of them
     /// into it without making room.
     fn open_with_all(dir: &TempDir, room: u64) -> Store {
@@ -5012,13 +5221,13 @@ mod tests {
             last_used,
             eviction_order: Some(eviction_order),
         };
-        let id = id(key(name).as_str().as_bytes());
+        let id = id_of(&key(name));
         store.files.index.insert(id, object);
     }
 
     /// Removes one of `SMALL` for a test that holds the lock on the names.
     fn take(files: &Files, name: &str) {
-        files.take_name(id(key(name).as_str().as_bytes())).unwrap();
+        files.take_name(id_of(&key(name))).unwrap();
     }
 
     #[test]
@@ -5136,10 +5345,7 @@ mod tests {
                     last_used: after(i),
                     eviction_order: Some(0),
                 };
-                store
-                    .files
-                    .index
-                    .insert(id(key(name).as_str().as_bytes()), object);
+                store.files.index.insert(id_of(&key(name)), object);
             }
             let files = store.files.clone();
             let (done, is_done) = mpsc::channel();
@@ -5307,5 +5513,904 @@ mod tests {
             let on_disk: usize = files.values().flatten().map(Vec::len).sum();
             assert_eq!(on_disk as u64, in_index, "in round {round}");
         }
+    }
+
+    /// The variant of the key with this path by these names, which are a sorted
+    /// list, each with its value.
+    fn variant(path: &str, values: &[(&str, Option<&str>)]) -> ObjectId {
+        let parts = values.iter().map(|(name, value)| {
+            let value = value.map(str::as_bytes);
+            (name.as_bytes(), value)
+        });
+        let variant = Variant::of_parts(&parts.collect::<Vec<_>>());
+        ObjectId {
+            variant: variant.unwrap(),
+            ..key(path)
+        }
+    }
+
+    /// The variant of the key with this path by `Cookie` alone.
+    fn by_cookie(path: &str, value: &str) -> ObjectId {
+        variant(path, &[("cookie", Some(value))])
+    }
+
+    /// The variant of the key with this path by `Origin` alone.
+    fn by_origin(path: &str, value: &str) -> ObjectId {
+        variant(path, &[("origin", Some(value))])
+    }
+
+    /// Checks that the store has these objects and no other, that its files are
+    /// those of its index, and that each key has the names of its objects.
+    #[track_caller]
+    fn check_objects(store: &Store, expected: &[ObjectId]) {
+        let of = |id| {
+            let path = path(store, id);
+            let path = path.strip_prefix(&store.files.objects).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let paths: BTreeSet<_> = expected.iter().map(of).collect();
+        assert_eq!(paths.len(), expected.len());
+        assert_eq!(files_in(&store.files.objects), paths);
+        assert_eq!(files_in(&store.files.tmp), BTreeSet::new());
+        let size: u64 = expected.iter().map(|id| file_length(store, id)).sum();
+        assert_eq!(store.files.index.size(), size);
+        for id in expected {
+            assert!(store.state(id).is_some(), "{id:?}");
+            assert_eq!(store.names(&id.key), *id.variant.names(), "{id:?}");
+        }
+    }
+
+    /// The names of the variants of the key with this path.
+    fn names(store: &Store, path: &str) -> Names {
+        store.names(&key(path).key)
+    }
+
+    /// The head of an object that was born so many seconds before `NOW`.
+    fn born(seconds: u64) -> Head {
+        let times = times(*NOW - Duration::from_secs(seconds));
+        Head { times, ..head() }
+    }
+
+    /// Puts bytes in the place of the file of an object.
+    fn put_file(store: &Store, id: &ObjectId, bytes: Vec<u8>) {
+        let path = path(store, id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_of_a_variant_has_its_names_and_its_values() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let id = variant(
+            "/a",
+            &[("cookie", Some("b=c")), ("origin", None), ("x", Some(""))],
+        );
+        put(&store, &id, head(), &[b"body"]).await;
+        // The first half of the SHA-256 of the bytes that `policy` names it by.
+        let name = "objects/33/338a1a9ba25c13aa9f426142b3a01222";
+        assert_eq!(path(&store, &id), dir.path().join(name));
+        let without_names = file(&key("/a"), &head());
+        let variant_at = HEADER_LENGTH + 4 + "www.example.com/a".len();
+        let place = [
+            &b"\x03\0"[..],
+            b"\x06\0\0\0cookie\x01\x03\0\0\0b=c",
+            b"\x06\0\0\0origin\0\0\0\0\0",
+            b"\x01\0\0\0x\x01\0\0\0\0",
+        ]
+        .concat();
+        let mut expected = without_names.clone();
+        expected.splice(variant_at..variant_at + 2, place.iter().copied());
+        let meta_length = without_names.len() - HEADER_LENGTH - 4 + place.len() - 2;
+        expected[12..16].copy_from_slice(&(meta_length as u32).to_le_bytes());
+        assert_eq!(fs::read(path(&store, &id)).unwrap(), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_variant_is_found_by_its_names_and_values_at_once_and_after_a_start() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let both = |cookie, origin| variant("/", &[("cookie", cookie), ("origin", origin)]);
+        let stored: [(ObjectId, &[u8]); 6] = [
+            (both(None, None), b"1"),
+            (both(Some(""), None), b"2"),
+            (both(None, Some("")), b"3"),
+            (both(Some("a"), None), b"4"),
+            (both(Some("A"), None), b"5"),
+            (both(Some("a"), Some("b")), b"6"),
+        ];
+        for (id, body) in &stored {
+            put(&store, id, head(), &[body]).await;
+        }
+        put(&store, &key("/other"), head(), &[b"other"]).await;
+        let mut all: Vec<_> = stored.iter().map(|(id, _)| id.clone()).collect();
+        all.push(key("/other"));
+        for (when, store) in [("at once", Some(store)), ("after a start", None)] {
+            let store = store.unwrap_or_else(|| open(&dir));
+            check_objects(&store, &all);
+            for (id, expected) in &stored {
+                let found = self::stored(&store, id).await;
+                assert_eq!(found.as_deref(), Some(*expected), "{id:?} {when}");
+                assert_eq!(store.state(id), Some(state(head().times)));
+            }
+            for absent in [
+                key("/"),
+                by_cookie("/", "a"),
+                by_origin("/", "b"),
+                both(Some("b"), None),
+                both(None, Some("a")),
+                variant("/other", &[("cookie", None), ("origin", None)]),
+            ] {
+                assert_eq!(store.state(&absent), None, "{absent:?} {when}");
+                assert!(store.read(&absent).await.unwrap().is_none());
+            }
+            assert!(names(&store, "/other").is_empty());
+            assert!(names(&store, "/absent").is_empty());
+        }
+    }
+
+    /// Stores an object again as it is, as a 304 does.
+    async fn refresh(store: &Store, id: &ObjectId) {
+        let old = store.read(id).await.unwrap().unwrap();
+        write_again(store, id, refreshed(old.head()), &old, &codings(&old)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_was_stored_last_decides_by_which_names_a_key_has_its_objects() {
+        let both = variant("/", &[("cookie", Some("a")), ("origin", None)]);
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let others = [
+            key("/other"),
+            by_cookie("/others", "a"),
+            by_cookie("/others", "b"),
+        ];
+        for other in &others {
+            put(&store, other, head(), &[b"other"]).await;
+        }
+        let (a, b) = (by_cookie("/", "a"), by_cookie("/", "b"));
+        let origin = by_origin("/", "a");
+        for (stored, left) in [
+            (key("/"), vec![key("/")]),
+            (a.clone(), vec![a.clone()]),
+            (b.clone(), vec![a.clone(), b.clone()]),
+            (a.clone(), vec![a.clone(), b.clone()]),
+            (origin.clone(), vec![origin.clone()]),
+            (both.clone(), vec![both]),
+            (a.clone(), vec![a.clone()]),
+            (b.clone(), vec![a, b]),
+            (key("/"), vec![key("/")]),
+            (key("/"), vec![key("/")]),
+            (origin.clone(), vec![origin]),
+        ] {
+            put(&store, &stored, head(), &[b"body"]).await;
+            check_objects(&store, &[&left[..], &others].concat());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_304_that_comes_after_a_response_by_another_list_decides_too() {
+        let (a, b) = (by_cookie("/", "a"), by_cookie("/", "b"));
+        for (refreshed, stored) in [
+            (a.clone(), vec![key("/")]),
+            (key("/"), vec![a.clone(), b.clone()]),
+            (by_origin("/", "a"), vec![a, b]),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            put(&store, &refreshed, head(), &[b"old"]).await;
+            let old = store.read(&refreshed).await.unwrap().unwrap();
+            for id in &stored {
+                put(&store, id, head(), &[b"new"]).await;
+            }
+            check_objects(&store, &stored);
+            write_again(&store, &refreshed, refreshed_head(), &old, &codings(&old)).await;
+            check_objects(&store, slice::from_ref(&refreshed));
+            assert_eq!(self::stored(&store, &refreshed).await.unwrap(), b"old");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_304_writes_one_variant_again_and_leaves_the_others() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let ids = ["a", "b", "c"].map(|value| by_cookie("/", value));
+        for id in &ids {
+            put(&store, id, head(), &[b"body"]).await;
+            add_brotli(&store, id, b"brotli").await;
+        }
+        let others = || [&ids[0], &ids[2]].map(|id| fs::read(path(&store, id)).unwrap());
+        let (before, number) = (others(), body_number(&store, &ids[1]).await);
+        refresh(&store, &ids[1]).await;
+        check_objects(&store, &ids);
+        assert!(others() == before);
+        let object = store.read(&ids[1]).await.unwrap().unwrap();
+        assert_eq!(*object.head(), refreshed_head());
+        assert_eq!(object.body_number(), Some(number));
+        assert_eq!(codings(&object), [Coding::Identity, Coding::Brotli]);
+        assert_eq!(store.state(&ids[1]), Some(state(refreshed_head().times)));
+        assert_eq!(store.state(&ids[0]), Some(state(head().times)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_variant_more_than_32_takes_the_place_of_the_one_used_longest_ago() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let id = |i: usize| by_cookie("/", &i.to_string());
+        let end = async |id: &ObjectId, now, order| {
+            let writer = store.write(id, head(), Coding::Identity).await.unwrap();
+            writer.end(now, move || order).await.unwrap();
+        };
+        let other = by_cookie("/other", "a");
+        end(&other, *NOW - DAY, 0).await;
+        let mut expected: Vec<_> = (0..32).map(id).collect();
+        for (i, id) in expected.iter().enumerate() {
+            // The order of the eviction does not count, and neither does the time
+            // when they were born.
+            end(id, after(i), -(i as i32)).await;
+        }
+        store.mark_used(&id(0), after(100), -100);
+        store.mark_used(&id(2), after(99), 0);
+        // None goes when one of the 32 is stored or refreshed.
+        refresh(&store, &id(5)).await;
+        end(&id(5), after(101), 0).await;
+        add_brotli(&store, &id(6), b"brotli").await;
+        expected.push(other.clone());
+        check_objects(&store, &expected);
+        // The one that is stored does not go, whatever its time.
+        for (new, now, gone) in [
+            (32, *NOW - DAY, 1),
+            (33, after(200), 32),
+            (34, after(200), 3),
+        ] {
+            end(&id(new), now, 0).await;
+            expected.retain(|other| *other != id(gone));
+            expected.push(id(new));
+            assert_eq!(expected.len(), 33);
+            check_objects(&store, &expected);
+        }
+        // Those by another list all go for one.
+        end(&by_origin("/", "a"), *NOW, 0).await;
+        check_objects(&store, &[other, by_origin("/", "a")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_removal_of_a_variant_leaves_the_others() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let (a, b) = (by_cookie("/", "a"), by_cookie("/", "b"));
+        put(&store, &a, head(), &[b"a"]).await;
+        put(&store, &b, head(), &[b"b"]).await;
+        store.remove(&key("/")).await.unwrap();
+        store.remove(&by_cookie("/", "c")).await.unwrap();
+        store.remove(&by_origin("/", "a")).await.unwrap();
+        check_objects(&store, &[a.clone(), b.clone()]);
+        store.remove(&a).await.unwrap();
+        check_objects(&store, slice::from_ref(&b));
+        store.remove(&b).await.unwrap();
+        check_objects(&store, &[]);
+        assert!(names(&store, "/").is_empty(), "the last one is gone");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn all_that_a_key_has_is_removed_while_one_of_it_is_written() {
+        let others = [key("/other"), by_cookie("/others", "a")];
+        let variants = ["a", "b", "c"].map(|value| by_cookie("/", value));
+        for (stored, written) in [
+            (&variants[..], by_cookie("/", "b")),
+            (&variants, by_cookie("/", "d")),
+            (&variants, key("/")),
+            (&[key("/")], key("/")),
+            (&[], by_cookie("/", "a")),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            for id in stored.iter().chain(&others) {
+                put(&store, id, head(), &[b"old"]).await;
+            }
+            let mut writer = store
+                .write(&written, head(), Coding::Identity)
+                .await
+                .unwrap();
+            writer.write("ne".into()).await.unwrap();
+            store.remove_all(&key("/").key).await.unwrap();
+            assert_eq!(store.files.index.of_key(id_of(&key("/"))), []);
+            assert!(names(&store, "/").is_empty());
+            for id in stored {
+                assert_eq!(store.state(id), None);
+                assert!(!path(&store, id).exists());
+            }
+            writer.write("w".into()).await.unwrap();
+            writer.end(*NOW, || 0).await.unwrap();
+            check_objects(&store, &[slice::from_ref(&written), &others[..]].concat());
+            assert_eq!(self::stored(&store, &written).await.unwrap(), b"new");
+            store.remove_all(&key("/").key).await.unwrap();
+            store.remove_all(&key("/").key).await.unwrap();
+            check_objects(&store, &others);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_of_a_key_that_cannot_be_removed_does_not_keep_the_others() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let ids = ["a", "b", "c"].map(|value| by_cookie("/", value));
+        for stuck in &ids {
+            for id in &ids {
+                put(&store, id, head(), &[b"body"]).await;
+            }
+            fs::remove_file(path(&store, stuck)).unwrap();
+            fs::create_dir(path(&store, stuck)).unwrap();
+            assert!(store.remove_all(&key("/").key).await.is_err());
+            assert_eq!(files_in(&store.files.objects), BTreeSet::new());
+            for id in &ids {
+                assert_eq!(store.state(id).is_some(), id == stuck, "{id:?}");
+            }
+            assert_eq!(names(&store, "/"), *stuck.variant.names());
+            fs::remove_dir(path(&store, stuck)).unwrap();
+            store.remove_all(&key("/").key).await.unwrap();
+            check_objects(&store, &[]);
+        }
+        // One that the index does not have.
+        put_file(&store, &key("/"), file(&key("/"), &head()));
+        store.remove_all(&key("/").key).await.unwrap();
+        check_objects(&store, &[]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_by_another_list_that_cannot_be_removed_is_not_in_the_store() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let stuck = by_cookie("/", "a");
+        put(&store, &stuck, head(), &[b"old"]).await;
+        fs::remove_file(path(&store, &stuck)).unwrap();
+        fs::create_dir(path(&store, &stuck)).unwrap();
+        put(&store, &key("/"), head(), &[b"new"]).await;
+        assert!(path(&store, &stuck).exists());
+        check_objects(&store, &[key("/")]);
+        assert_eq!(store.state(&stuck), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_file_of_another_object_of_the_key_is_absent() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let wanted = by_cookie("/", "a");
+        for other in [
+            by_cookie("/", "b"),
+            by_origin("/", "a"),
+            variant("/", &[("cookie", None)]),
+            variant("/", &[("cookie", Some("a")), ("origin", None)]),
+            by_cookie("/b", "a"),
+            key("/"),
+        ] {
+            put(&store, &wanted, head(), &[b"body"]).await;
+            assert!(store.read(&wanted).await.unwrap().is_some());
+            put_file(&store, &wanted, file(&other, &head()));
+            let read = store.read(&wanted).await.unwrap();
+            assert!(read.is_none(), "{other:?} is taken for it");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_index_describes_the_files_of_a_key_whatever_the_order_of_changes() {
+        const CHANGES: usize = 24;
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let ids = [
+            key("/"),
+            by_cookie("/", "a"),
+            by_cookie("/", "b"),
+            by_origin("/", "a"),
+        ];
+        for round in 0..200 {
+            let mut changes = JoinSet::new();
+            let barrier = Arc::new(Barrier::new(CHANGES));
+            for change in 0..CHANGES {
+                let (store, barrier) = (store.clone(), barrier.clone());
+                let id = ids[change / 4 % ids.len()].clone();
+                match change % 4 {
+                    1 | 2 => changes.spawn(async move {
+                        barrier.wait().await;
+                        store.remove_all(&id.key).await
+                    }),
+                    3 => changes.spawn(async move {
+                        barrier.wait().await;
+                        store.remove(&id).await
+                    }),
+                    _ => {
+                        let writer = store.write(&id, head(), Coding::Identity).await;
+                        let mut writer = writer.unwrap();
+                        writer.write(vec![0; change].into()).await.unwrap();
+                        changes.spawn(async move {
+                            barrier.wait().await;
+                            writer.end(*NOW, || 0).await
+                        })
+                    }
+                };
+            }
+            for changed in changes.join_all().await {
+                changed.unwrap();
+            }
+            let mut left = ids.to_vec();
+            left.retain(|id| store.state(id).is_some());
+            assert!(
+                left.iter()
+                    .all(|id| id.variant.names() == left[0].variant.names()),
+                "{left:?} in round {round}"
+            );
+            check_objects(&store, &left);
+            if left.is_empty() {
+                assert!(names(&store, "/").is_empty());
+            }
+        }
+    }
+
+    /// Opens a store on the files in `dir`, and gives with it which objects it
+    /// has chosen of all.
+    fn open_choosing_all(dir: &TempDir) -> (Store, Vec<ObjectId>) {
+        let opened = Store::open(
+            dir.path(),
+            u64::MAX,
+            *NOW,
+            |_| None,
+            coding_by_header,
+            |_, _| Some(()),
+        );
+        let (store, chosen) = opened.unwrap();
+        (store, chosen.into_iter().map(|(id, ())| id).collect())
+    }
+
+    /// Checks that a start gave these objects as those that it has chosen.
+    #[track_caller]
+    fn check_chosen(chosen: Vec<ObjectId>, expected: &[ObjectId]) {
+        assert_eq!(chosen.len(), expected.len(), "{chosen:?}");
+        for id in expected {
+            assert!(chosen.contains(id), "{id:?} is not in {chosen:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_keeps_the_list_of_the_object_of_a_key_that_was_born_last() {
+        let (a, b) = (by_cookie("/", "a"), by_cookie("/", "b"));
+        let (origin, other) = (by_origin("/", "a"), by_origin("/other", "a"));
+        for (files, kept) in [
+            // Each with how long ago it was born.
+            (vec![(&a, 1), (&b, 9), (&origin, 5)], vec![&a, &b]),
+            (vec![(&a, 9), (&b, 1), (&origin, 5)], vec![&a, &b]),
+            (vec![(&a, 9), (&b, 5), (&origin, 1)], vec![&origin]),
+            (vec![(&key("/"), 1), (&a, 2), (&b, 3)], vec![&key("/")]),
+            (vec![(&key("/"), 2), (&a, 1), (&b, 3)], vec![&a, &b]),
+            (vec![(&key("/"), 2), (&a, 1), (&origin, 3)], vec![&a]),
+            (vec![(&key("/"), 1), (&a, 3), (&origin, 2)], vec![&key("/")]),
+            (vec![(&a, 3), (&b, 2)], vec![&a, &b]),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            put_file(&store, &other, file(&other, &born(10)));
+            for (id, seconds) in &files {
+                put_file(&store, id, file(id, &born(*seconds)));
+            }
+            drop(store);
+            let (store, chosen) = open_choosing_all(&dir);
+            let mut kept: Vec<_> = kept.into_iter().cloned().collect();
+            kept.push(other.clone());
+            check_objects(&store, &kept);
+            check_chosen(chosen, &kept);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_that_is_no_object_does_not_decide_which_list_a_start_keeps() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let (kept, over) = (by_cookie("/", "a"), by_origin("/", "a"));
+        put_file(&store, &kept, file(&kept, &born(9)));
+        let times = Times {
+            keep: *NOW,
+            ..born(1).times
+        };
+        put_file(&store, &over, file(&over, &Head { times, ..head() }));
+        let mut cut = file(&key("/"), &born(1));
+        cut.pop();
+        put_file(&store, &key("/"), cut);
+        drop(store);
+        check_objects(&open(&dir), &[kept]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_keeps_one_list_whole_when_objects_were_born_at_the_same_time() {
+        for by_none in [false, true] {
+            let cookies = ["a", "b"].map(|value| by_cookie("/", value)).to_vec();
+            let others = if by_none {
+                vec![key("/")]
+            } else {
+                ["a", "b", "c"].map(|value| by_origin("/", value)).to_vec()
+            };
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            for id in cookies.iter().chain(&others) {
+                put_file(&store, id, file(id, &born(1)));
+            }
+            drop(store);
+            let store = open(&dir);
+            if store.state(&cookies[0]).is_some() {
+                check_objects(&store, &cookies);
+            } else {
+                check_objects(&store, &others);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_keeps_the_32_variants_of_a_key_that_were_born_last() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let id = |i: u64| by_cookie("/", &i.to_string());
+        for i in 0..40 {
+            // In another order than that of their values.
+            put_file(&store, &id(i), file(&id(i), &born(i * 7 % 40)));
+        }
+        let other = by_cookie("/other", "a");
+        put_file(&store, &other, file(&other, &born(99)));
+        drop(store);
+        for _ in 0..2 {
+            let (store, chosen) = open_choosing_all(&dir);
+            let mut kept: Vec<_> = (0..40).filter(|i| i * 7 % 40 < 32).map(id).collect();
+            assert_eq!(kept.len(), 32);
+            kept.push(other.clone());
+            check_objects(&store, &kept);
+            check_chosen(chosen, &kept);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_tells_how_many_objects_and_removed_files_it_has_found() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        for i in 0..35 {
+            let id = by_cookie("/", &i.to_string());
+            put_file(&store, &id, file(&id, &born(i)));
+        }
+        put_file(&store, &key("/"), file(&key("/"), &born(1)));
+        put_file(
+            &store,
+            &by_origin("/", "a"),
+            file(&by_origin("/", "a"), &born(2)),
+        );
+        put_file(&store, &key("/other"), file(&key("/other"), &born(1)));
+        let found = store
+            .files
+            .fill_index(*NOW, |_| None, coding_by_header, |_| ());
+        assert_eq!(found.unwrap(), (33, 5));
+    }
+
+    /// The names of a variant as its file has them: each with the byte that says
+    /// whether the request had the header, and its value.
+    type Raw<'a> = [(&'a str, u8, &'a str)];
+
+    /// The file of an object with these names, whatever they are, and the name
+    /// that it has by them.
+    fn raw(path: &str, count: u16, names: &Raw) -> (u128, Vec<u8>) {
+        let id = key(path);
+        let key = id.key.as_str().as_bytes();
+        let mut place = count.to_le_bytes().to_vec();
+        let mut named_by = [&[0xff], &(key.len() as u64).to_le_bytes()[..], key].concat();
+        for (name, is_there, value) in names {
+            encode_string(&mut place, name.as_bytes());
+            place.push(*is_there);
+            encode_string(&mut place, value.as_bytes());
+            named_by.extend((name.len() as u64).to_le_bytes());
+            named_by.extend(name.as_bytes());
+            named_by.push(*is_there);
+            named_by.extend((value.len() as u64).to_le_bytes());
+            named_by.extend(value.as_bytes());
+        }
+        let mut meta = encode_meta(&id, &head()).unwrap();
+        let variant_at = 4 + key.len();
+        meta.splice(variant_at..variant_at + 2, place);
+        let header = encode_header(meta.len(), &[form(Coding::Identity, 4)]);
+        (self::id(&named_by), [&header, &meta[..], b"body"].concat())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_removes_a_variant_whose_names_are_no_list() {
+        let cookie = ("cookie", 1, "a");
+        let damaged: [(&str, u16, &Raw); 17] = [
+            ("not sorted", 2, &[("origin", 1, "a"), cookie]),
+            ("twice", 2, &[cookie, cookie]),
+            ("in upper case", 1, &[("Cookie", 1, "a")]),
+            ("a host", 1, &[("host", 1, "a")]),
+            (
+                "an accept-encoding",
+                2,
+                &[("accept-encoding", 1, "gzip"), cookie],
+            ),
+            ("a star", 1, &[("*", 0, "")]),
+            ("a range", 2, &[cookie, ("range", 0, "")]),
+            ("an if-none-match", 1, &[("if-none-match", 0, "")]),
+            ("a header of the connection", 1, &[("te", 0, "")]),
+            ("no name", 1, &[("", 1, "a")]),
+            ("a name with a space", 1, &[("a b", 1, "a")]),
+            ("neither there nor absent", 1, &[("cookie", 2, "a")]),
+            ("absent with a value", 1, &[("cookie", 0, "a")]),
+            (
+                "fewer names than there are",
+                1,
+                &[cookie, ("origin", 1, "a")],
+            ),
+            ("more names than there are", 2, &[cookie]),
+            ("no names, and one is there", 0, &[cookie]),
+            ("many more names than there are", u16::MAX, &[cookie]),
+        ];
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let kept = variant("/", &[("cookie", Some("a")), ("origin", None)]);
+        let (id, bytes) = raw("/", 2, &[cookie, ("origin", 0, "")]);
+        assert_eq!(store.files.path(id), path(&store, &kept));
+        assert_eq!(bytes, file(&kept, &head()));
+        put_file(&store, &kept, bytes);
+        let mut paths = Vec::new();
+        for (name, count, names) in damaged {
+            let (id, bytes) = raw(&format!("/{name}"), count, names);
+            let path = store.files.path(id);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            // Whatever name it has.
+            assert!(store.files.open(id).unwrap().is_none(), "{name}");
+            paths.push((name, path));
+        }
+        // Whole files, in the place of another.
+        for (place, other) in [
+            (by_cookie("/value", "a"), by_cookie("/value", "b")),
+            (by_cookie("/list", "a"), by_origin("/list", "a")),
+            (by_cookie("/none", "a"), key("/none")),
+            (key("/variant"), by_cookie("/variant", "a")),
+            (by_cookie("/key", "a"), by_cookie("/other", "a")),
+        ] {
+            put_file(&store, &place, file(&other, &head()));
+        }
+        drop(store);
+        let (store, chosen) = open_choosing_all(&dir);
+        for (name, path) in paths {
+            assert!(!path.exists(), "{name} is removed");
+        }
+        check_objects(&store, slice::from_ref(&kept));
+        check_chosen(chosen, &[kept]);
+    }
+
+    #[test]
+    fn a_start_reads_the_files_of_milestone_10_as_they_are() {
+        // Not from the functions of this module, which may change.
+        const TIMES: &[u8; 80] = b"\
+            \x15\x2d\x57\x6a\x30\xdf\xfa\x18\0\0\0\0\0\0\0\0\
+            \x15\x2d\xa6\xfb\xc4\x2d\xfb\x18\0\0\0\0\0\0\0\0\
+            \x15\x2d\xf5\x8c\x59\x7c\xfb\x18\0\0\0\0\0\0\0\0\
+            \x15\x2d\x44\x1e\xee\xca\xfb\x18\0\0\0\0\0\0\0\0\
+            \x15\x2d\x93\xaf\x82\x19\xfc\x18\0\0\0\0\0\0\0\0";
+        let files: [(&str, &str, Vec<u8>); 4] = [
+            (
+                "/a",
+                "26/2680d284a82a0108d470e2bff2b0ea52",
+                [
+                    &b"forebay\0\x02\0\0\0\x78\0\0\0\x01\0\x04\0\0\0\0\0\0\0"[..],
+                    &[0; 30],
+                    b"\x11\0\0\0www.example.com/a\0\0",
+                    TIMES,
+                    b"\xc8\0\x04\0\0\0etag\x03\0\0\0\"a\"body",
+                ]
+                .concat(),
+            ),
+            (
+                "/a?b",
+                "55/5522cc587b9004cb5b6fc6531f07c881",
+                [
+                    &b"forebay\0\x02\0\0\0\x6b\0\0\0\x01\0\0\0\0\0\0\0\0\0"[..],
+                    &[0; 30],
+                    b"\x13\0\0\0www.example.com/a?b\0\0",
+                    TIMES,
+                    b"\x94\x01",
+                ]
+                .concat(),
+            ),
+            (
+                "/gz",
+                "cb/cb3b151c7241f35fb8e105f0a1174081",
+                [
+                    &b"forebay\0\x02\0\0\0\x95\0\0\0\x03"[..],
+                    b"\x01\x05\0\0\0\0\0\0\0",
+                    b"\0\x04\0\0\0\0\0\0\0",
+                    b"\x02\x02\0\0\0\0\0\0\0",
+                    &[0; 12],
+                    b"\x12\0\0\0www.example.com/gz\0\0",
+                    TIMES,
+                    b"\xc8\0\x04\0\0\0etag\x03\0\0\0\"a\"",
+                    b"\x10\0\0\0content-encoding\x04\0\0\0gzip",
+                    b"gzip!bodybr",
+                ]
+                .concat(),
+            ),
+            (
+                "/v",
+                "de/deb2bee142fa03b902e1735fa7a08242",
+                [
+                    &b"forebay\0\x02\0\0\0\x84\0\0\0\x01\0\x04\0\0\0\0\0\0\0"[..],
+                    &[0; 30],
+                    b"\x11\0\0\0www.example.com/v\0\0",
+                    TIMES,
+                    b"\xc8\0\x04\0\0\0vary\x0f\0\0\0Accept-Encodingtext",
+                ]
+                .concat(),
+            ),
+        ];
+        let dir = TempDir::new().unwrap();
+        drop(open(&dir));
+        let objects = dir.path().join("objects");
+        for (_, name, bytes) in &files {
+            let path = objects.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let before = tree(&objects);
+        let store = open(&dir);
+        check_objects(&store, &files.each_ref().map(|(path, ..)| key(path)));
+        assert!(tree(&objects) == before);
+        runtime_with_one_thread().block_on(async {
+            for (path, expected) in [
+                ("/a", &b"body"[..]),
+                ("/a?b", b""),
+                ("/gz", b"gzip!"),
+                ("/v", b"text"),
+            ] {
+                assert_eq!(stored(&store, &key(path)).await.unwrap(), expected);
+            }
+            for (coding, expected) in [(Coding::Identity, "body"), (Coding::Brotli, "br")] {
+                let form = form_of(&store, &key("/gz"), coding).await;
+                assert_eq!(body(form).await, expected.as_bytes());
+            }
+            let object = store.read(&key("/a")).await.unwrap().unwrap();
+            assert_eq!(*object.head(), head());
+        });
+        assert!(tree(&objects) == before);
+    }
+
+    #[test]
+    fn a_variant_goes_for_room_and_the_others_of_its_key_stay() {
+        // With one thread, the room for an object is made before the next one.
+        runtime_with_one_thread().block_on(async {
+            let size = file(&by_cookie("/a", "0"), &head()).len() as u64;
+            let dir = TempDir::new().unwrap();
+            let store = open_sized(&dir, 10 * size);
+            let id = |path, i: usize| by_cookie(path, &i.to_string());
+            let end = async |id: &ObjectId, now| {
+                let mut writer = store.write(id, head(), Coding::Identity).await.unwrap();
+                writer.write("body".into()).await.unwrap();
+                writer.end(after(now), || 0).await.unwrap();
+                spawn_blocking(|| ()).await.unwrap();
+            };
+            let of_a: Vec<_> = (0..4).map(|i| id("/a", i)).collect();
+            let of_b: Vec<_> = (0..9).map(|i| id("/b", i)).collect();
+            for (now, id) in of_a.iter().chain(&of_b[..6]).enumerate() {
+                end(id, now).await;
+            }
+            check_objects(&store, &[&of_a, &of_b[..6]].concat());
+            // Some of `/a`.
+            end(&of_b[6], 10).await;
+            check_objects(&store, &[&of_a[2..], &of_b[..7]].concat());
+            store.mark_used(&of_b[0], after(11), 0);
+            end(&of_b[7], 12).await;
+            // The rest of `/a`.
+            end(&of_b[8], 13).await;
+            check_objects(&store, &of_b);
+            assert!(names(&store, "/a").is_empty());
+            // The key takes any object after that.
+            end(&by_origin("/a", "0"), 14).await;
+            let left = [&of_b[..], &[by_origin("/a", "0")]].concat();
+            check_objects(&store, &left);
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_form_goes_to_one_variant_while_another_of_its_key_changes() {
+        let (id, other) = (by_cookie("/", "a"), by_cookie("/", "b"));
+        type Change = fn(Store, ObjectId) -> Pin<Box<dyn Future<Output = ()>>>;
+        let changes: [(&str, Change, bool); 4] = [
+            (
+                "a response",
+                |store, other| {
+                    Box::pin(async move { put(&store, &other, head(), &[b"new"]).await })
+                },
+                true,
+            ),
+            (
+                "a 304",
+                |store, other| Box::pin(async move { refresh(&store, &other).await }),
+                true,
+            ),
+            (
+                "a removal",
+                |store, other| Box::pin(async move { store.remove(&other).await.unwrap() }),
+                false,
+            ),
+            (
+                "a loss",
+                |store, other| {
+                    Box::pin(async move {
+                        fs::remove_file(path(&store, &other)).unwrap();
+                        assert!(store.read(&other).await.unwrap().is_none());
+                    })
+                },
+                false,
+            ),
+        ];
+        for (name, change, is_left) in changes {
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            put(&store, &id, head(), &[b"a"]).await;
+            put(&store, &other, head(), &[b"b"]).await;
+            let number = body_number(&store, &id).await;
+            let form = brotli_form(&store, b"of a").await;
+            let changed = other.clone();
+            let mut work = Some(within(&store, move |store| change(store, changed)));
+            store.before_addition(move || {
+                work.take().unwrap()();
+            });
+            let added = store.add_form(&id, number, form, *NOW, |_| true).await;
+            assert_eq!(added.unwrap(), Addition::Added, "{name}");
+            let left = [id.clone(), other.clone()];
+            check_objects(&store, &left[..1 + usize::from(is_left)]);
+            assert_eq!(body_number(&store, &id).await, number, "{name}");
+            let form = form_of(&store, &id, Coding::Brotli).await;
+            assert_eq!(body(form).await, b"of a", "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_form_is_refused_when_the_key_gets_its_objects_by_another_list() {
+        for new in [key("/"), by_origin("/", "a")] {
+            let id = by_cookie("/", "a");
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            put(&store, &id, head(), &[b"old"]).await;
+            let number = body_number(&store, &id).await;
+            let form = brotli_form(&store, b"brotli").await;
+            let stored = new.clone();
+            let mut work = Some(within(&store, async move |store| {
+                put(&store, &stored, head(), &[b"new"]).await;
+            }));
+            store.before_addition(move || work.take().unwrap()());
+            let added = store.add_form(&id, number, form, *NOW, |_| true).await;
+            assert_eq!(added.unwrap(), Addition::OtherBody);
+            check_objects(&store, &[new]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_variant_with_too_many_names_or_too_long_values_is_refused() {
+        let of = |count: u32| {
+            let names: Vec<_> = (0..count).map(|i| format!("{i:x}")).collect();
+            let vary = HeaderValue::from_str(&names.join(",")).unwrap();
+            let names = Names::of_vary(&HeaderMap::from_iter([(header::VARY, vary)]));
+            let request = HeaderMap::new();
+            ObjectId::of_request(key("/").key, &names.unwrap(), &request)
+        };
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let most = of(u16::MAX.into());
+        put(&store, &most, head(), &[b"body"]).await;
+        assert_eq!(stored(&store, &most).await.unwrap(), b"body");
+        let empty = encode_meta(&by_cookie("/", ""), &head()).unwrap().len();
+        let long = "a".repeat(MAX_META_LENGTH + 1 - empty);
+        for refused in [of(u32::from(u16::MAX) + 1), by_cookie("/", &long)] {
+            let Err(error) = store.write(&refused, head(), Coding::Identity).await else {
+                panic!("a variant that is too large is written");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        check_objects(&store, &[most]);
+        let fits = by_cookie("/", &long[1..]);
+        put(&store, &fits, head(), &[b"body"]).await;
+        drop(store);
+        check_objects(&open(&dir), &[fits]);
     }
 }

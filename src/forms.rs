@@ -25,7 +25,7 @@ use tokio::{
 
 use crate::{
     Clock,
-    policy::{self, Coding, Form, Key},
+    policy::{self, Coding, Form, Key, ObjectId},
     store::{Addition, FormWriter, Head, Reader, Store},
 };
 
@@ -379,7 +379,8 @@ impl Job {
     /// was taken from there, and says whether the object got it. One that needs
     /// another form by now, or one more, goes back into the queue.
     async fn make_form(&self, key: &Key, place: Place) -> io::Result<bool> {
-        let Some(object) = self.store.read(key).await? else {
+        let id = ObjectId::without_names(key.clone());
+        let Some(object) = self.store.read(&id).await? else {
             return Ok(false);
         };
         let Some(body) = object.body_number() else {
@@ -411,7 +412,7 @@ impl Job {
         });
         let now = (self.clock)();
         let is_wanted = |head: &Head| policy::may_have_made(head.status, &head.headers, coding);
-        let added = self.store.add_form(key, body, form, now, is_wanted).await?;
+        let added = self.store.add_form(&id, body, form, now, is_wanted).await?;
         if added != Addition::Added {
             return Ok(false);
         }
@@ -798,6 +799,11 @@ mod tests {
 
     use super::*;
 
+    /// The object without names of a key.
+    fn id(key: &Key) -> ObjectId {
+        ObjectId::without_names(key.clone())
+    }
+
     const NOW: SystemTime = UNIX_EPOCH;
 
     /// A part of a body that has the thread that gets it panic.
@@ -870,7 +876,10 @@ mod tests {
 
     fn open_sized(dir: &TempDir, size: u64) -> (Store, Vec<(Key, Coding)>) {
         let coding = |head: &Head| Coding::of_body(&head.headers);
-        Store::open(dir.path(), size, NOW, |_| None, coding, next_form).unwrap()
+        let opened = Store::open(dir.path(), size, NOW, |_| None, coding, next_form);
+        let (store, found) = opened.unwrap();
+        let found = found.into_iter().map(|(id, next)| (id.key, next));
+        (store, found.collect())
     }
 
     /// Starts the job with these keys, as if a start had found that the objects
@@ -921,7 +930,7 @@ mod tests {
     /// Stores an object. The coding of its body is the one that its head says.
     async fn put(store: &Store, key: &Key, head: Head, body: Bytes) {
         let coding = Coding::of_body(&head.headers).unwrap();
-        let mut writer = store.write(key, head, coding).await.unwrap();
+        let mut writer = store.write(&id(key), head, coding).await.unwrap();
         writer.write(body).await.unwrap();
         writer.end(NOW, || 0).await.unwrap();
     }
@@ -936,7 +945,7 @@ mod tests {
     /// The same for a fetch that has read the object before.
     async fn refresh_from(store: &Store, key: &Key, head: Head, object: &Reader) -> Reader {
         let kept = policy::decide_kept_forms(head.status, &head.headers, &object.forms());
-        let written = store.write_again(key, head, object, &kept).await;
+        let written = store.write_again(&id(key), head, object, &kept).await;
         let (mut writer, mut bodies) = written.unwrap();
         while writer.copy(&mut bodies).await.unwrap() {}
         let object = writer.source().reader();
@@ -950,7 +959,7 @@ mod tests {
     }
 
     async fn read(store: &Store, key: &Key) -> Reader {
-        store.read(key).await.unwrap().unwrap()
+        store.read(&id(key)).await.unwrap().unwrap()
     }
 
     async fn body(mut reader: Reader) -> Vec<u8> {
@@ -1040,13 +1049,13 @@ mod tests {
 
         let (store, found) = open_sized(&dir, size);
         for (path, used) in [("/old", 1), ("/new", 2), ("/", 3)] {
-            store.mark_used(&key(path), NOW + Duration::from_secs(used), 0);
+            store.mark_used(&id(&key(path)), NOW + Duration::from_secs(used), 0);
         }
         let forms = start_with(&store, found);
         in_time(forms.queue().is_done()).await;
         // The room is made after the form is added.
         store.close().await;
-        let is_there = |path| store.state(&key(path)).is_some();
+        let is_there = |path| store.state(&id(&key(path))).is_some();
         assert_eq!(["/old", "/new", "/"].map(is_there), [false, true, true]);
     }
 
@@ -1143,10 +1152,10 @@ mod tests {
         put(&store, &key("/"), head(), text(100_000, 0)).await;
         let forms = start(&store, vec![key("/")]);
         let release = forms.queue().hold_job().await;
-        store.remove(&key("/")).await.unwrap();
+        store.remove(&id(&key("/"))).await.unwrap();
         drop(release);
         in_time(forms.queue().is_done()).await;
-        assert!(store.read(&key("/")).await.unwrap().is_none());
+        assert!(store.read(&id(&key("/"))).await.unwrap().is_none());
         assert_eq!(object_files(dir.path()), BTreeMap::new());
         assert_eq!(tmp_files(dir.path()), 0);
     }
@@ -1380,7 +1389,7 @@ mod tests {
         let number = read(store, key).await.body_number().unwrap();
         let mut form = store.write_form(coding).await.unwrap();
         form.write(Bytes::copy_from_slice(body)).await.unwrap();
-        let added = store.add_form(key, number, form, NOW, |_| true).await;
+        let added = store.add_form(&id(key), number, form, NOW, |_| true).await;
         assert_eq!(added.unwrap(), Addition::Added);
     }
 
@@ -2148,7 +2157,7 @@ mod tests {
                     let new = gzip(&text(2000, 5000)).into();
                     put(store, &key("/"), self.head(), new).await;
                 }
-                Self::Purge => store.remove(&key("/")).await.unwrap(),
+                Self::Purge => store.remove(&id(&key("/"))).await.unwrap(),
             }
         }
     }
@@ -2187,7 +2196,7 @@ mod tests {
                 in_time(forms.queue().is_done()).await;
                 tmp_is_empty(&dir).await;
                 store.before_addition(|| ());
-                let Some(object) = store.read(&key("/")).await.unwrap() else {
+                let Some(object) = store.read(&id(&key("/"))).await.unwrap() else {
                     assert_eq!(event, Event::Purge, "{name}");
                     assert_eq!(object_files(dir.path()), BTreeMap::new(), "{name}");
                     continue;

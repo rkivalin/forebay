@@ -30,7 +30,7 @@ use crate::{
     config::{Cache, Config},
     forms::{self, Forms},
     handler::Handler,
-    policy::Coding,
+    policy::{Coding, ObjectId},
     route,
     store::{Head, Store},
     token::Token,
@@ -138,6 +138,12 @@ pub async fn start(
     let (store, without_form) = spawn_blocking(open)
         .await
         .unwrap_or_else(|error| Err(io::Error::other(error)))?;
+    let without_names = |(id, next): (ObjectId, Coding)| {
+        // The queue has keys alone, and no variant is stored, until the second step
+        // of milestone 11.
+        id.variant.names().is_empty().then_some((id.key, next))
+    };
+    let without_form = without_form.into_iter().filter_map(without_names).collect();
     let (listener, first) = place.listen().await?;
     let address = listener.local_addr()?;
     let forms = Forms::start(store.clone(), clock.clone(), without_form);
@@ -351,6 +357,11 @@ mod tests {
 
     use super::*;
 
+    /// The object without names of a key.
+    fn id(key: &Key) -> ObjectId {
+        ObjectId::without_names(key.clone())
+    }
+
     /// Starts a forebay on this directory, at this time.
     async fn start_in(dir: &TempDir, now: SystemTime) -> Server {
         start_for(dir, now, "192.0.2.10:8080").await
@@ -394,7 +405,7 @@ mod tests {
             status: StatusCode::OK,
             headers,
         };
-        let mut writer = store.write(key, head, coding).await.unwrap();
+        let mut writer = store.write(&id(key), head, coding).await.unwrap();
         writer.write(body.to_vec().into()).await.unwrap();
         writer.end(times.born, || 0).await.unwrap();
     }
@@ -406,7 +417,7 @@ mod tests {
     }
 
     async fn codings(server: &Server, key: &Key) -> Vec<Coding> {
-        let object = server.store.read(key).await.unwrap().unwrap();
+        let object = server.store.read(&id(key)).await.unwrap().unwrap();
         object.forms().iter().map(|form| form.coding).collect()
     }
 
@@ -484,7 +495,7 @@ mod tests {
         let key = Key::new("www.example.com", "/");
         let body = [b'a'; 1000];
         put(&server.store, &key, stale_at(now), Coding::Identity, &body).await;
-        let object = server.store.read(&key).await.unwrap().unwrap();
+        let object = server.store.read(&id(&key)).await.unwrap().unwrap();
         let add = || queue.add(&key, &object);
         add();
         assert_eq!(queue.waiting().len(), 1);

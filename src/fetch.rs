@@ -34,7 +34,7 @@ use crate::{
     forms::Queue,
     policy::{
         self, Asked, AskedCodings, CONDITIONS, CONNECTION_HEADERS, Coding, FetchDecision, Key,
-        Names, NotStoredReason, ObjectState, Revalidated, RouteTimes, Times,
+        NotStoredReason, ObjectId, ObjectState, Revalidated, RouteTimes, Times,
     },
     store::{CopyError, Head, Reader, Source, Store, Writer},
     upstream::{CONNECT_TIMEOUT, Listed, Upstream},
@@ -316,7 +316,7 @@ impl Fetcher {
             Some(Occupant::Purge(_)) => return None,
             None => self.mark_used(key, to),
         }
-        if self.store.state(key) != object {
+        if self.store.state(&ObjectId::without_names(key.clone())) != object {
             return None;
         }
         let (outcome, receiver) = watch::channel(None);
@@ -349,7 +349,8 @@ impl Fetcher {
 
     fn mark_used(&self, key: &Key, to: &Destination) {
         let now = (self.clock)();
-        self.store.mark_used(key, now, to.eviction_order);
+        let id = ObjectId::without_names(key.clone());
+        self.store.mark_used(&id, now, to.eviction_order);
     }
 
     /// Returns when the purge that runs for `key` is over, or at once when
@@ -396,20 +397,19 @@ impl Fetcher {
         waiters: Waiters,
     ) {
         let late = Instant::now() + to.late_after;
-        let key = &place.key;
-        let object = self.read(key).await;
+        let id = ObjectId::without_names(place.key.clone());
+        let object = self.read(&id).await;
         let conditions = object.as_ref().map(|object| {
             let head = object.head();
             policy::revalidation_conditions(head.status, &head.headers)
         });
         let conditions = conditions.unwrap_or_default();
-        let names = Names::default();
         let revalidated = object
             .as_ref()
             .filter(|_| !conditions.is_empty())
             .map(|object| Revalidated {
                 headers: &object.head().headers,
-                names: &names,
+                names: id.variant.names(),
                 body_length: object.body_length(),
             });
         request.headers_mut().extend(conditions);
@@ -447,7 +447,7 @@ impl Fetcher {
             from,
         } = answer;
         if let FetchDecision::Stored { times, coding, .. } = decision {
-            if let Some(writer) = self.write_head(key, times, coding, &response).await {
+            if let Some(writer) = self.write_head(&id, times, coding, &response).await {
                 waiters.tell(Outcome::Stored {
                     object: writer.source(),
                     from: from.clone(),
@@ -501,7 +501,8 @@ impl Fetcher {
     async fn fail(&self, place: &Place, object: Option<Reader>, why: WhyStale) -> Option<Outcome> {
         let now = (self.clock)();
         let _change = place.link.change().await?;
-        self.store.mark_failed(&place.key, now);
+        let id = ObjectId::without_names(place.key.clone());
+        self.store.mark_failed(&id, now);
         let object = object.filter(|object| object.head().times.is_served_on_failure(now))?;
         Some(Outcome::Stale {
             object: object.source(),
@@ -509,12 +510,12 @@ impl Fetcher {
         })
     }
 
-    /// Gives a reader of the object with this key, or `None` when there is
-    /// none that can be read.
-    async fn read(&self, key: &Key) -> Option<Reader> {
-        let read = self.store.read(key).await;
+    /// Gives a reader of an object, or `None` when it is not there or cannot be
+    /// read.
+    async fn read(&self, id: &ObjectId) -> Option<Reader> {
+        let read = self.store.read(id).await;
         read.unwrap_or_else(|error| {
-            log_not_read(key, &error);
+            log_not_read(&id.key, &error);
             None
         })
     }
@@ -528,7 +529,8 @@ impl Fetcher {
 
     /// Removes the object with this key. An error is logged.
     async fn remove_object(&self, key: &Key) -> io::Result<()> {
-        let removed = self.store.remove(key).await;
+        let id = ObjectId::without_names(key.clone());
+        let removed = self.store.remove(&id).await;
         removed.inspect_err(|error| {
             tracing::warn!(
                 "cannot remove the object of {}: {error}",
@@ -586,8 +588,8 @@ impl Fetcher {
             headers,
         };
         let codings = policy::decide_kept_forms(head.status, &head.headers, &object.forms());
-        let key = &place.key;
-        let written = self.store.write_again(key, head, &object, &codings).await;
+        let id = ObjectId::without_names(place.key.clone());
+        let written = self.store.write_again(&id, head, &object, &codings).await;
         let (mut writer, mut bodies) = match written {
             Ok(written) => written,
             Err(error) => {
@@ -625,7 +627,7 @@ impl Fetcher {
     /// when the store does not take it.
     async fn write_head(
         &self,
-        key: &Key,
+        id: &ObjectId,
         times: Times,
         coding: Coding,
         response: &Response<UpstreamBody>,
@@ -641,10 +643,10 @@ impl Fetcher {
             status: response.status(),
             headers,
         };
-        match self.store.write(key, head, coding).await {
+        match self.store.write(id, head, coding).await {
             Ok(writer) => Some(writer),
             Err(error) => {
-                log_not_stored(key, &error);
+                log_not_stored(&id.key, &error);
                 None
             }
         }
@@ -1368,6 +1370,11 @@ mod tests {
 
     use super::*;
 
+    /// The object without names of a key.
+    fn id(key: &Key) -> ObjectId {
+        ObjectId::without_names(key.clone())
+    }
+
     /// Opens a store that has room for everything.
     fn open(dir: &TempDir, now: SystemTime) -> Store {
         let coding = |_: &Head| Some(Coding::Identity);
@@ -1409,7 +1416,7 @@ mod tests {
         let store = open(&dir, now);
         let key = Key::new("www.example.com", "/");
         let writer = store
-            .write(&key, head(over_at(now)), Coding::Identity)
+            .write(&id(&key), head(over_at(now)), Coding::Identity)
             .await
             .unwrap();
         let object = writer.source();
@@ -1495,7 +1502,9 @@ mod tests {
         let now = SystemTime::now();
         let store = open(&dir, now);
         let key = Key::new("www.example.com", "/");
-        let writer = store.write(&key, head(over_at(now)), Coding::Gzip).await;
+        let writer = store
+            .write(&id(&key), head(over_at(now)), Coding::Gzip)
+            .await;
         let object = writer.unwrap().source();
         let from = Authority::from_static("192.0.2.10:8080");
         let failure = Failure {
@@ -1578,9 +1587,11 @@ mod tests {
         let now = SystemTime::now();
         let store = open(&dir, now);
         let key = Key::new("www.example.com", "/");
-        let gzip = store.write(&key, head(over_at(now)), Coding::Gzip).await;
+        let gzip = store
+            .write(&id(&key), head(over_at(now)), Coding::Gzip)
+            .await;
         let identity = store
-            .write(&key, head(over_at(now)), Coding::Identity)
+            .write(&id(&key), head(over_at(now)), Coding::Identity)
             .await;
         for is_told in [true, false] {
             let (told, receiver) = watch::channel(Some(Outcome::Stale {
@@ -1618,11 +1629,13 @@ mod tests {
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
         let key = Key::new("www.example.com", "/");
         let writer = store
-            .write(&key, head(over_at(now)), Coding::Identity)
+            .write(&id(&key), head(over_at(now)), Coding::Identity)
             .await
             .unwrap();
         let object = writer.source();
-        let writer = store.write(&key, head(over_at(now)), Coding::Gzip).await;
+        let writer = store
+            .write(&id(&key), head(over_at(now)), Coding::Gzip)
+            .await;
         let in_gzip = writer.unwrap().source();
         let from = Authority::from_static("192.0.2.10:8080");
         assert!(!fetcher.has_file(&key, &HeaderMap::new()), "nothing runs");
@@ -1706,7 +1719,7 @@ mod tests {
     /// Stores an object with this body.
     async fn put(store: &Store, key: &Key, times: Times, body: &'static str) {
         let mut writer = store
-            .write(key, head(times), Coding::Identity)
+            .write(&id(key), head(times), Coding::Identity)
             .await
             .unwrap();
         writer.write(body.into()).await.unwrap();
@@ -1715,7 +1728,7 @@ mod tests {
 
     /// The body of the object with this key.
     async fn stored(store: &Store, key: &Key) -> Option<Bytes> {
-        let mut reader = store.read(key).await.unwrap()?;
+        let mut reader = store.read(&id(key)).await.unwrap()?;
         reader.part().await.unwrap()
     }
 
@@ -1731,7 +1744,7 @@ mod tests {
         let key = Key::new("www.example.com", "/");
         let times = over_at(now);
         put(&store, &key, times, "old").await;
-        let object = store.read(&key).await.unwrap().unwrap();
+        let object = store.read(&id(&key)).await.unwrap().unwrap();
         if !is_readable {
             let objects = fs::read_dir(dir.path().join("objects")).unwrap();
             let files = objects.flat_map(|dir| fs::read_dir(dir.unwrap().path()).unwrap());
@@ -1793,11 +1806,11 @@ mod tests {
 
     /// Adds a Brotli form to the object with this key.
     async fn add_brotli(store: &Store, key: &Key, now: SystemTime) {
-        let object = store.read(key).await.unwrap().unwrap();
+        let object = store.read(&id(key)).await.unwrap().unwrap();
         let body = object.body_number().unwrap();
         let mut form = store.write_form(Coding::Brotli).await.unwrap();
         form.write("brotli".into()).await.unwrap();
-        let added = store.add_form(key, body, form, now, |_| true).await;
+        let added = store.add_form(&id(key), body, form, now, |_| true).await;
         assert_eq!(added.unwrap(), Addition::Added);
     }
 
@@ -1811,14 +1824,14 @@ mod tests {
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
         let key = Key::new("www.example.com", "/");
         let writer = store
-            .write(&key, head_of("text/html", now), Coding::Identity)
+            .write(&id(&key), head_of("text/html", now), Coding::Identity)
             .await;
         let mut writer = writer.unwrap();
         writer.write("body".into()).await.unwrap();
         writer.end(now, || 0).await.unwrap();
         add_brotli(&store, &key, now).await;
 
-        let object = store.read(&key).await.unwrap().unwrap();
+        let object = store.read(&id(&key)).await.unwrap().unwrap();
         let body = object.body_number();
         let place = running_with(&fetcher, &key, Arc::default(), 0);
         let (outcome, mut told) = watch::channel(None);
@@ -1831,7 +1844,7 @@ mod tests {
         let Some(Outcome::Refreshed { object, .. }) = told.borrow_and_update().clone() else {
             panic!("the object is not refreshed");
         };
-        let refreshed = store.read(&key).await.unwrap().unwrap();
+        let refreshed = store.read(&id(&key)).await.unwrap().unwrap();
         assert_eq!(refreshed.head().times, times);
         assert_eq!(refreshed.body_number(), body);
         [object.reader(), refreshed]
@@ -1866,7 +1879,7 @@ mod tests {
             let link = Arc::new(Link::default());
             let place = running_with(&fetcher, &key, link.clone(), 0);
             let writer = store
-                .write(&key, head_of(content_type, now), Coding::Identity)
+                .write(&id(&key), head_of(content_type, now), Coding::Identity)
                 .await;
             let mut writer = writer.unwrap();
             writer.write(Bytes::from_static(body)).await.unwrap();
@@ -1902,7 +1915,7 @@ mod tests {
             let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), forms.clone());
             let key = Key::new("www.example.com", "/");
             let writer = store
-                .write(&key, head_of("text/html", now), Coding::Identity)
+                .write(&id(&key), head_of("text/html", now), Coding::Identity)
                 .await;
             let mut writer = writer.unwrap();
             writer.write(Bytes::from_static(LARGE)).await.unwrap();
@@ -1910,7 +1923,7 @@ mod tests {
             if is_there {
                 add_brotli(&store, &key, now).await;
             }
-            let object = store.read(&key).await.unwrap().unwrap();
+            let object = store.read(&id(&key)).await.unwrap().unwrap();
             if comes {
                 add_brotli(&store, &key, now).await;
             }
@@ -1923,7 +1936,7 @@ mod tests {
             let refresh = fetcher.refresh(place, object, over_at(now), &headers, from, waiters);
             refresh.await;
             let name = format!("{header:?}, there: {is_there}, comes: {comes}");
-            let object = store.read(&key).await.unwrap().unwrap();
+            let object = store.read(&id(&key)).await.unwrap().unwrap();
             let is_compressed = header.0 == "etag";
             assert_eq!(
                 object.forms().len() == 2,
@@ -1968,7 +1981,7 @@ mod tests {
         let times = over_at(now);
         // Its head has no length.
         put(&store, &key, times, "old").await;
-        let object = store.read(&key).await.unwrap().unwrap();
+        let object = store.read(&id(&key)).await.unwrap().unwrap();
         assert_eq!(object.head().headers, HeaderMap::new());
 
         let link = Arc::new(Link::default());
@@ -2067,7 +2080,7 @@ mod tests {
             let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
             let key = Key::new("www.example.com", "/");
             let writer = store
-                .write(&key, head(over_at(now)), Coding::Identity)
+                .write(&id(&key), head(over_at(now)), Coding::Identity)
                 .await
                 .unwrap();
             let link = Arc::new(Link::default());
@@ -2085,7 +2098,7 @@ mod tests {
             drop(release);
             end.await;
             assert!(busy.await.unwrap().is_err());
-            assert_eq!(store.eviction_order(&key), Some(-1));
+            assert_eq!(store.eviction_order(&id(&key)), Some(-1));
         });
     }
 
@@ -2101,11 +2114,11 @@ mod tests {
 
         let times = over_at(now);
         let writer = store
-            .write(&key, head(times), Coding::Identity)
+            .write(&id(&key), head(times), Coding::Identity)
             .await
             .unwrap();
         writer.end(now, || 0).await.unwrap();
-        store.mark_failed(&key, now);
+        store.mark_failed(&id(&key), now);
         let object = |failed| Some(ObjectState { times, failed });
         assert!(join(None).is_none());
         assert!(join(object(None)).is_none());

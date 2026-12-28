@@ -29,7 +29,7 @@ use crate::{
     },
     forms::Queue,
     policy::{
-        self, AskedCodings, Coding, Key, LookedUpPass, ObjectDecision, ObjectState, Part,
+        self, AskedCodings, Coding, Key, LookedUpPass, ObjectDecision, ObjectId, ObjectState, Part,
         PartDecision, PassReason, RequestDecision, RouteTimes, StaleReason, UnansweredDecision,
     },
     route,
@@ -284,6 +284,7 @@ impl Handler {
         to: &Destination,
         log: &mut LogLine,
     ) -> Result<(Response<Content>, Member), OwnResponse> {
+        let id = ObjectId::without_names(key.clone());
         let is_head = request.method() == Method::HEAD;
         let is_far = policy::asked_part(request.method(), request.headers())
             .is_some_and(|part| !part.is_near_the_start());
@@ -292,13 +293,13 @@ impl Handler {
             // between is found there.
             let is_beyond_reach = is_far && !self.fetcher.has_file(key, request.headers());
             // In this order: a failure that the state has is not after `now`.
-            let object = self.store.state(key);
+            let object = self.store.state(&id);
             let now = (self.clock)();
             // Why the upstream is asked when the object counts as absent.
             let mut absence = "uri-miss";
             if let Some(object) = object
                 && let Some((reader, decision)) =
-                    self.read(key, object, now, to.eviction_order).await
+                    self.read(&id, object, now, to.eviction_order).await
             {
                 // When the store has changed, a fetch or a purge has just
                 // ended, and when a purge runs, the object is as good as gone.
@@ -430,12 +431,12 @@ impl Handler {
         Ok((object_response(&request, object, now, log), member))
     }
 
-    /// Gives a reader of the object with this key and says what the object is,
+    /// Gives a reader of an object and says what the object is,
     /// or gives `None` when it cannot be read or is served only once a fetch
     /// says so. `state` is what the store said of it.
     async fn read(
         &self,
-        key: &Key,
+        id: &ObjectId,
         state: ObjectState,
         now: SystemTime,
         eviction_order: i32,
@@ -443,12 +444,13 @@ impl Handler {
         if policy::decide_object(&state, now) == ObjectDecision::NeedsFetch {
             return None;
         }
-        let read = self.store.read(key).await;
+        let read = self.store.read(id).await;
         let reader = read.unwrap_or_else(|error| {
-            tracing::warn!("cannot read the object of {}: {error}", key.without_query());
+            let key = id.key.without_query();
+            tracing::warn!("cannot read the object of {key}: {error}");
             None
         })?;
-        self.store.mark_used(key, now, eviction_order);
+        self.store.mark_used(id, now, eviction_order);
         // It may have been replaced since.
         let times = reader.head().times;
         let decision = policy::decide_object(&ObjectState { times, ..state }, now);
@@ -1062,6 +1064,11 @@ mod tests {
 
     use super::*;
 
+    /// The object without names of a key.
+    fn id(key: &Key) -> ObjectId {
+        ObjectId::without_names(key.clone())
+    }
+
     const NOW: SystemTime = UNIX_EPOCH;
 
     /// The head of an object that forebay compresses, whose body has 9 bytes.
@@ -1111,15 +1118,18 @@ mod tests {
         )
         .unwrap();
         let key = Key::new("www.example.com", "/");
-        let mut writer = store.write(&key, head(), Coding::Identity).await.unwrap();
+        let mut writer = store
+            .write(&id(&key), head(), Coding::Identity)
+            .await
+            .unwrap();
         writer.write("some text".into()).await.unwrap();
         writer.end(NOW, || 0).await.unwrap();
         add_form(&store, &key, Coding::Brotli, "short").await;
 
         // As after a 304, before the first byte is copied.
-        let object = store.read(&key).await.unwrap().unwrap();
+        let object = store.read(&id(&key)).await.unwrap().unwrap();
         let both = [Coding::Identity, Coding::Brotli];
-        let written = store.write_again(&key, head(), &object, &both).await;
+        let written = store.write_again(&id(&key), head(), &object, &both).await;
         let (writer, _bodies) = written.unwrap();
         for (accepted, coding, length, etag) in [
             ("br", Some("br"), "5", "W/\"a\""),
@@ -1141,11 +1151,11 @@ mod tests {
 
     /// Adds a form with this coding and this body to the object with this key.
     async fn add_form(store: &Store, key: &Key, coding: Coding, body: &'static str) {
-        let object = store.read(key).await.unwrap().unwrap();
+        let object = store.read(&id(key)).await.unwrap().unwrap();
         let mut form = store.write_form(coding).await.unwrap();
         form.write(body.into()).await.unwrap();
         let number = object.body_number().unwrap();
-        let added = store.add_form(key, number, form, NOW, |_| true).await;
+        let added = store.add_form(&id(key), number, form, NOW, |_| true).await;
         assert_eq!(added.unwrap(), Addition::Added);
     }
 
@@ -1167,7 +1177,7 @@ mod tests {
         let gzip = HeaderValue::from_static("gzip");
         in_gzip.headers.insert(header::CONTENT_ENCODING, gzip);
         in_gzip.headers.insert(header::CONTENT_LENGTH, 7.into());
-        let mut writer = store.write(&key, in_gzip, Coding::Gzip).await.unwrap();
+        let mut writer = store.write(&id(&key), in_gzip, Coding::Gzip).await.unwrap();
         writer.write("in gzip".into()).await.unwrap();
         writer.end(NOW, || 0).await.unwrap();
         add_form(&store, &key, Coding::Identity, "the whole text").await;
@@ -1234,7 +1244,7 @@ mod tests {
                 let value = HeaderValue::from_static(value);
                 request.headers_mut().insert(name, value);
             }
-            let reader = store.read(&key).await.unwrap().unwrap();
+            let reader = store.read(&id(&key)).await.unwrap().unwrap();
             let forms = Queue::default();
             let object = Answering::of(reader, &key, request.headers(), &forms).unwrap();
             let response = object_response(&request, object, NOW, &mut log());

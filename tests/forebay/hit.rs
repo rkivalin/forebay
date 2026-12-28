@@ -1,7 +1,7 @@
 use std::{fs, path::Path, time::Duration};
 
 use forebay::{
-    policy::{Coding, Key, Times},
+    policy::{Coding, Key, ObjectId, Times},
     store::Head,
 };
 use hyper::{HeaderMap, Method, StatusCode, header};
@@ -49,8 +49,8 @@ fn times(clock: &TestClock, fresh: u64, while_revalidate: u64) -> Times {
 async fn store_head(dir: &Path, clock: &TestClock, head: Head, body: &'static [u8]) {
     let now = clock.now();
     let store = open_store(dir, u64::MAX, now);
-    let key = Key::new("www.example.com", "/");
-    let mut writer = store.write(&key, head, Coding::Identity).await.unwrap();
+    let id = ObjectId::without_names(Key::new("www.example.com", "/"));
+    let mut writer = store.write(&id, head, Coding::Identity).await.unwrap();
     writer.write(body.into()).await.unwrap();
     writer.end(now, || 0).await.unwrap();
 }
