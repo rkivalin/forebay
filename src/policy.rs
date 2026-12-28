@@ -140,6 +140,11 @@ impl Key {
         &self.0
     }
 
+    /// The key that has this text, or `None` when no key has it.
+    pub fn of_text(text: &str) -> Option<Self> {
+        Self::host_and_path(text).map(|_| Self(text.to_owned()))
+    }
+
     /// The key of a request for `uri`. `host` is the one that its route was
     /// found for, with its port if it has one.
     pub fn of_request(host: &str, uri: &Uri) -> Self {
@@ -1327,6 +1332,10 @@ mod tests {
             assert_eq!(key.as_str(), expected, "{host:?} {path_and_query:?}");
             let without_query = expected.split('?').next().unwrap();
             assert_eq!(key.without_query(), without_query);
+            assert_eq!(Key::of_text(expected), Some(key));
+        }
+        for text in ["", "www.example.com", "/a"] {
+            assert_eq!(Key::of_text(text), None, "{text:?}");
         }
     }
 

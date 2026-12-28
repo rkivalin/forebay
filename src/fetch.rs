@@ -1311,7 +1311,7 @@ mod tests {
     async fn who_learns_after_a_purge_what_a_fetch_gave_gets_no_purged_object() {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
-        let store = Store::open(dir.path(), u64::MAX, now, |_| None).unwrap();
+        let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
         let key = Key::new("www.example.com", "/");
         let writer = store.write(&key, head(over_at(now))).await.unwrap();
         let object = writer.source();
@@ -1379,7 +1379,7 @@ mod tests {
     async fn a_fetch_has_a_file_once_it_has_told_of_one() {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
-        let store = Store::open(dir.path(), u64::MAX, now, |_| None).unwrap();
+        let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
         let key = Key::new("www.example.com", "/");
         let writer = store.write(&key, head(over_at(now))).await.unwrap();
@@ -1476,7 +1476,7 @@ mod tests {
     async fn refresh(is_readable: bool, is_cut: bool) -> Option<Bytes> {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
-        let store = Store::open(dir.path(), u64::MAX, now, |_| None).unwrap();
+        let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
         let key = Key::new("www.example.com", "/");
         let times = over_at(now);
@@ -1557,7 +1557,7 @@ mod tests {
     async fn refresh_two_forms(headers: HeaderMap) -> [Reader; 2] {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
-        let store = Store::open(dir.path(), u64::MAX, now, |_| None).unwrap();
+        let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
         let key = Key::new("www.example.com", "/");
         let html = Head {
@@ -1615,7 +1615,7 @@ mod tests {
     async fn a_refreshed_object_says_how_long_its_body_is_before_that_is_copied() {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
-        let store = Store::open(dir.path(), u64::MAX, now, |_| None).unwrap();
+        let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
         let key = Key::new("www.example.com", "/");
         let times = over_at(now);
@@ -1686,7 +1686,7 @@ mod tests {
     fn a_request_gives_its_number_to_the_fetch_before_it_marks_the_object() {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
-        let store = Store::open(dir.path(), u64::MAX, now, |_| None).unwrap();
+        let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
         let link = Arc::new(Link::default());
         // The time of the use is asked for just before the mark.
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1716,7 +1716,8 @@ mod tests {
         runtime.unwrap().block_on(async {
             let dir = TempDir::new().unwrap();
             let now = SystemTime::now();
-            let store = Store::open(dir.path(), u64::MAX, now, |_| None).unwrap();
+            let (store, _) =
+                Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
             let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
             let key = Key::new("www.example.com", "/");
             let writer = store.write(&key, head(over_at(now))).await.unwrap();
@@ -1743,7 +1744,7 @@ mod tests {
     async fn no_fetch_starts_when_the_store_has_changed_since_it_was_asked() {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
-        let store = Store::open(dir.path(), u64::MAX, now, |_| None).unwrap();
+        let (store, _) = Store::open(dir.path(), u64::MAX, now, |_| None, |_, _| false).unwrap();
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
         let key = Key::new("www.example.com", "/");
         let to = to_with(0);

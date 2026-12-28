@@ -127,6 +127,10 @@ impl Store {
     /// that name gives for the text of its key. One for which that is `None`
     /// goes before all others. The files do not have the number.
     ///
+    /// It gives the keys, too, of the objects that `is_chosen` says so of, by
+    /// their head and their forms, in no order. An object that is removed to
+    /// make room is not among them.
+    ///
     /// The file `forebay_marker` marks the directory. It is written into one
     /// that is empty. One that has anything else and no such file is refused,
     /// with an error, and stays as it was. So is one where another store is
@@ -144,7 +148,8 @@ impl Store {
         size: u64,
         now: SystemTime,
         eviction_order: impl Fn(&str) -> Option<i32>,
-    ) -> io::Result<Self> {
+        is_chosen: impl Fn(&Head, &[Form]) -> bool,
+    ) -> io::Result<(Self, Vec<Key>)> {
         let lock = lock(dir)?;
         let (changes, changed) = mpsc::channel();
         let files = Files {
@@ -167,7 +172,13 @@ impl Store {
             fs::create_dir_all(dir).map_err(|error| about("make", dir, error))?;
         }
         let left_over = files.empty_tmp()?;
-        let (objects, removed) = files.fill_index(now, eviction_order)?;
+        let mut chosen = Vec::new();
+        let choose = |object: &ObjectFile| {
+            if is_chosen(&object.head, &object.forms) {
+                chosen.extend(str::from_utf8(&object.key).ok().and_then(Key::of_text));
+            }
+        };
+        let (objects, removed) = files.fill_index(now, eviction_order, choose)?;
         tracing::info!(
             objects,
             bytes = files.index.size(),
@@ -175,11 +186,13 @@ impl Store {
             "opened the store"
         );
         files.evict(now);
+        chosen.retain(|key| files.index.get(id(key.as_str().as_bytes())).is_some());
         let files = Arc::new(files);
-        Ok(Self {
+        let store = Self {
             _closer: Arc::new(Closer(files.clone())),
             files,
-        })
+        };
+        Ok((store, chosen))
     }
 
     /// Closes the store for all of its clones: when this returns, another can
@@ -1107,11 +1120,13 @@ impl Files {
         Ok(count)
     }
 
-    /// Gives how many objects it found and how many files it removed.
+    /// Gives how many objects it found and how many files it removed, and shows
+    /// `found` each object that stays.
     fn fill_index(
         &self,
         now: SystemTime,
         eviction_order: impl Fn(&str) -> Option<i32>,
+        mut found: impl FnMut(&ObjectFile),
     ) -> io::Result<(u64, u64)> {
         let (mut objects, mut removed) = (0, 0);
         let mut dirs = vec![self.objects.clone()];
@@ -1129,6 +1144,7 @@ impl Files {
                 match read {
                     Ok(Some(object)) if self.add(&path, &object, now, &eviction_order) => {
                         objects += 1;
+                        found(&object);
                     }
                     Ok(_) => removed += u64::from(log_if_left(&path, fs::remove_file(&path))),
                     Err(error) => tracing::warn!("{}", about("read", &path, error)),
@@ -1782,7 +1798,12 @@ mod tests {
     }
 
     fn open(dir: &TempDir) -> Store {
-        Store::open(dir.path(), u64::MAX, *NOW, |_| None).unwrap()
+        open_sized(dir, u64::MAX)
+    }
+
+    fn open_sized(dir: &TempDir, size: u64) -> Store {
+        let (store, _) = Store::open(dir.path(), size, *NOW, |_| None, |_, _| false).unwrap();
+        store
     }
 
     fn path(store: &Store, key: &Key) -> PathBuf {
@@ -2013,15 +2034,21 @@ mod tests {
         };
         drop(store);
         for eviction_order in [Some(3), None] {
-            let store = Store::open(dir.path(), u64::MAX, *NOW, |key| {
-                assert_eq!(key, "www.example.com/");
-                eviction_order
-            });
+            let store = Store::open(
+                dir.path(),
+                u64::MAX,
+                *NOW,
+                |key| {
+                    assert_eq!(key, "www.example.com/");
+                    eviction_order
+                },
+                |_, _| false,
+            );
             let expected = Object {
                 eviction_order,
                 ..born
             };
-            let object = store.unwrap().files.index.get(id);
+            let object = store.unwrap().0.files.index.get(id);
             assert_eq!(object, Some(expected));
         }
     }
@@ -2057,8 +2084,41 @@ mod tests {
         let objects = dir.path().join("objects").join(&name[..2]);
         fs::create_dir_all(&objects).unwrap();
         fs::write(objects.join(name), content).unwrap();
-        let store = Store::open(dir.path(), u64::MAX, *NOW, |_| Some(1)).unwrap();
+        let (store, _) =
+            Store::open(dir.path(), u64::MAX, *NOW, |_| Some(1), |_, _| false).unwrap();
         assert_eq!(store.files.index.get(id).unwrap().eviction_order, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_gives_the_keys_of_the_chosen_objects_that_it_keeps() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let gone = Head {
+            status: StatusCode::GONE,
+            ..head()
+        };
+        for (path, head) in [
+            ("/a?b=c", head()),
+            ("/two", head()),
+            ("/gone", gone),
+            ("/old", keep(*NOW)),
+        ] {
+            put(&store, &key(path), head, &[b"body"]).await;
+        }
+        add_brotli(&store, &key("/two"), b"brotli").await;
+        let size = file_length(&store, &key("/a?b=c"));
+        drop(store);
+
+        let is_chosen = |head: &Head, forms: &[Form]| {
+            assert_eq!(forms[0], form(Coding::Identity, 4));
+            head.status == StatusCode::OK && forms.len() == 1
+        };
+        let (store, keys) = Store::open(dir.path(), u64::MAX, *NOW, |_| None, is_chosen).unwrap();
+        assert_eq!(keys, [key("/a?b=c")]);
+        drop(store);
+        // With no room for any object.
+        let (_, keys) = Store::open(dir.path(), size - 1, *NOW, |_| None, is_chosen).unwrap();
+        assert_eq!(keys, []);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3135,7 +3195,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_form_that_passes_the_size_makes_room() {
         let dir = TempDir::new().unwrap();
-        let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
+        let store = open_sized(&dir, 10 * small_size());
         for (i, name) in SMALL[..10].iter().enumerate() {
             put_small(&store, name, head(), after(i)).await;
         }
@@ -3558,12 +3618,12 @@ mod tests {
     fn a_start_makes_the_directory_and_fails_when_it_cannot() {
         let dir = TempDir::new().unwrap();
         let cache = dir.path().join("a/cache");
-        Store::open(&cache, u64::MAX, *NOW, |_| None).unwrap();
+        drop(Store::open(&cache, u64::MAX, *NOW, |_| None, |_, _| false).unwrap());
         assert!(cache.join("objects").is_dir() && cache.join("tmp").is_dir());
 
         fs::remove_dir(cache.join("tmp")).unwrap();
         fs::write(cache.join("tmp"), "").unwrap();
-        let Err(error) = Store::open(&cache, u64::MAX, *NOW, |_| None) else {
+        let Err(error) = Store::open(&cache, u64::MAX, *NOW, |_| None, |_, _| false) else {
             panic!("the store opens without its directory");
         };
         let start = format!("cannot make {}: ", cache.join("tmp").display());
@@ -3577,7 +3637,8 @@ mod tests {
         fs::create_dir(&empty).unwrap();
         for cache in [dir.path().join("a/b"), empty] {
             for _ in 0..2 {
-                let store = Store::open(&cache, u64::MAX, *NOW, |_| None).unwrap();
+                let (store, _) =
+                    Store::open(&cache, u64::MAX, *NOW, |_| None, |_, _| false).unwrap();
                 assert_eq!(store.files.index.size(), 0);
                 let expected = BTreeMap::from([
                     (cache.join("forebay_marker"), Some(MARK_TEXT.into())),
@@ -3614,7 +3675,7 @@ mod tests {
                 symlink(&target, dir.path().join(name)).unwrap();
             }
             let before = tree(dir.path());
-            let Err(error) = Store::open(dir.path(), u64::MAX, *NOW, |_| None) else {
+            let Err(error) = Store::open(dir.path(), u64::MAX, *NOW, |_| None, |_, _| false) else {
                 panic!("the store opens with {dirs:?}, {file:?} and a link {link:?}");
             };
             let expected = format!(
@@ -3644,7 +3705,7 @@ mod tests {
     #[track_caller]
     fn assert_taken(dir: &Path) {
         let before = tree(dir);
-        let Err(error) = Store::open(dir, u64::MAX, *NOW, |_| None) else {
+        let Err(error) = Store::open(dir, u64::MAX, *NOW, |_| None, |_, _| false) else {
             panic!("a second store opens");
         };
         let expected = format!("cannot use {}: another forebay runs on it", dir.display());
@@ -4000,7 +4061,7 @@ mod tests {
             (2 * small_size(), 2, 2),
         ] {
             let dir = TempDir::new().unwrap();
-            let store = Store::open(dir.path(), size, *NOW, |_| None).unwrap();
+            let store = open_sized(&dir, size);
             for (i, name) in SMALL[..most].iter().enumerate() {
                 put_small(&store, name, head(), after(i)).await;
             }
@@ -4020,7 +4081,7 @@ mod tests {
                 (100, &["/0", "/1", "/2", "/3", "/4", "/5", "/7", "/9", "/a"]),
             ] {
                 let dir = TempDir::new().unwrap();
-                let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
+                let store = open_sized(&dir, 10 * small_size());
                 for (i, name) in SMALL[..10].iter().enumerate() {
                     let head = match *name {
                         "/6" | "/8" => keep(after(100)),
@@ -4038,7 +4099,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_object_that_was_used_later_stays_longer() {
         let dir = TempDir::new().unwrap();
-        let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
+        let store = open_sized(&dir, 10 * small_size());
         for (i, name) in SMALL[..10].iter().enumerate() {
             put_small(&store, name, head(), after(i)).await;
         }
@@ -4061,7 +4122,14 @@ mod tests {
         }
         drop(store);
         for (size, expected) in [(11, 11), (10, 9), (9, 9), (5, 4)] {
-            let store = Store::open(dir.path(), size * small_size(), after(20), |_| None).unwrap();
+            let (store, _) = Store::open(
+                dir.path(),
+                size * small_size(),
+                after(20),
+                |_| None,
+                |_, _| false,
+            )
+            .unwrap();
             assert_eq!(left(&store), SMALL[..expected], "with room for {size}");
         }
     }
@@ -4079,7 +4147,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn room_is_made_by_the_order_and_then_by_the_use() {
         let dir = TempDir::new().unwrap();
-        let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
+        let store = open_sized(&dir, 10 * small_size());
         for (i, name) in SMALL[..10].iter().enumerate() {
             let mut writer = store.write(&key(name), head()).await.unwrap();
             writer.write("body".into()).await.unwrap();
@@ -4107,12 +4175,16 @@ mod tests {
             "/4", "/5", "/2", "/a", "/9", "/8", "/6", "/3", "/1", "/0", "/7",
         ];
         for (size, count) in [(10, 2), (9, 2), (8, 4), (6, 6), (1, 11)] {
-            let store = Store::open(dir.path(), size * small_size(), after(20), |key| {
-                order_of(key.strip_prefix("www.example.com").unwrap())
-            });
+            let store = Store::open(
+                dir.path(),
+                size * small_size(),
+                after(20),
+                |key| order_of(key.strip_prefix("www.example.com").unwrap()),
+                |_, _| false,
+            );
             let mut expected = SMALL.to_vec();
             expected.retain(|name| !gone[..count].contains(name));
-            assert_eq!(left(&store.unwrap()), expected, "with room for {size}");
+            assert_eq!(left(&store.unwrap().0), expected, "with room for {size}");
         }
     }
 
@@ -4121,7 +4193,7 @@ mod tests {
         let size = 10 * small_size();
         for length in [size * 9 / 10, size, 100_000] {
             let dir = TempDir::new().unwrap();
-            let store = Store::open(dir.path(), size, *NOW, |_| None).unwrap();
+            let store = open_sized(&dir, size);
             for name in &SMALL[..3] {
                 put_small(&store, name, head(), *NOW).await;
             }
@@ -4142,7 +4214,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_reader_reads_to_the_end_what_made_room() {
         let dir = TempDir::new().unwrap();
-        let store = Store::open(dir.path(), 200_000, *NOW, |_| None).unwrap();
+        let store = open_sized(&dir, 200_000);
         let old = vec![1; 150_000];
         put(&store, &key("/old"), head(), &[&old]).await;
         let mut reader = store.read(&key("/old")).await.unwrap().unwrap();
@@ -4187,7 +4259,7 @@ mod tests {
     /// Opens a store with room for so many of `SMALL`, and puts all of them
     /// into it without making room.
     fn open_with_all(dir: &TempDir, room: u64) -> Store {
-        let store = Store::open(dir.path(), room * small_size(), *NOW, |_| None).unwrap();
+        let store = open_sized(dir, room * small_size());
         for (i, name) in SMALL.iter().enumerate() {
             add(&store, name, after(i), 0);
         }
@@ -4314,7 +4386,7 @@ mod tests {
             (&SMALL[..], &SMALL[..]),
         ] {
             let dir = TempDir::new().unwrap();
-            let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
+            let store = open_sized(&dir, 10 * small_size());
             for (i, name) in SMALL.iter().enumerate() {
                 let path = path(&store, &key(name));
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -4366,7 +4438,7 @@ mod tests {
     #[test]
     fn a_store_closes_after_a_removal_that_runs_and_removes_nothing_later() {
         let dir = TempDir::new().unwrap();
-        let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
+        let store = open_sized(&dir, 10 * small_size());
         let files = store.files.clone();
         runtime_with_one_thread().block_on(async {
             for (i, name) in SMALL[..10].iter().enumerate() {
@@ -4407,7 +4479,7 @@ mod tests {
     )]
     async fn an_end_does_not_wait_until_there_is_room() {
         let dir = TempDir::new().unwrap();
-        let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
+        let store = open_sized(&dir, 10 * small_size());
         for (i, name) in SMALL[..10].iter().enumerate() {
             put_small(&store, name, head(), after(i)).await;
         }
@@ -4426,7 +4498,7 @@ mod tests {
         // With one thread, the room for an object is made before the next one.
         runtime_with_one_thread().block_on(async {
             let dir = TempDir::new().unwrap();
-            let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
+            let store = open_sized(&dir, 10 * small_size());
             store.files.lock_eviction().is_running = true;
             for (i, name) in SMALL.iter().enumerate() {
                 put_small(&store, name, head(), after(i)).await;
@@ -4447,7 +4519,7 @@ mod tests {
         // With one thread, each asks for room before the next one.
         runtime_with_one_thread().block_on(async {
             let dir = TempDir::new().unwrap();
-            let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
+            let store = open_sized(&dir, 10 * small_size());
             store.files.lock_eviction().is_running = true;
             for (i, name) in SMALL.iter().enumerate() {
                 let (head, now) = match *name {
@@ -4472,7 +4544,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let size = 10 * small_size();
         for round in 0..100 {
-            let store = Store::open(dir.path(), size, *NOW, |_| None).unwrap();
+            let store = open_sized(&dir, size);
             let mut ends = JoinSet::new();
             let barrier = Arc::new(Barrier::new(WRITERS));
             for i in 0..WRITERS {

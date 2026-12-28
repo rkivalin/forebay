@@ -127,11 +127,11 @@ pub async fn start(
     let cache = config.cache;
     let routes = config.routes.clone();
     let open = move || {
-        Store::open(&cache.dir, cache.size, now, |key| {
-            route::find_of_key(&routes, key).map(|at| routes[at].eviction_order)
-        })
+        let order =
+            |key: &str| route::find_of_key(&routes, key).map(|at| routes[at].eviction_order);
+        Store::open(&cache.dir, cache.size, now, order, |_, _| false)
     };
-    let store = spawn_blocking(open)
+    let (store, _) = spawn_blocking(open)
         .await
         .unwrap_or_else(|error| Err(io::Error::other(error)))?;
     let (listener, first) = place.listen().await?;
