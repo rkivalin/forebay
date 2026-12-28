@@ -21,7 +21,8 @@ It is a prototype and **not ready for use**. It has the eleven milestones of
   may have a `late_after` of its own. After a failure forebay does not ask for
   that object again for 10 seconds, as long as it may be served stale.
 - A client that has the object already, by its `If-None-Match` or
-  `If-Modified-Since`, gets a 304.
+  `If-Modified-Since`, gets a 304. A response that is not stored answers these
+  too, for the request that had forebay ask the origin.
 - A client that asks for one part of a 200, with `Range`, gets it from the
   file of the object, also while that is written. When the part begins more
   than 8 MB beyond what is there, or when it is counted from the end and

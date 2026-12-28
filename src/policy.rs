@@ -84,9 +84,11 @@ const BODY_HEADERS: [HeaderName; 3] = [
     header::CONTENT_RANGE,
 ];
 
-/// The headers of an object that a 304 to a client has. `Cache-Status` holds
-/// what the caches before this one said.
-const NOT_MODIFIED_HEADERS: [HeaderName; 8] = [
+/// The headers of a 200 that a 304 to a client has in its place. `Cache-Status`
+/// holds what the caches before this one said. An object has no `Set-Cookie`,
+/// and a client that lost that of another response could lose its session.
+const NOT_MODIFIED_HEADERS: [HeaderName; 10] = [
+    header::AGE,
     header::CACHE_CONTROL,
     header::CACHE_STATUS,
     header::CONTENT_LOCATION,
@@ -94,6 +96,7 @@ const NOT_MODIFIED_HEADERS: [HeaderName; 8] = [
     header::ETAG,
     header::EXPIRES,
     header::LAST_MODIFIED,
+    header::SET_COOKIE,
     header::VARY,
 ];
 
@@ -1183,7 +1186,8 @@ pub fn form_headers(
 
 /// Says whether a client that asks with conditions has the object already,
 /// and gets a 304. Only a 200 answers them. `status` and `object` are the
-/// status and the headers of the object.
+/// status and the headers of the object, or of a response that is not stored,
+/// which answers them by the same rule.
 pub fn is_not_modified(request: &HeaderMap, status: StatusCode, object: &HeaderMap) -> bool {
     if status != StatusCode::OK {
         return false;
@@ -1210,12 +1214,13 @@ pub fn is_not_modified(request: &HeaderMap, status: StatusCode, object: &HeaderM
         .is_some_and(|(since, modified)| modified <= since)
 }
 
-/// The headers that a 304 to a client has of `form`, the headers of the form
-/// that the request would have got without its conditions. For a form with the
-/// [`form_headers`] the `ETag` and the `Vary` are those of that form.
-pub fn not_modified_headers(form: &HeaderMap) -> HeaderMap {
-    let mut headers = form.clone();
-    for name in form.keys() {
+/// The headers that a 304 to a client has of `whole`, the headers of the 200
+/// that the request would have got without its conditions and its `Range`. For
+/// a form with the [`form_headers`] the `ETag` and the `Vary` are those of that
+/// form.
+pub fn not_modified_headers(whole: &HeaderMap) -> HeaderMap {
+    let mut headers = whole.clone();
+    for name in whole.keys() {
         if !NOT_MODIFIED_HEADERS.contains(name) {
             headers.remove(name);
         }
@@ -3984,8 +3989,9 @@ mod tests {
     }
 
     #[test]
-    fn a_304_to_a_client_has_some_headers_of_the_object() {
+    fn a_304_to_a_client_has_some_headers_of_the_200() {
         let kept = [
+            "age: 5",
             "cache-control: max-age=60",
             "cache-control: public",
             "cache-status: Other; hit",
@@ -3994,17 +4000,26 @@ mod tests {
             "etag: \"a\"",
             "expires: Tue, 14 Nov 2023 22:14:20 GMT",
             "last-modified: Tue, 14 Nov 2023 00:00:00 GMT",
+            "set-cookie: a=1; Path=/",
+            "set-cookie: b=2",
             "vary: accept-encoding",
+            "vary: cookie",
         ];
         let others = [
-            "age: 5",
+            "accept-ranges: bytes",
+            "content-encoding: gzip",
             "content-length: 9",
             "content-type: text/plain",
             "link: </a>",
+            "repr-digest: sha-256=:YQ==:",
             "x-a: 1",
         ];
-        let object = headers(&[&kept[..], &others].concat());
-        assert_eq!(not_modified_headers(&object), headers(&kept));
+        for line in kept {
+            let whole = headers(&[&[line][..], &others].concat());
+            assert_eq!(not_modified_headers(&whole), headers(&[line]), "{line}");
+        }
+        let whole = headers(&[&kept[..], &others].concat());
+        assert_eq!(not_modified_headers(&whole), headers(&kept));
         assert_eq!(not_modified_headers(&headers(&others)), HeaderMap::new());
     }
 

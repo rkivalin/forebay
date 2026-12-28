@@ -43,7 +43,8 @@ from them, it says so, and the design holds.
   which times, by which names of a `Vary` and as the form with which coding,
   which object of a key a request goes by, from the names and its values for
   them, what a miss says, by which bytes an object is named, what an object is
-  at a given time, whether the conditions of a client match it, which objects
+  at a given time, whether the conditions of a client match it or a response
+  that is not stored, and with which headers it gets a 304 then, which objects
   forebay compresses, which form it makes next for one, which forms one keeps
   after a 304, which form of an object a request gets, if any, and with which
   headers, what happens to one that no form answers, which part of a body a
@@ -89,7 +90,8 @@ from them, it says so, and the design holds.
   names of the key give, fresh or stale, from a fetch, with a pass, also where
   no form of the object answers it, or with a refusal. It looks the key up again
   when a fetch has stored an object for other values. It sends the form of an
-  object that `policy` decides, or the part of a body that the request asks for,
+  object that `policy` decides, the part of a body that the request asks for, or
+  a 304 where its conditions match an object or a response that is not stored,
   adds `Cache-Status` and logs the request. It has a purge carried out for one
   who has the token. It holds the routes and the token, which a reload replaces.
 - `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is

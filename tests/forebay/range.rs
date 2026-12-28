@@ -952,11 +952,11 @@ async fn a_response_that_is_not_stored_goes_as_it_comes_where_no_part_of_it_is_a
         assert_eq!(status_and_text(response).await, expected, "{about}");
     }
 
-    // An `If-Range` that holds, and a condition that is not judged.
+    // An `If-Range` that holds, and a condition that does not match.
     for more in [
         ("if-range", "\"a\""),
         ("if-range", MODIFIED),
-        ("if-none-match", "\"a\""),
+        ("if-none-match", "\"b\""),
     ] {
         let mut request = ranged_without_coding("bytes=0-3");
         request.headers_mut().extend(headers(&[more]));

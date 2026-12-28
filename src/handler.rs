@@ -434,11 +434,20 @@ impl Handler {
                 detail,
                 from,
             }) => {
+                let member = Member {
+                    detail,
+                    ..Member::forwarded(fwd, response.status())
+                };
+                let (status, headers) = (response.status(), response.headers());
+                if policy::is_not_modified(request.headers(), status, headers) {
+                    log.upstream = Some(from);
+                    return Ok((not_modified_response(headers), member));
+                }
                 let decision = policy::decide_part_of_not_stored(
                     request.method(),
                     request.headers(),
-                    response.status(),
-                    response.headers(),
+                    status,
+                    headers,
                     response.body().size_hint().exact(),
                 );
                 if let PartDecision::Part { part, .. } = decision
@@ -448,10 +457,6 @@ impl Handler {
                     return self.pass_after_a_fetch(request, to, fwd, log).await;
                 }
                 log.upstream = Some(from);
-                let member = Member {
-                    detail,
-                    ..Member::forwarded(fwd, response.status())
-                };
                 return Ok((upstream_response(response, decision, now), member));
             }
             Fetched::Unanswered => return self.pass_unanswered(request, to, log).await,
@@ -970,19 +975,14 @@ fn object_response<B>(
     let forms = reader.forms();
     let is_made = forms.first().is_none_or(|sent| sent.coding != coding);
     let mut headers = policy::form_headers(head.status, &head.headers, coding, is_made);
-    let age = head.times.age(now).into();
+    headers.insert(header::AGE, head.times.age(now).into());
     if policy::is_not_modified(request.headers(), head.status, &head.headers) {
-        let mut response = Response::new(Content::Own(Full::default()));
-        *response.status_mut() = StatusCode::NOT_MODIFIED;
-        *response.headers_mut() = policy::not_modified_headers(&headers);
-        response.headers_mut().insert(header::AGE, age);
-        return response;
+        return not_modified_response(&headers);
     }
     let decision = part_of_object(request, &reader);
     if let PartDecision::Outside { length } = decision {
         return outside_response(length, now);
     }
-    headers.insert(header::AGE, age);
     if let Some(length) = length_of_form(&reader, coding) {
         headers.insert(header::CONTENT_LENGTH, length.into());
     }
@@ -996,6 +996,14 @@ fn object_response<B>(
         reader = reader.of_part(part);
     }
     response.map(|()| Content::Object(ObjectBody::new(reader)))
+}
+
+/// The 304 in place of a 200 with these headers.
+fn not_modified_response(whole: &HeaderMap) -> Response<Content> {
+    let mut response = Response::new(Content::Own(Full::default()));
+    *response.status_mut() = StatusCode::NOT_MODIFIED;
+    *response.headers_mut() = policy::not_modified_headers(whole);
+    response
 }
 
 /// The length of the form of an object with this coding, or `None` when there is
