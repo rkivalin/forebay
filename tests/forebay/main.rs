@@ -12,6 +12,7 @@ mod fetch;
 mod forms;
 mod hit;
 mod host;
+mod identity;
 mod lifetime;
 mod limit;
 mod log;

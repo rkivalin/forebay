@@ -21,7 +21,7 @@ use crate::{
 type Lines = [(&'static str, &'static str)];
 
 /// A text that forebay compresses.
-static TEXT: LazyLock<String> = LazyLock::new(|| "some text\n".repeat(200));
+pub static TEXT: LazyLock<String> = LazyLock::new(|| "some text\n".repeat(200));
 
 /// Another of the same length.
 static NEW_TEXT: LazyLock<String> = LazyLock::new(|| "new texts\n".repeat(200));
@@ -89,7 +89,7 @@ async fn start_with(origin: &mut Origin, lines: &Lines) -> Forebay {
 }
 
 /// The file of the one object of `forebay`.
-fn object(forebay: &Forebay) -> Vec<u8> {
+pub fn object(forebay: &Forebay) -> Vec<u8> {
     let files = object_files(forebay.dir.path());
     assert_eq!(files.len(), 1);
     fs::read(&files[0]).unwrap()
@@ -137,7 +137,7 @@ fn of_brotli(forebay: &Forebay, lines: &Lines, age: u64, member: &str) -> Header
 }
 
 /// The text of a 200 in the coding that it says it has.
-async fn text(response: Response<Incoming>) -> String {
+pub async fn text(response: Response<Incoming>) -> String {
     assert_eq!(response.status(), StatusCode::OK);
     let is_brotli = match response.headers().get("content-encoding") {
         Some(coding) => {

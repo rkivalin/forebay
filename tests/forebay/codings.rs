@@ -1,5 +1,6 @@
 //! Responses that the origin sends with a content coding. No body here is of
-//! the coding that it says it has, so that forebay makes no identity form of it.
+//! the coding that it says it has, so that forebay makes no identity form of it:
+//! `identity.rs` has those that are.
 
 use std::panic::Location;
 
@@ -17,9 +18,9 @@ use crate::{
 };
 
 /// The headers of a request or of a response, each with its name.
-type Lines = [(&'static str, &'static str)];
+pub type Lines = [(&'static str, &'static str)];
 
-const MODIFIED: &str = "Mon, 30 Nov 2026 10:00:00 GMT";
+pub const MODIFIED: &str = "Mon, 30 Nov 2026 10:00:00 GMT";
 
 /// The headers of a response with gzip but for the `Content-Length`.
 const IN_GZIP: &Lines = &[
@@ -32,14 +33,14 @@ const IN_GZIP: &Lines = &[
     ("repr-digest", "sha-256=:YQ==:"),
 ];
 
-const GZIP: (&str, &str) = ("accept-encoding", "gzip");
-const BROTLI: (&str, &str) = ("accept-encoding", "br");
+pub const GZIP: (&str, &str) = ("accept-encoding", "gzip");
+pub const BROTLI: (&str, &str) = ("accept-encoding", "br");
 
-const HIT: &str = "forebay; hit; ttl=60";
-const PASSED: &str = "forebay; fwd=vary-miss; fwd-status=200";
+pub const HIT: &str = "forebay; hit; ttl=60";
+pub const PASSED: &str = "forebay; fwd=vary-miss; fwd-status=200";
 
 /// `lines` with these in place of those of the same name.
-fn with(lines: &Lines, others: &Lines) -> Vec<(&'static str, &'static str)> {
+pub fn with(lines: &Lines, others: &Lines) -> Vec<(&'static str, &'static str)> {
     let is_kept = |line: &&(&str, &str)| others.iter().all(|other| other.0 != line.0);
     let kept = lines.iter().filter(is_kept);
     kept.chain(others).copied().collect()
@@ -53,18 +54,18 @@ fn response(status: u16, lines: &Lines, text: &'static str) -> Response<Body> {
 }
 
 /// A request for `/` with these headers.
-fn request(method: Method, lines: &Lines) -> Request<Body> {
+pub fn request(method: Method, lines: &Lines) -> Request<Body> {
     let mut request = get("/");
     *request.method_mut() = method;
     request.headers_mut().extend(headers(lines));
     request
 }
 
-fn asks(lines: &Lines) -> Request<Body> {
+pub fn asks(lines: &Lines) -> Request<Body> {
     request(Method::GET, lines)
 }
 
-async fn send(forebay: &Forebay, request: Request<Body>) -> Response<Incoming> {
+pub async fn send(forebay: &Forebay, request: Request<Body>) -> Response<Incoming> {
     Client::connect(forebay.address()).await.send(request).await
 }
 
@@ -107,7 +108,7 @@ async fn check_stays(forebay: &Forebay, member: &str) {
 
 /// Has the next request that the origin gets be a pass with these headers of
 /// the client, and gives it.
-async fn pass(origin: &mut Origin, lines: &Lines) -> Exchange {
+pub async fn pass(origin: &mut Origin, lines: &Lines) -> Exchange {
     let exchange = origin.request().await;
     let mut expected = headers(&[("host", "www.example.com")]);
     expected.extend(headers(lines));
@@ -115,7 +116,7 @@ async fn pass(origin: &mut Origin, lines: &Lines) -> Exchange {
     exchange
 }
 
-fn is_revalidation(request: &request::Parts) -> bool {
+pub fn is_revalidation(request: &request::Parts) -> bool {
     request.headers.get("if-none-match") == Some(&"\"a\"".parse().unwrap())
 }
 
