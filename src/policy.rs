@@ -1,10 +1,13 @@
 //! The rules of RFC 9111 as functions: no I/O, and the time is an argument.
 
-use std::time::{Duration, SystemTime};
+use std::{
+    ops::RangeInclusive,
+    time::{Duration, SystemTime},
+};
 
 use hyper::{
     HeaderMap, Method, StatusCode, Uri,
-    header::{self, HeaderName},
+    header::{self, HeaderName, HeaderValue},
 };
 
 /// The headers that concern one connection and not the message, next to
@@ -75,6 +78,32 @@ const NOT_MODIFIED_HEADERS: [HeaderName; 8] = [
     header::VARY,
 ];
 
+/// The headers that hold a digest of the body that came with them.
+const DIGEST_HEADERS: [HeaderName; 4] = [
+    HeaderName::from_static("content-md5"),
+    HeaderName::from_static("content-digest"),
+    HeaderName::from_static("repr-digest"),
+    HeaderName::from_static("digest"),
+];
+
+/// The types that forebay compresses, next to any `text/*` and any type that
+/// has one of the `COMPRESSED_SUFFIXES`.
+const COMPRESSED_TYPES: [&str; 7] = [
+    "application/javascript",
+    "application/x-javascript",
+    "application/json",
+    "application/xml",
+    "application/wasm",
+    "font/ttf",
+    "font/otf",
+];
+
+/// The ends of the subtypes that forebay compresses.
+const COMPRESSED_SUFFIXES: [&str; 2] = ["+json", "+xml"];
+
+/// The lengths of an identity form that gets a Brotli form: 1 kB to 100 MB.
+const COMPRESSED_LENGTHS: RangeInclusive<u64> = 1000..=100_000_000;
+
 /// The largest number of seconds that a header or a route may give. A larger
 /// one counts as this one.
 const MAX_SECONDS: u64 = 1 << 31;
@@ -140,6 +169,27 @@ pub enum Coding {
     Identity,
     Gzip,
     Brotli,
+}
+
+impl Coding {
+    /// Its name in `Content-Encoding` and `Accept-Encoding`, or `None` for the
+    /// identity form, which has no `Content-Encoding`.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Self::Identity => None,
+            Self::Gzip => Some("gzip"),
+            Self::Brotli => Some("br"),
+        }
+    }
+}
+
+/// The body of an object in one content coding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Form {
+    pub coding: Coding,
+    /// Its length in bytes, or `None` while a response is written whose body has
+    /// not ended.
+    pub length: Option<u64>,
 }
 
 /// When an object was born, and until when it may be used in which way.
@@ -578,6 +628,78 @@ pub fn refreshed_headers(object: &HeaderMap, headers: &HeaderMap) -> HeaderMap {
     refreshed
 }
 
+/// Whether forebay compresses an object with this status and these headers,
+/// whatever its size: it is a 200 of a type that is worth it and has no
+/// `no-transform`. One whose type or whose `Cache-Control` cannot be read is
+/// not compressed.
+pub fn compresses(status: StatusCode, headers: &HeaderMap) -> bool {
+    status == StatusCode::OK
+        && has_compressed_type(headers)
+        && CacheControl::of(headers).is_some_and(|directives| !directives.has("no-transform"))
+}
+
+/// Whether an object is to get a Brotli form. `status` and `headers` are those
+/// of the object, and `forms` are the forms that it has.
+pub fn needs_brotli_form(status: StatusCode, headers: &HeaderMap, forms: &[Form]) -> bool {
+    length_of_form(forms, Coding::Identity)
+        .is_some_and(|length| COMPRESSED_LENGTHS.contains(&length))
+        && forms.iter().all(|form| form.coding != Coding::Brotli)
+        && compresses(status, headers)
+}
+
+/// Says which form of an object a request gets, by its coding: the smallest
+/// that it accepts where that is smaller than the identity form, and the
+/// identity form otherwise. A request with a `Range` gets the identity form.
+///
+/// `forms` are the forms that the object has. One whose length is not known is
+/// the only one, and is what the request gets.
+pub fn decide_form(request: &HeaderMap, forms: &[Form]) -> Coding {
+    let identity = length_of_form(forms, Coding::Identity);
+    let Some(identity) = identity.filter(|_| !request.contains_key(header::RANGE)) else {
+        return Coding::Identity;
+    };
+    forms
+        .iter()
+        .filter_map(|form| Some((form.coding, form.length?)))
+        .filter(|&(coding, length)| length < identity && accepts(request, coding))
+        .min_by_key(|&(_, length)| length)
+        .map_or(Coding::Identity, |(coding, _)| coding)
+}
+
+/// The headers that a form of an object is sent with, whole or in part.
+/// `status` and `object` are the status and the headers of the object, and
+/// `is_made` is whether forebay made the form, and not the origin.
+///
+/// `Content-Length` is the one that the object has, which is that of the form
+/// that the origin sent, if any.
+pub fn form_headers(
+    status: StatusCode,
+    object: &HeaderMap,
+    coding: Coding,
+    is_made: bool,
+) -> HeaderMap {
+    let mut headers = object.clone();
+    if let Some(name) = coding.name() {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(name));
+    }
+    if is_made {
+        for name in DIGEST_HEADERS {
+            headers.remove(name);
+        }
+        if let Some(etag) = object.get(header::ETAG) {
+            headers.insert(header::ETAG, weak(etag));
+        }
+    }
+    if compresses(status, object) {
+        headers.insert(header::VARY, vary_on_encoding(object));
+    }
+    headers.remove(header::ACCEPT_RANGES);
+    if status == StatusCode::OK && coding == Coding::Identity {
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
+    headers
+}
+
 /// Says whether a client that asks with conditions has the object already,
 /// and gets a 304. Only a 200 answers them. `status` and `object` are the
 /// status and the headers of the object.
@@ -607,11 +729,12 @@ pub fn is_not_modified(request: &HeaderMap, status: StatusCode, object: &HeaderM
         .is_some_and(|(since, modified)| modified <= since)
 }
 
-/// The headers that a 304 to a client has of `object`, the headers of the
-/// object that it has already.
-pub fn not_modified_headers(object: &HeaderMap) -> HeaderMap {
-    let mut headers = object.clone();
-    for name in object.keys() {
+/// The headers that a 304 to a client has of `form`, the headers of the form
+/// that the request would have got without its conditions. For a form with the
+/// [`form_headers`] the `ETag` and the `Vary` are those of that form.
+pub fn not_modified_headers(form: &HeaderMap) -> HeaderMap {
+    let mut headers = form.clone();
+    for name in form.keys() {
         if !NOT_MODIFIED_HEADERS.contains(name) {
             headers.remove(name);
         }
@@ -711,7 +834,7 @@ pub fn decide_part(
     length: Option<u64>,
 ) -> PartDecision {
     let asked = asked_part(method, request)
-        .filter(|_| status == StatusCode::OK && if_range_holds(request, response));
+        .filter(|_| status == StatusCode::OK && if_range_holds(request, status, response));
     let (Some(asked), Some(length @ 1..)) = (asked, length) else {
         return PartDecision::Whole;
     };
@@ -734,9 +857,11 @@ pub fn is_near(first: u64, written: u64) -> bool {
     first <= written.saturating_add(NEAR)
 }
 
-/// Whether the part that a request asks for is one of the response with these
-/// headers, by the `If-Range` of the request. It is without one.
-fn if_range_holds(request: &HeaderMap, response: &HeaderMap) -> bool {
+/// Whether the part that a request asks for is one of the response with this
+/// status and these headers, by the `If-Range` of the request. It is without
+/// one. No date holds where forebay compresses: every form has the same, and the
+/// client may hold bytes of another form.
+fn if_range_holds(request: &HeaderMap, status: StatusCode, response: &HeaderMap) -> bool {
     if !request.contains_key(header::IF_RANGE) {
         return true;
     }
@@ -748,6 +873,9 @@ fn if_range_holds(request: &HeaderMap, response: &HeaderMap) -> bool {
             .get(header::ETAG)
             .is_some_and(|etag| etag == validator);
     }
+    if compresses(status, response) {
+        return false;
+    }
     let (Some(asked), Some(modified), Some(date)) = (
         http_date(request, header::IF_RANGE),
         http_date(response, header::LAST_MODIFIED),
@@ -756,6 +884,117 @@ fn if_range_holds(request: &HeaderMap, response: &HeaderMap) -> bool {
         return false;
     };
     asked == modified && since(modified, date) >= Duration::from_secs(1)
+}
+
+/// Whether the `Content-Type` is one that forebay compresses.
+fn has_compressed_type(headers: &HeaderMap) -> bool {
+    let line = only_line(headers, header::CONTENT_TYPE);
+    let Some((kind, subtype)) = line.and_then(media_type) else {
+        return false;
+    };
+    let full = format!("{kind}/{subtype}");
+    kind == "text"
+        || COMPRESSED_TYPES.contains(&full.as_str())
+        || COMPRESSED_SUFFIXES.iter().any(|end| subtype.ends_with(end))
+}
+
+/// The type and the subtype of a `Content-Type`, in lower case and without its
+/// parameters, or `None` when it begins with none.
+fn media_type(value: &[u8]) -> Option<(String, String)> {
+    let (kind, rest) = split_token(value)?;
+    let (subtype, rest) = split_token(rest.strip_prefix(b"/")?)?;
+    let rest = rest.trim_ascii_start();
+    let lower = |token: &[u8]| String::from_utf8_lossy(token).to_ascii_lowercase();
+    (rest.is_empty() || rest.starts_with(b";")).then(|| (lower(kind), lower(subtype)))
+}
+
+/// The length of the form with this coding, or `None` when there is none or
+/// its length is not known.
+fn length_of_form(forms: &[Form], coding: Coding) -> Option<u64> {
+    forms.iter().find(|form| form.coding == coding)?.length
+}
+
+/// Whether a request accepts a form with a coding: its `Accept-Encoding` names
+/// the coding, or else has `*`, and gives it a weight above zero each time.
+fn accepts(request: &HeaderMap, coding: Coding) -> bool {
+    let names: &[&str] = match coding {
+        Coding::Identity => return false,
+        Coding::Gzip => &["gzip", "x-gzip"],
+        Coding::Brotli => &["br"],
+    };
+    let is_accepted_as = |names: &[&str]| {
+        members(request, header::ACCEPT_ENCODING)
+            .filter_map(accepted_coding)
+            .filter(|(found, _)| {
+                names
+                    .iter()
+                    .any(|name| found.eq_ignore_ascii_case(name.as_bytes()))
+            })
+            .map(|(_, is_above_zero)| is_above_zero)
+            .reduce(|one, other| one && other)
+    };
+    is_accepted_as(names)
+        .or_else(|| is_accepted_as(&["*"]))
+        .unwrap_or(false)
+}
+
+/// The coding that a member of `Accept-Encoding` names, and whether its weight
+/// is above zero, or `None` when the coding cannot be read. A weight that
+/// cannot be read counts as zero.
+fn accepted_coding(member: &[u8]) -> Option<(&[u8], bool)> {
+    let end = member.iter().position(|&b| b == b';');
+    let (coding, weight) = member.split_at(end.unwrap_or(member.len()));
+    let (coding, rest) = split_token(coding.trim_ascii())?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let is_above_zero = match weight.strip_prefix(b";").map(<[u8]>::trim_ascii_start) {
+        None => true,
+        Some([b'q' | b'Q', b'=', weight @ ..]) => is_above_zero(weight).unwrap_or(false),
+        Some(_) => false,
+    };
+    Some((coding, is_above_zero))
+}
+
+/// Whether a weight by RFC 9110 §12.4.2 is above zero, or `None` when it is no
+/// weight.
+fn is_above_zero(weight: &[u8]) -> Option<bool> {
+    let (first, decimals) = match weight {
+        [first] => (first, &[][..]),
+        [first, b'.', decimals @ ..] => (first, decimals),
+        _ => return None,
+    };
+    if decimals.len() > 3 || !decimals.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let is_whole = decimals.iter().all(|&b| b == b'0');
+    match first {
+        b'0' => Some(!is_whole),
+        b'1' if is_whole => Some(true),
+        _ => None,
+    }
+}
+
+/// This entity tag as a weak one.
+fn weak(etag: &HeaderValue) -> HeaderValue {
+    if is_weak(etag.as_bytes()) {
+        return etag.clone();
+    }
+    let weak = [b"W/", etag.as_bytes()].concat();
+    HeaderValue::from_bytes(&weak).expect("it was a value without the prefix")
+}
+
+/// The names of the `Vary` of an object in one line, with `Accept-Encoding`
+/// added unless it is one of them.
+fn vary_on_encoding(object: &HeaderMap) -> HeaderValue {
+    let mut names: Vec<_> = members(object, header::VARY).collect();
+    if !names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(header::ACCEPT_ENCODING.as_ref()))
+    {
+        names.push(b"Accept-Encoding");
+    }
+    HeaderValue::from_bytes(&names.join(&b", "[..])).expect("the names were in values")
 }
 
 /// The value of a header that has one line, or `None` when it has none or
@@ -1905,6 +2144,471 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_200_of_a_type_that_is_worth_it_is_compressed() {
+        for (value, expected) in [
+            ("text/html", true),
+            ("text/html; charset=utf-8", true),
+            ("text/html;charset=utf-8", true),
+            ("text/html ; charset=utf-8", true),
+            ("text/html;", true),
+            ("text/html; charset=\"a, b\"", true),
+            ("TEXT/HTML", true),
+            ("text/plain", true),
+            ("text/x-made-up", true),
+            ("application/javascript", true),
+            ("application/x-javascript", true),
+            ("application/json", true),
+            ("application/xml", true),
+            ("application/wasm", true),
+            ("Application/WASM", true),
+            ("font/ttf", true),
+            ("font/otf", true),
+            ("image/svg+xml", true),
+            ("image/SVG+XML; charset=utf-8", true),
+            ("application/ld+json", true),
+            ("model/x+json", true),
+            ("image/png", false),
+            ("image/svg", false),
+            ("image/xml", false),
+            ("image/svg+xml2", false),
+            ("application/a+json+zip", false),
+            ("application/octet-stream", false),
+            ("application/octet-stream; a=text/html", false),
+            ("application/octet-stream; a=b+json", false),
+            ("application/ecmascript", false),
+            ("application/jsonp", false),
+            ("application/x-json", false),
+            ("application/javascript2", false),
+            ("font/woff", false),
+            ("font/woff2", false),
+            ("font/collection", false),
+            ("audio/wasm", false),
+            ("textual/html", false),
+            ("x-text/html", false),
+            // Those that cannot be read.
+            ("", false),
+            ("text", false),
+            ("text/", false),
+            ("/html", false),
+            ("text /html", false),
+            ("text/ html", false),
+            ("text/html/plain", false),
+            ("text/html charset=utf-8", false),
+            ("text/html, text/html", false),
+            ("\"text/html\"", false),
+            ("; text/html", false),
+        ] {
+            let object =
+                HeaderMap::from_iter([(header::CONTENT_TYPE, HeaderValue::from_static(value))]);
+            assert_eq!(compresses(StatusCode::OK, &object), expected, "{value:?}");
+        }
+        for lines in [
+            &[][..],
+            &["cache-control: max-age=60"],
+            &["content-type: text/html", "content-type: text/html"],
+            &["content-type: text/html", "content-type: image/png"],
+            &["content-type: text/html", "content-type:"],
+        ] {
+            assert!(!compresses(StatusCode::OK, &headers(lines)), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn another_status_and_a_no_transform_keep_an_object_uncompressed() {
+        let html = "content-type: text/html";
+        for status in [203, 204, 206, 301, 304, 308, 404, 410, 500] {
+            let status = StatusCode::from_u16(status).unwrap();
+            assert!(!compresses(status, &headers(&[html])), "{status}");
+        }
+        let cases: &[(&[&str], bool)] = &[
+            (&["cache-control: max-age=60"], true),
+            (&["cache-control:"], true),
+            (&["cache-control: x-no-transform"], true),
+            (&["cache-control: x=no-transform"], true),
+            (&["cache-control: x=\"a, no-transform\""], true),
+            (&["pragma: no-transform"], true),
+            (&["cache-control: no-transform"], false),
+            (&["cache-control: public, no-transform, max-age=60"], false),
+            (&["cache-control: max-age=60,No-Transform"], false),
+            (&["cache-control: no-transform=x"], false),
+            (
+                &["cache-control: max-age=60", "cache-control: no-transform"],
+                false,
+            ),
+            // One that cannot be read may forbid it.
+            (&["cache-control: max-age=60, x=\"no-transform"], false),
+        ];
+        for &(lines, expected) in cases {
+            let object = headers(&[&[html], lines].concat());
+            assert_eq!(compresses(StatusCode::OK, &object), expected, "{lines:?}");
+        }
+    }
+
+    /// The forms of an object: the identity form and those with these codings,
+    /// each with its length.
+    fn forms(identity: u64, others: &[(Coding, u64)]) -> Vec<Form> {
+        [(Coding::Identity, identity)]
+            .iter()
+            .chain(others)
+            .map(|&(coding, length)| Form {
+                coding,
+                length: Some(length),
+            })
+            .collect()
+    }
+
+    /// The only form of an object that is still written.
+    const UNFINISHED: Form = Form {
+        coding: Coding::Identity,
+        length: None,
+    };
+
+    #[test]
+    fn an_object_from_1_kb_to_100_mb_without_a_brotli_form_gets_one() {
+        let (gzip, brotli) = (Coding::Gzip, Coding::Brotli);
+        let html = headers(&["content-type: text/html"]);
+        for (forms, expected) in [
+            (forms(0, &[]), false),
+            (forms(999, &[]), false),
+            (forms(1000, &[]), true),
+            (forms(100_000_000, &[]), true),
+            (forms(100_000_001, &[]), false),
+            (forms(1000, &[(brotli, 10)]), false),
+            (forms(1000, &[(brotli, 2000)]), false),
+            (forms(1000, &[(gzip, 10)]), true),
+            (forms(1000, &[(gzip, 10), (brotli, 10)]), false),
+            (forms(999, &[(gzip, 1000)]), false),
+            (vec![UNFINISHED], false),
+        ] {
+            let found = needs_brotli_form(StatusCode::OK, &html, &forms);
+            assert_eq!(found, expected, "{forms:?}");
+        }
+        for (status, lines) in [
+            (404, &["content-type: text/html"][..]),
+            (200, &["content-type: image/png"]),
+            (200, &[]),
+            (
+                200,
+                &["content-type: text/html", "cache-control: no-transform"],
+            ),
+        ] {
+            let status = StatusCode::from_u16(status).unwrap();
+            let found = needs_brotli_form(status, &headers(lines), &forms(1000, &[]));
+            assert!(!found, "{status} {lines:?}");
+        }
+    }
+
+    /// Requests by their `Accept-Encoding`, and whether they accept a Brotli
+    /// and a gzip form.
+    const ACCEPTED: &[(&[&str], bool, bool)] = &[
+        (&[], false, false),
+        (&["accept-encoding:"], false, false),
+        (&["accept-encoding: br"], true, false),
+        (&["accept-encoding: gzip"], false, true),
+        (&["accept-encoding: BR"], true, false),
+        (&["accept-encoding: gzip, br"], true, true),
+        (&["accept-encoding: ,gzip,,br,"], true, true),
+        (&["accept-encoding: gzip, deflate, br, zstd"], true, true),
+        (
+            &["accept-encoding: gzip", "accept-encoding: br"],
+            true,
+            true,
+        ),
+        (
+            &["accept-encoding: *;q=0", "accept-encoding: br"],
+            true,
+            false,
+        ),
+        (&["accept-encoding: brotli"], false, false),
+        (&["accept-encoding: b"], false, false),
+        (&["accept-encoding: *"], true, true),
+        (&["accept-encoding: *;q=0.1"], true, true),
+        (&["accept-encoding: *;q=0"], false, false),
+        (&["accept-encoding: *;q=0, br"], true, false),
+        (&["accept-encoding: *, br;q=0"], false, true),
+        (&["accept-encoding: br;q=0, *"], false, true),
+        (
+            &["accept-encoding: *", "accept-encoding: BR;q=0"],
+            false,
+            true,
+        ),
+        (&["accept-encoding: *;q=0.1, br;q=0.0"], false, true),
+        (&["accept-encoding: identity"], false, false),
+        (&["accept-encoding: identity;q=0"], false, false),
+        (&["accept-encoding: identity;q=0, br"], true, false),
+        (&["accept-encoding: identity;q=0, *"], true, true),
+        (&["accept-encoding: identity, br;q=0.5"], true, false),
+        // The weights.
+        (&["accept-encoding: br;q=0"], false, false),
+        (&["accept-encoding: br;q=0."], false, false),
+        (&["accept-encoding: br;q=0.000"], false, false),
+        (&["accept-encoding: br;q=0.001"], true, false),
+        (&["accept-encoding: br;q=0.999"], true, false),
+        (&["accept-encoding: br;q=1"], true, false),
+        (&["accept-encoding: br;q=1."], true, false),
+        (&["accept-encoding: br;q=1.000"], true, false),
+        (&["accept-encoding: br;Q=0.5"], true, false),
+        (&["accept-encoding: br;Q=0"], false, false),
+        (&["accept-encoding: br ;\tq=0.5"], true, false),
+        (&["accept-encoding: br ; q=0"], false, false),
+        // A weight that cannot be read counts as zero.
+        (&["accept-encoding: br;q=, gzip"], false, true),
+        (&["accept-encoding: br;q=x"], false, false),
+        (&["accept-encoding: br;q=0.0001"], false, false),
+        (&["accept-encoding: br;q=1.001"], false, false),
+        (&["accept-encoding: br;q=1.0000"], false, false),
+        (&["accept-encoding: br;q=2"], false, false),
+        (&["accept-encoding: br;q=10"], false, false),
+        (&["accept-encoding: br;q=-1"], false, false),
+        (&["accept-encoding: br;q=.5"], false, false),
+        (&["accept-encoding: br;q=0,5"], false, false),
+        (&["accept-encoding: br;q=0.5x"], false, false),
+        (&["accept-encoding: br;q=\"1\""], false, false),
+        (&["accept-encoding: br;q =1"], false, false),
+        (&["accept-encoding: br;q= 1"], false, false),
+        (&["accept-encoding: br;q=1;a=b"], false, false),
+        (&["accept-encoding: br;a=b"], false, false),
+        (&["accept-encoding: br;"], false, false),
+        (&["accept-encoding: *;q=x"], false, false),
+        (&["accept-encoding: *, br;q=x"], false, true),
+        (&["accept-encoding: *, br;q=0.0000"], false, true),
+        (&["accept-encoding: *, br;q=00"], false, true),
+        (&["accept-encoding: *, br; q = 0"], false, true),
+        (&["accept-encoding: *, br;q=0;x=1"], false, true),
+        (&["accept-encoding: *, br;x=1"], false, true),
+        (&["accept-encoding: *, br ;"], false, true),
+        // A member whose coding cannot be read counts for nothing.
+        (&["accept-encoding: br gzip"], false, false),
+        (&["accept-encoding: \"br\""], false, false),
+        (&["accept-encoding: ;q=1"], false, false),
+        (&["accept-encoding: *, br gzip;q=0"], true, true),
+        (&["accept-encoding: *, \"br\";q=0"], true, true),
+        (&["accept-encoding: *, ;q=0, ,"], true, true),
+        // A zero holds against any other weight of the same coding.
+        (&["accept-encoding: br;q=0, br"], false, false),
+        (&["accept-encoding: br, br;q=0"], false, false),
+        (&["accept-encoding: br, BR;q=x"], false, false),
+        (&["accept-encoding: *, br, br;q=0"], false, true),
+        (
+            &["accept-encoding: br;q=0", "accept-encoding: br"],
+            false,
+            false,
+        ),
+        (
+            &["accept-encoding: br", "accept-encoding: br;q=0"],
+            false,
+            false,
+        ),
+        (&["accept-encoding: br;q=0.1, br"], true, false),
+        (&["accept-encoding: *;q=0, *"], false, false),
+        (&["accept-encoding: *, *;q=0"], false, false),
+        (&["accept-encoding: *, *;q=0, br"], true, false),
+        // Another name of gzip.
+        (&["accept-encoding: x-gzip"], false, true),
+        (&["accept-encoding: X-GZip;q=0.5"], false, true),
+        (&["accept-encoding: *, x-gzip;q=0"], true, false),
+        (&["accept-encoding: gzip, x-gzip;q=0"], false, false),
+        (&["accept-encoding: x-gzip, gzip;q=0"], false, false),
+        (&["accept-encoding: *;q=0, x-gzip"], false, true),
+        (&["accept-encoding: x-br"], false, false),
+    ];
+
+    #[test]
+    fn a_request_gets_a_form_that_it_accepts_and_that_is_smaller() {
+        let (gzip, brotli) = (Coding::Gzip, Coding::Brotli);
+        for &(lines, accepts_brotli, accepts_gzip) in ACCEPTED {
+            let request = headers(lines);
+            let accepted = |is_accepted, coding| {
+                if is_accepted {
+                    coding
+                } else {
+                    Coding::Identity
+                }
+            };
+            for (forms, expected) in [
+                (forms(9, &[(brotli, 8)]), accepted(accepts_brotli, brotli)),
+                (forms(9, &[(gzip, 8)]), accepted(accepts_gzip, gzip)),
+                (forms(9, &[(brotli, 9)]), Coding::Identity),
+                (forms(9, &[(brotli, 10)]), Coding::Identity),
+                (forms(0, &[(brotli, 1)]), Coding::Identity),
+                (forms(9, &[]), Coding::Identity),
+                (vec![UNFINISHED], Coding::Identity),
+            ] {
+                let found = decide_form(&request, &forms);
+                assert_eq!(found, expected, "{lines:?} {forms:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_gets_the_smallest_of_several_forms_whatever_their_weights() {
+        let (gzip, brotli) = (Coding::Gzip, Coding::Brotli);
+        for (line, [gzip_length, brotli_length], expected) in [
+            ("accept-encoding: gzip, br", [8, 7], brotli),
+            ("accept-encoding: gzip, br", [7, 8], gzip),
+            ("accept-encoding: gzip, br;q=0.1", [8, 7], brotli),
+            ("accept-encoding: gzip, br", [7, 9], gzip),
+            ("accept-encoding: gzip, br", [9, 7], brotli),
+            ("accept-encoding: gzip", [8, 7], gzip),
+            ("accept-encoding: gzip, br", [9, 9], Coding::Identity),
+        ] {
+            let forms = forms(9, &[(gzip, gzip_length), (brotli, brotli_length)]);
+            let found = decide_form(&headers(&[line]), &forms);
+            assert_eq!(found, expected, "{line} {forms:?}");
+        }
+    }
+
+    #[test]
+    fn a_request_with_a_range_gets_the_identity_form() {
+        let forms = forms(9, &[(Coding::Gzip, 8), (Coding::Brotli, 7)]);
+        for &(lines, ..) in ACCEPTED {
+            for range in ["range: bytes=0-4", "range: bytes=0-1,3-4", "range:"] {
+                let request = headers(&[lines, &[range]].concat());
+                let found = decide_form(&request, &forms);
+                assert_eq!(found, Coding::Identity, "{lines:?} {range}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_form_is_sent_with_its_coding() {
+        for (coding, name) in [
+            (Coding::Identity, None),
+            (Coding::Gzip, Some("gzip")),
+            (Coding::Brotli, Some("br")),
+        ] {
+            assert_eq!(coding.name(), name);
+            for is_made in [false, true] {
+                let sent = form_headers(StatusCode::OK, &HeaderMap::new(), coding, is_made);
+                let mut expected = HeaderMap::new();
+                match name {
+                    Some(name) => expected.insert("content-encoding", name.parse().unwrap()),
+                    None => expected.insert("accept-ranges", "bytes".parse().unwrap()),
+                };
+                assert_eq!(sent, expected, "{coding:?} {is_made}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_form_that_forebay_made_has_a_weak_etag_and_no_digest() {
+        let others = [
+            "cache-control: max-age=60",
+            "content-length: 9",
+            "last-modified: Tue, 14 Nov 2023 00:00:00 GMT",
+            "link: </a>",
+            "link: </b>",
+        ];
+        let digests = [
+            "content-md5: a",
+            "content-digest: sha-256=:YQ==:",
+            "content-digest: sha-512=:YQ==:",
+            "repr-digest: sha-256=:YQ==:",
+            "digest: sha-256=YQ==",
+        ];
+        let encoded = ["content-encoding: br"];
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["etag: \"abc\""], &["etag: W/\"abc\""]),
+            (&["etag: W/\"abc\""], &["etag: W/\"abc\""]),
+            (&["etag: \"\""], &["etag: W/\"\""]),
+            (&["etag: \"\u{e9}\""], &["etag: W/\"\u{e9}\""]),
+            (&[], &[]),
+        ];
+        for &(etag, weak) in cases {
+            let object = headers(&[&others, &digests[..], etag].concat());
+            let of_form = |is_made| form_headers(StatusCode::OK, &object, Coding::Brotli, is_made);
+            let made = headers(&[&others, &encoded[..], weak].concat());
+            assert_eq!(of_form(true), made, "{etag:?}");
+            let sent_by_the_origin = [&others, &digests[..], &encoded, etag].concat();
+            assert_eq!(of_form(false), headers(&sent_by_the_origin), "{etag:?}");
+        }
+    }
+
+    #[test]
+    fn a_response_names_accept_encoding_in_one_vary_where_forebay_compresses() {
+        let html = "content-type: text/html";
+        let cases: &[(&[&str], &[&str])] = &[
+            (&[], &["vary: Accept-Encoding"]),
+            (&["vary:"], &["vary: Accept-Encoding"]),
+            (&["vary: Accept-Encoding"], &["vary: Accept-Encoding"]),
+            (&["vary: accept-encoding"], &["vary: accept-encoding"]),
+            (&["vary: ,ACCEPT-ENCODING,"], &["vary: ACCEPT-ENCODING"]),
+            (
+                &["vary: Accept-Encoding", "vary: accept-encoding"],
+                &["vary: Accept-Encoding, accept-encoding"],
+            ),
+            (&["vary: Cookie"], &["vary: Cookie, Accept-Encoding"]),
+            (
+                &["vary: Cookie", "vary: accept-encoding,X-A"],
+                &["vary: Cookie, accept-encoding, X-A"],
+            ),
+        ];
+        for &(stored, expected) in cases {
+            let vary = |status, more: &[&'static str], coding, is_made| {
+                let object = headers(&[more, stored].concat());
+                let sent = form_headers(status, &object, coding, is_made);
+                let lines = sent.get_all("vary").iter();
+                HeaderMap::from_iter(lines.map(|line| (header::VARY, line.clone())))
+            };
+            for (coding, is_made) in [
+                (Coding::Identity, false),
+                (Coding::Brotli, true),
+                (Coding::Brotli, false),
+            ] {
+                let found = vary(StatusCode::OK, &[html], coding, is_made);
+                assert_eq!(found, headers(expected), "{stored:?} {coding:?}");
+            }
+            // It stays as it is where forebay does not compress.
+            for (status, more) in [
+                (404, &[html][..]),
+                (200, &["content-type: image/png"]),
+                (200, &[]),
+                (200, &[html, "cache-control: no-transform"]),
+            ] {
+                let status = StatusCode::from_u16(status).unwrap();
+                let found = vary(status, more, Coding::Identity, false);
+                assert_eq!(found, headers(stored), "{stored:?} {status} {more:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_identity_form_of_a_200_has_accept_ranges() {
+        for lines in [&[][..], &["accept-ranges: none"], &["accept-ranges: bytes"]] {
+            for (status, coding, expected) in [
+                (200, Coding::Identity, Some("bytes")),
+                (200, Coding::Gzip, None),
+                (200, Coding::Brotli, None),
+                (301, Coding::Identity, None),
+                (404, Coding::Identity, None),
+                (404, Coding::Brotli, None),
+            ] {
+                let status = StatusCode::from_u16(status).unwrap();
+                let is_made = coding != Coding::Identity;
+                let sent = form_headers(status, &headers(lines), coding, is_made);
+                let found = sent
+                    .get("accept-ranges")
+                    .map(|value| value.to_str().unwrap());
+                assert_eq!(found, expected, "{lines:?} {status} {coding:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_304_to_a_client_has_the_etag_and_the_vary_of_the_form() {
+        let object = &["content-type: text/html", "etag: \"a\"", "content-md5: a"];
+        for (coding, is_made, etag) in [
+            (Coding::Identity, false, "etag: \"a\""),
+            (Coding::Brotli, true, "etag: W/\"a\""),
+            (Coding::Brotli, false, "etag: \"a\""),
+        ] {
+            let form = form_headers(StatusCode::OK, &headers(object), coding, is_made);
+            let expected = headers(&[etag, "vary: Accept-Encoding"]);
+            assert_eq!(not_modified_headers(&form), expected, "{coding:?}");
+        }
+    }
+
     /// Checks whether a client that has `request` gets a 304 for a 200 with
     /// `object`.
     #[track_caller]
@@ -2188,6 +2892,8 @@ mod tests {
         let later = "date: Tue, 14 Nov 2023 22:13:21 GMT";
         let earlier = "date: Tue, 14 Nov 2023 22:13:19 GMT";
         let if_modified = "if-range: Tue, 14 Nov 2023 22:13:20 GMT";
+        let html = "content-type: text/html";
+        let png = "content-type: image/png";
         let strong: &[&str] = &["etag: \"a\"", modified, later];
         let cases: &[(&[&str], &[&str], bool)] = &[
             (strong, &[], true),
@@ -2235,6 +2941,19 @@ mod tests {
                 false,
             ),
             (&[modified, later], &[if_modified, if_modified], false),
+            // No date holds where forebay compresses, and a tag still does.
+            (&[html, modified, later], &[if_modified], false),
+            (&[html, modified, later], &["if-range: \"a\""], false),
+            (&[html, "etag: \"a\""], &["if-range: \"a\""], true),
+            (&[html, "etag: \"a\""], &["if-range: \"b\""], false),
+            (&[html, "etag: \"a\""], &["if-range: W/\"a\""], false),
+            (&[html], &[], true),
+            (&[png, modified, later], &[if_modified], true),
+            (
+                &[html, "cache-control: no-transform", modified, later],
+                &[if_modified],
+                true,
+            ),
         ];
         for &(response, condition, holds) in cases {
             let request = [&["range: bytes=0-4"], condition].concat();

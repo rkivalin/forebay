@@ -323,6 +323,8 @@ async fn an_if_range_that_is_not_the_validator_of_the_object_gets_the_whole() {
     let etag = ("etag", "\"a\"");
     let max_age = ("cache-control", "max-age=60");
     let modified = ("last-modified", MODIFIED);
+    let png = ("content-type", "image/png");
+    let html = ("content-type", "text/html");
     for (object, if_range, is_part) in [
         (&[max_age, etag][..], "\"a\"", true),
         (&[max_age, etag], "\"b\"", false),
@@ -330,9 +332,16 @@ async fn an_if_range_that_is_not_the_validator_of_the_object_gets_the_whole() {
         (&[max_age, ("etag", "W/\"a\"")], "W/\"a\"", false),
         (&[max_age, ("etag", "W/\"a\"")], "\"a\"", false),
         (&[max_age], "\"a\"", false),
-        (&[max_age, modified, ("date", DATE)], MODIFIED, true),
-        (&[max_age, modified, ("date", MODIFIED)], MODIFIED, false),
-        (&[max_age, modified, ("date", DATE)], DATE, false),
+        (&[max_age, png, modified, ("date", DATE)], MODIFIED, true),
+        (
+            &[max_age, png, modified, ("date", MODIFIED)],
+            MODIFIED,
+            false,
+        ),
+        (&[max_age, png, modified, ("date", DATE)], DATE, false),
+        // No date holds for one that forebay compresses, and a tag still does.
+        (&[max_age, html, modified, ("date", DATE)], MODIFIED, false),
+        (&[max_age, html, etag], "\"a\"", true),
         (&[max_age, etag, ("date", DATE)], MODIFIED, false),
     ] {
         let mut origin = Origin::start().await;
@@ -755,6 +764,7 @@ async fn a_request_that_waited_for_nothing_asks_the_origin_for_its_range() {
 const NOT_STORED: &Lines = &[
     ("accept-ranges", "none"),
     ("cache-control", "no-store"),
+    ("content-type", "image/png"),
     ("date", DATE),
     ("etag", "\"a\""),
     ("last-modified", MODIFIED),
@@ -875,6 +885,18 @@ async fn a_response_that_is_not_stored_goes_as_it_comes_where_no_part_of_it_is_a
         let expected = (StatusCode::PARTIAL_CONTENT, "some".to_owned());
         assert_eq!(status_and_text(response).await, expected, "{more:?}");
     }
+
+    // No date holds for a type that forebay compresses, stored or not.
+    let mut request = ranged("bytes=0-3");
+    let condition = headers(&[("if-range", MODIFIED)]);
+    request.headers_mut().extend(condition);
+    let mut answer = response(ok, NOT_STORED, whole("some text"));
+    let html = "text/html".parse().unwrap();
+    answer.headers_mut().insert("content-type", html);
+    let mut client = Client::connect(forebay.address()).await;
+    let response = exchange(&mut client, &mut origin, request, answer).await;
+    let expected = (ok, "some text".to_owned());
+    assert_eq!(status_and_text(response).await, expected);
     origin.got_nothing();
 }
 

@@ -27,7 +27,7 @@ use tokio::{
 
 use crate::{
     index::{Index, Object, Version},
-    policy::{Coding, Key, ObjectState, Part, Times},
+    policy::{Coding, Form, Key, ObjectState, Part, Times},
 };
 
 // The header, with its numbers in little-endian order:
@@ -97,15 +97,6 @@ pub struct Head {
     pub times: Times,
     pub status: StatusCode,
     pub headers: HeaderMap,
-}
-
-/// The body of an object in one content coding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Form {
-    pub coding: Coding,
-    /// Its length in bytes, or `None` while a response is written whose body has
-    /// not ended.
-    pub length: Option<u64>,
 }
 
 /// The objects in a directory. A clone is the same store.

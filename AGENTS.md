@@ -39,9 +39,11 @@ from them, it says so, and the design holds.
   request has it.
 - `src/policy.rs` decides whether a request is looked up, and under what
   key, whether a response is stored, and with which times, what an object is
-  at a given time, whether the conditions of a client match it, which part of
-  a body a request asks for and whether a file is near enough to it, and what
-  a response means to a fetch. It has the type of a content coding, too.
+  at a given time, whether the conditions of a client match it, which objects
+  forebay compresses, which form of an object a request gets and with which
+  headers, which part of a body a request asks for and whether a file is near
+  enough to it, and what a response means to a fetch. It has the types of a
+  form and of its content coding, too.
 - `src/store.rs` has the cache directory: the file that marks it and holds
   its lock, the format of the object files, each of which holds the forms of
   an object, the one who writes an object, from a response or with the forms

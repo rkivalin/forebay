@@ -252,7 +252,9 @@ A request gets the smallest form of the object that it accepts where that
 is smaller than the identity form, and the identity form otherwise. It
 accepts a coding that its `Accept-Encoding` names with a weight above zero,
 and any coding when the header has `*` with a weight above zero and does
-not name that coding with zero. A request without `Accept-Encoding` accepts
+not name that coding with zero. A weight that cannot be read counts as zero,
+a coding that is named more than once is accepted only where no member gives
+it zero, and `x-gzip` is gzip. A request without `Accept-Encoding` accepts
 no coding. That departs from RFC 9110, which lets a server choose any
 coding then, and it is what servers do. A request that accepts no form of
 the object, such as one with `identity;q=0` where there is no smaller
