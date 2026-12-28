@@ -41,14 +41,18 @@ from them, it says so, and the design holds.
   key, whether a response is stored, and with which times, what an object is
   at a given time, whether the conditions of a client match it, which part of
   a body a request asks for and whether a file is near enough to it, and what
-  a response means to a fetch.
+  a response means to a fetch. It has the type of a content coding, too.
 - `src/store.rs` has the cache directory: the file that marks it and holds
-  its lock, the format of the object files, the one who writes an object,
-  from a response or with the body of another, those who read it or a part of
-  it, what a start finds and removes, and the eviction.
+  its lock, the format of the object files, each of which holds the forms of
+  an object, the one who writes an object, from a response or with the forms
+  of another, the one who writes a form and its addition to an object, those
+  who read a form or a part of it, what a start finds and removes, and the
+  eviction.
 - `src/index.rs` keeps in memory what is stored: the size of each object,
-  its times, its `eviction_order`, when it was last used and when a fetch for
-  it last failed, and the order in which they are evicted.
+  its times, its `eviction_order`, when it was last used, when a fetch for
+  it last failed and the numbers of its file and of its body, which tell
+  whether it has changed, and the order in which they are evicted. It knows
+  nothing of forms.
 - `src/upstream.rs` has the addresses of the upstreams. It keeps which of them
   are down, and tries to connect to those until it can.
 - `src/fetch.rs` sends the requests to the upstreams, and has the fetch: one

@@ -18,7 +18,7 @@ use crate::{
 const LARGEST: usize = 1000;
 
 /// How many objects `start_with_objects` stores next to that for `/`.
-const OTHERS: usize = 7;
+const OTHERS: usize = 6;
 
 /// A text of this length.
 fn text(length: usize) -> &'static str {

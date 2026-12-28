@@ -28,6 +28,16 @@ pub struct Object {
     pub eviction_order: Option<i32>,
 }
 
+/// Which file and which body an object has. All these numbers are different, so
+/// that an object that has changed is known by them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Version {
+    /// Another one whenever the object has got another file.
+    pub file: u64,
+    /// That of the body that the origin sent. A copy of the object keeps it.
+    pub body: u64,
+}
+
 /// The objects by 128 bits of the hash of their keys, and the sum of their
 /// sizes.
 #[derive(Default)]
@@ -43,6 +53,15 @@ pub struct Index {
 struct Objects {
     entries: HashMap<u128, Entry>,
     size: u64,
+    /// The last number that a file or a body got.
+    last_number: u64,
+}
+
+impl Objects {
+    fn next_number(&mut self) -> u64 {
+        self.last_number += 1;
+        self.last_number
+    }
 }
 
 /// The time of the last failure where there was none.
@@ -53,6 +72,7 @@ const NO_ROUTE: i64 = i64::MIN;
 
 struct Entry {
     size: u64,
+    version: Version,
     times: Times,
     /// In nanoseconds from 1970, or `NEVER`.
     failed: AtomicI64,
@@ -92,19 +112,38 @@ impl Index {
         objects.entries.get(&id).map(Entry::object)
     }
 
+    /// The numbers of the object that `id` has.
+    pub fn version(&self, id: u128) -> Option<Version> {
+        self.read().entries.get(&id).map(|entry| entry.version)
+    }
+
     /// Adds an object, in place of the one that `id` has.
     pub fn insert(&self, id: u128, object: Object) {
-        self.insert_with(id, || object);
+        self.insert_with(id, None, || object);
     }
 
     /// Adds the object that `object` gives, in place of the one that `id` has.
     /// No use is marked while `object` is called. So it sees what was written
     /// before a use was marked, or that use is marked on the new object.
-    pub fn insert_with(&self, id: u128, object: impl FnOnce() -> Object) {
+    ///
+    /// `copied` is the number of the body that the object is a copy of, if it is
+    /// one. It keeps the number when the object that it replaces has that body.
+    /// Otherwise it gets another, like an object with a new body: the one who
+    /// copied may have read the number just before the body was replaced.
+    pub fn insert_with(&self, id: u128, copied: Option<u64>, object: impl FnOnce() -> Object) {
         let mut objects = self.write();
+        let replaced = objects.entries.get(&id).map(|entry| entry.version.body);
+        let version = Version {
+            file: objects.next_number(),
+            body: match replaced {
+                Some(body) if copied == replaced => body,
+                _ => objects.next_number(),
+            },
+        };
         let object = object();
         let entry = Entry {
             size: object.size,
+            version,
             times: object.state.times,
             failed: object.state.failed.map_or(NEVER, failure).into(),
             last_used: nanoseconds(object.last_used).into(),
@@ -115,6 +154,18 @@ impl Index {
             objects.size -= replaced.size;
         }
         self.move_up(id);
+    }
+
+    /// Gives the object that `id` has, if it has one, another file of `size`
+    /// bytes. Everything else that is known of the object stays.
+    pub fn resize(&self, id: u128, size: u64) {
+        let mut objects = self.write();
+        let file = objects.next_number();
+        if let Some(entry) = objects.entries.get_mut(&id) {
+            let replaced = mem::replace(&mut entry.size, size);
+            entry.version.file = file;
+            objects.size = objects.size - replaced + size;
+        }
     }
 
     /// Forgets the object that `id` has, if it has one.
@@ -350,7 +401,7 @@ mod tests {
     #[test]
     fn no_use_is_marked_while_an_object_is_made() {
         let index = Index::default();
-        index.insert_with(1, || {
+        index.insert_with(1, None, || {
             assert!(index.is_locked());
             object(10, 100)
         });
@@ -374,6 +425,68 @@ mod tests {
         assert_eq!(index.size(), 4, "after a removal of nothing");
         index.remove(1);
         assert_eq!(index.size(), 0);
+    }
+
+    #[test]
+    fn an_object_with_another_file_changes_its_size_alone() {
+        let index = Index::default();
+        index.insert(1, object(10, 100));
+        index.insert(2, object(20, 200));
+        index.mark_used(1, UNIX_EPOCH, -7);
+        index.mark_failed(1, UNIX_EPOCH);
+        let before = index.get(1).unwrap();
+        for size in [3000, 4] {
+            index.resize(1, size);
+            assert_eq!(index.get(1), Some(Object { size, ..before }));
+            assert_eq!(index.size(), size + 20);
+        }
+        index.resize(3, 5);
+        assert_eq!(index.get(3), None);
+        assert_eq!(index.get(2), Some(object(20, 200)));
+        assert_eq!(index.size(), 24);
+    }
+
+    #[test]
+    fn an_object_has_another_file_after_each_change_and_a_copy_keeps_the_body() {
+        let index = Index::default();
+        assert_eq!(index.version(1), None);
+        index.insert(1, object(10, 100));
+        index.insert(2, object(10, 100));
+        let of_other = index.version(2).unwrap();
+        let mut numbers = vec![of_other.file, of_other.body];
+        let mut check = |body: Option<u64>| {
+            let version = index.version(1).unwrap();
+            assert!(!numbers.contains(&version.file), "{version:?}");
+            numbers.push(version.file);
+            if body.is_none() {
+                assert!(!numbers.contains(&version.body), "{version:?}");
+                numbers.push(version.body);
+            } else {
+                assert_eq!(Some(version.body), body);
+            }
+            version.body
+        };
+        check(None);
+        index.insert(1, object(10, 100));
+        let first = check(None);
+        index.insert_with(1, Some(first), || object(10, 100));
+        check(Some(first));
+        index.resize(1, 20);
+        check(Some(first));
+        index.insert(1, object(10, 100));
+        let second = check(None);
+        index.insert_with(1, Some(first), || object(10, 100));
+        let third = check(None);
+        assert_ne!(third, second, "a copy of what was replaced is another body");
+        index.remove(1);
+        assert_eq!(index.version(1), None);
+        index.insert_with(1, Some(third), || object(10, 100));
+        check(None);
+        let version = index.version(1);
+        index.mark_used(1, UNIX_EPOCH, 1);
+        index.mark_failed(1, UNIX_EPOCH);
+        assert_eq!(index.version(1), version, "a mark changes nothing");
+        assert_eq!(index.version(2), Some(of_other));
     }
 
     #[test]

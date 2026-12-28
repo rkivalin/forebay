@@ -6,7 +6,7 @@ use std::{
     hash::{BuildHasher, RandomState},
     io::{self, Read, Seek, SeekFrom},
     mem,
-    ops::Deref,
+    ops::{Deref, Range},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
@@ -26,8 +26,8 @@ use tokio::{
 };
 
 use crate::{
-    index::{Index, Object},
-    policy::{Key, ObjectState, Part, Times},
+    index::{Index, Object, Version},
+    policy::{Coding, Key, ObjectState, Part, Times},
 };
 
 // The header, with its numbers in little-endian order:
@@ -35,22 +35,44 @@ use crate::{
 //   8 bytes  MAGIC
 //   4 bytes  VERSION
 //   4 bytes  the length of the meta
-//   8 bytes  the length of the body, or UNKNOWN_LENGTH
+//   1 byte   the number of forms, 1 to MAX_FORMS
+//   4 times  the place of a form, all zero beyond the number of forms:
+//              1 byte   its coding: 0 identity, 1 gzip, 2 Brotli
+//              8 bytes  its length, or UNKNOWN_LENGTH
+//   3 bytes  not used, zero
 //
 // The meta, where a string is its length in 4 bytes and its bytes, and a time
 // is the nanoseconds from 1970 in 16 bytes, below zero before it:
 //
 //   string    the key
+//   variant   2 bytes, the number of names, and for each name:
+//               string   the name
+//               1 byte   1 when the request had the header, 0 when it had none
+//               string   the value, empty where the request had none
 //   5 times   born, fresh, while-revalidate, if-error, keep
 //   2 bytes   the status
 //   strings   the name and the value of each header, up to the end
+//
+// The place for a variant is reserved: the number of names is 0 in every file,
+// and one that has another number is not read.
+//
+// The forms follow the meta in the order of their places. The first is the one
+// that the origin sent.
 const MAGIC: [u8; 8] = *b"forebay\0";
-const VERSION: u32 = 1;
-const HEADER_LENGTH: usize = 24;
-const BODY_LENGTH_AT: u64 = 16;
+const VERSION: u32 = 2;
+const HEADER_LENGTH: usize = 56;
+const FIRST_LENGTH_AT: u64 = 18;
+const FORM_LENGTH: usize = 9;
+const MAX_FORMS: usize = 4;
 
-/// The length of a body that has not ended.
+/// The length of a form that has not ended.
 const UNKNOWN_LENGTH: u64 = u64::MAX;
+
+/// How often a form is tried to be added to an object that changes meanwhile.
+const MAX_TRIES: usize = 3;
+
+/// The place for a variant, with no names.
+const NO_VARIANT: [u8; 2] = 0_u16.to_le_bytes();
 
 /// The largest meta. One that says it is larger is not read.
 const MAX_META_LENGTH: usize = 1 << 20;
@@ -75,6 +97,15 @@ pub struct Head {
     pub times: Times,
     pub status: StatusCode,
     pub headers: HeaderMap,
+}
+
+/// The body of an object in one content coding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Form {
+    pub coding: Coding,
+    /// Its length in bytes, or `None` while a response is written whose body has
+    /// not ended.
+    pub length: Option<u64>,
 }
 
 /// The objects in a directory. A clone is the same store.
@@ -130,6 +161,8 @@ impl Store {
             tmp: dir.join("tmp"),
             size,
             index: Index::default(),
+            #[cfg(test)]
+            before_addition: Mutex::default(),
             names: sync::Mutex::default(),
             eviction: Mutex::default(),
             changes: Mutex::new(Some(changes)),
@@ -216,26 +249,154 @@ impl Store {
     /// is damaged or the one of another key.
     pub async fn read(&self, key: &Key) -> io::Result<Option<Reader>> {
         let id = id(key.as_str().as_bytes());
-        if self.files.index.get(id).is_none() {
+        // Before the file is opened, so that it is not the number of a newer
+        // body than the one that is read.
+        let Some(version) = self.files.index.version(id) else {
             return Ok(None);
-        }
+        };
         let files = self.files.clone();
         let key = key.clone();
         blocking(move || {
             let object = files.open(id)?;
             Ok(object
                 .filter(|object| object.key == key.as_str().as_bytes())
-                .map(ObjectFile::reader))
+                .map(|object| object.reader(version)))
         })
         .await
     }
 
     /// Starts to write an object, which takes the place of the one with this
-    /// key when the writer ends.
+    /// key when the writer ends. It has one form, the identity form.
     ///
     /// The error is of the kind `InvalidInput` when the key and the headers
     /// are too large to be stored.
     pub async fn write(&self, key: &Key, head: Head) -> io::Result<Writer> {
+        let form = Form {
+            coding: Coding::Identity,
+            length: None,
+        };
+        self.create(key, head, vec![form], None).await
+    }
+
+    /// Starts to write an object like [`write`](Self::write), with the forms
+    /// that `bodies` reads: every form of its object when it is one
+    /// [`of_every_form`](Reader::of_every_form), and the first form alone when
+    /// it is any other reader of that. Their bytes are to be
+    /// [copied](Writer::copy) from it, and the writer does not end before all
+    /// of them are.
+    ///
+    /// The error is of the kind `InvalidInput` for a reader of another form
+    /// alone, too.
+    pub async fn write_again(&self, key: &Key, head: Head, bodies: &Reader) -> io::Result<Writer> {
+        let forms = bodies.forms()[bodies.forms.clone()].to_vec();
+        let body = bodies.body_number();
+        self.create(key, head, forms, body).await
+    }
+
+    /// Starts to write a form with this coding, which is no object's yet:
+    /// [`add_form`](Self::add_form) adds it to one.
+    pub async fn write_form(&self, coding: Coding) -> io::Result<FormWriter> {
+        let files = self.files.clone();
+        blocking(move || {
+            let _change = files.begin_change()?;
+            let (path, file) = files.create_tmp()?;
+            Ok(FormWriter {
+                coding,
+                path: Some(path),
+                file: OpenFile::new(file),
+                length: 0,
+                is_broken: false,
+            })
+        })
+        .await
+    }
+
+    /// Adds a form to the object with this key: writes the object as it is now
+    /// again, with one form more. `body` is the
+    /// [number](Reader::body_number) of the body that the form was made from.
+    /// `is_wanted` is asked whether an object with this head is to have the
+    /// form, and may be asked again when the object changes meanwhile.
+    ///
+    /// The object keeps its last use, its `eviction_order`, the note of a
+    /// failure and the number of its body. Room is made at `now` as after the
+    /// [`end`](Writer::end) of a writer. Unless the form is
+    /// [added](Addition::Added), the store stays as it was. The file of the form
+    /// is removed in every case.
+    ///
+    /// The error is of the kind `InvalidInput` when the object may not have the
+    /// form: it has one of this coding, which it always has of `Identity`, or no
+    /// object may have a form of this coding, as is so for `Gzip`.
+    pub async fn add_form(
+        &self,
+        key: &Key,
+        body: u64,
+        form: FormWriter,
+        now: SystemTime,
+        is_wanted: impl Fn(&Head) -> bool + Send,
+    ) -> io::Result<Addition> {
+        let added = self.try_to_add(key, body, &form, now, is_wanted).await;
+        form.remove().await;
+        added
+    }
+
+    async fn try_to_add(
+        &self,
+        key: &Key,
+        body: u64,
+        form: &FormWriter,
+        now: SystemTime,
+        is_wanted: impl Fn(&Head) -> bool + Send,
+    ) -> io::Result<Addition> {
+        form.check()?;
+        for _ in 0..MAX_TRIES {
+            let object = self.read(key).await?;
+            let Some((object, version)) = object.and_then(|object| {
+                let version = object
+                    .source
+                    .version
+                    .filter(|version| version.body == body)?;
+                Some((object, version))
+            }) else {
+                return Ok(Addition::OtherBody);
+            };
+            if !is_wanted(object.head()) {
+                return Ok(Addition::NotWanted);
+            }
+            let mut forms = object.forms();
+            forms.push(Form {
+                coding: form.coding,
+                length: Some(form.length),
+            });
+            let head = object.head().clone();
+            let mut writer = self.create(key, head, forms, None).await?;
+            let mut bodies = object.of_every_form();
+            while writer.copy(&mut bodies).await? {}
+            writer.copy_form(form).await?;
+            let finish = move |file: UnfinishedFile| file.finish_addition(version);
+            match writer.end_with(now, finish).await? {
+                Addition::Refreshed => {}
+                addition => return Ok(addition),
+            }
+        }
+        Ok(Addition::Refreshed)
+    }
+
+    /// Starts to write an object with these forms. Only one that is alone may
+    /// have no length yet. `copied` is the number of the body that is copied, if
+    /// one is.
+    async fn create(
+        &self,
+        key: &Key,
+        head: Head,
+        forms: Vec<Form>,
+        copied: Option<u64>,
+    ) -> io::Result<Writer> {
+        if !may_have(&forms) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no object may have these forms",
+            ));
+        }
         let meta = encode_meta(key, &head);
         if meta.len() > MAX_META_LENGTH {
             return Err(io::Error::new(
@@ -245,7 +406,8 @@ impl Store {
         }
         let id = id(key.as_str().as_bytes());
         let files = self.files.clone();
-        let file = blocking(move || UnfinishedFile::create(files, id, head, &meta)).await?;
+        let file =
+            blocking(move || UnfinishedFile::create(files, id, head, forms, copied, &meta)).await?;
         Ok(Writer {
             file,
             is_broken: false,
@@ -270,7 +432,7 @@ impl Drop for Closer {
     }
 }
 
-/// Writes the body of an object.
+/// Writes the bodies of an object, one form after the other.
 ///
 /// Dropped before [`end`](Self::end) or
 /// [`end_without_storing`](Self::end_without_storing), it removes its file, its
@@ -309,7 +471,8 @@ impl Writer {
 
     /// Copies the next part of what `from` has not given yet, without
     /// reading it into memory where the system can do that, and shows it to
-    /// the readers. It gives `false` when `from` is at the end of its body.
+    /// the readers. It gives `false` when `from` is at the end of what it
+    /// reads.
     ///
     /// After an error, or when it is dropped in the middle, the object cannot
     /// be completed, as after a part that was not [written](Self::write).
@@ -321,15 +484,40 @@ impl Writer {
             .await
             .map_err(CopyError::NotRead)?;
         if length > 0 {
-            let (source, target) = (from.source.file.clone(), self.file.source.file.clone());
-            let start = from.source.body_start + from.position;
-            let position = self.file.source.body_start + self.file.progress.borrow().written;
-            let copied = blocking(move || Ok(copy(&source, start, &target, position, length)));
-            copied.await.map_err(CopyError::NotWritten)??;
+            let source = from.source.file.clone();
+            self.copy_part(source, from.file_position(), length).await?;
             from.position += length;
         }
         self.show(length);
         Ok(length > 0)
+    }
+
+    /// Copies a form from its own file.
+    async fn copy_form(&mut self, form: &FormWriter) -> Result<(), CopyError> {
+        self.is_broken = true;
+        let mut start = 0;
+        while start < form.length {
+            let length = (form.length - start).min(MAX_COPY_LENGTH);
+            self.copy_part(form.file.clone(), start, length).await?;
+            self.show(length);
+            start += length;
+        }
+        self.is_broken = false;
+        Ok(())
+    }
+
+    /// Copies `length` bytes of a file, from `start` on, to the end of what is
+    /// written, and does not show them yet.
+    async fn copy_part(
+        &self,
+        source: Arc<OpenFile>,
+        start: u64,
+        length: u64,
+    ) -> Result<(), CopyError> {
+        let target = self.file.source.file.clone();
+        let position = self.file.source.body_start + self.file.progress.borrow().written;
+        let copied = blocking(move || Ok(copy(&source, start, &target, position, length)));
+        copied.await.map_err(CopyError::NotWritten)?
     }
 
     /// Shows the readers a part that is written.
@@ -346,6 +534,9 @@ impl Writer {
     /// the disk and the object goes into the index, and no use of the object is
     /// marked meanwhile.
     ///
+    /// It gives an error when the forms are not as long as the file says, which
+    /// it does from the start where they were known.
+    ///
     /// The readers learn first that the body is complete, so an error here
     /// is none to them. After one the store is as it was. Once this has been
     /// polled, it goes on when it is dropped. When the store is closed, it
@@ -359,7 +550,18 @@ impl Writer {
         now: SystemTime,
         eviction_order: impl FnOnce() -> i32 + Send + 'static,
     ) -> io::Result<()> {
-        self.check()?;
+        self.end_with(now, move |file| file.finish(now, eviction_order))
+            .await
+    }
+
+    /// Ends the bodies, has `finish` complete the file, and has room made at
+    /// `now` after that.
+    async fn end_with<T: Send + 'static>(
+        self,
+        now: SystemTime,
+        finish: impl FnOnce(UnfinishedFile) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        self.check_whole()?;
         // Before the readers learn of the end: one who closes the store after
         // that is to find the object in it.
         let change = self.file.files.begin_change();
@@ -368,10 +570,10 @@ impl Writer {
         let files = self.file.files.clone();
         let (ended, is_ended) = oneshot::channel();
         spawn_blocking(move || {
-            let result = self.file.finish(now, eviction_order);
-            let is_stored = result.is_ok();
+            let result = finish(self.file);
+            let is_finished = result.is_ok();
             let _ = ended.send(result);
-            if is_stored {
+            if is_finished {
                 files.evict(now);
             }
             drop(change);
@@ -385,7 +587,7 @@ impl Writer {
     /// removed, and the store stays as it was. The error is that of a body
     /// that is not whole.
     pub fn end_without_storing(self) -> io::Result<()> {
-        self.check()?;
+        self.check_whole()?;
         self.show_end();
         Ok(())
     }
@@ -403,6 +605,100 @@ impl Writer {
         }
         Ok(())
     }
+
+    /// Gives an error, too, when the forms are not as long as the file says.
+    fn check_whole(&self) -> io::Result<()> {
+        self.check()?;
+        let known: Option<u64> = self.file.source.forms.iter().map(|form| form.length).sum();
+        let written = self.file.progress.borrow().written;
+        if known.is_some_and(|known| known != written) {
+            return Err(io::Error::other("a body is not as long as its file says"));
+        }
+        Ok(())
+    }
+}
+
+/// Writes a form into a file of its own.
+///
+/// Dropped before it is [added](Store::add_form) to an object, it removes its
+/// file.
+pub struct FormWriter {
+    coding: Coding,
+    /// `None` once the file is removed.
+    path: Option<PathBuf>,
+    file: Arc<OpenFile>,
+    length: u64,
+    /// Whether a part was given and is not written, or may not be.
+    is_broken: bool,
+}
+
+impl FormWriter {
+    /// How many bytes of the form are written.
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
+    /// Writes the next part of the form.
+    ///
+    /// After an error, or when what this returns is dropped before it is done,
+    /// also before it is first polled, the form cannot be completed: the writer
+    /// takes nothing more and is not added to an object.
+    pub fn write(&mut self, part: Bytes) -> impl Future<Output = io::Result<()>> + Send {
+        let checked = self.check();
+        self.is_broken = true;
+        async move {
+            checked?;
+            let (file, position) = (self.file.clone(), self.length);
+            let length = part.len() as u64;
+            blocking(move || file.write_all_at(&part, position)).await?;
+            self.length += length;
+            self.is_broken = false;
+            Ok(())
+        }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.is_broken {
+            return Err(io::Error::other("a part of the form was not written"));
+        }
+        Ok(())
+    }
+
+    async fn remove(mut self) {
+        if let Some(path) = self.path.take() {
+            let removed = blocking(move || {
+                log_if_left(&path, fs::remove_file(&path));
+                Ok(())
+            });
+            let _ = removed.await;
+        }
+    }
+}
+
+impl Drop for FormWriter {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            in_background(move || {
+                log_if_left(&path, fs::remove_file(&path));
+            });
+        }
+    }
+}
+
+/// What has become of a form that was to be [added](Store::add_form) to an
+/// object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Addition {
+    /// The object has it.
+    Added,
+    /// The object has another body than the one that the form was made from, or
+    /// there is none any more.
+    OtherBody,
+    /// The object is not to have the form.
+    NotWanted,
+    /// The object was refreshed, or got another form, during each of three
+    /// tries.
+    Refreshed,
 }
 
 /// Why a part of a body was not copied.
@@ -414,21 +710,41 @@ pub enum CopyError {
     NotWritten(io::Error),
 }
 
+impl From<CopyError> for io::Error {
+    fn from(error: CopyError) -> Self {
+        match error {
+            CopyError::NotRead(error) | CopyError::NotWritten(error) => error,
+        }
+    }
+}
+
 /// Gives readers of one object while it is written, and after it. A clone
 /// gives readers of the same object. It keeps the file open.
 #[derive(Clone)]
 pub struct Source {
     file: Arc<OpenFile>,
     head: Arc<Head>,
+    /// Where the first form begins.
     body_start: u64,
+    /// As the file has them. Only one that is alone may have no length.
+    forms: Arc<[Form]>,
+    /// That of the object in the index just before its file was opened, or
+    /// `None` when the file was not opened as that of an object.
+    version: Option<Version>,
     progress: watch::Receiver<Progress>,
 }
 
 impl Source {
-    /// A reader that starts at the beginning of the body.
+    /// A reader that starts at the beginning of the first form.
     pub fn reader(&self) -> Reader {
+        self.reader_of(0..1)
+    }
+
+    /// A reader of these forms, one after the other.
+    fn reader_of(&self, forms: Range<usize>) -> Reader {
         Reader {
             source: self.clone(),
+            forms,
             position: 0,
             end: u64::MAX,
         }
@@ -468,17 +784,22 @@ impl Drop for OpenFile {
     }
 }
 
-/// How far the body of an object is written. When the sender is gone and the
-/// body is not complete, it never will be.
+/// How far the forms of an object are written, as if they were one body. When
+/// the sender is gone and that is not complete, it never will be.
 #[derive(Clone, Copy)]
 struct Progress {
     written: u64,
     is_complete: bool,
 }
 
-/// Reads one object, or a part of it, also after it is replaced or removed.
+/// Reads the first form of an object, or another that it was
+/// [asked](Self::of_form) for, or a part of it, also after the object is
+/// replaced or removed. What it calls the body is that form.
 pub struct Reader {
     source: Source,
+    /// Which of the forms it reads, one after the other.
+    forms: Range<usize>,
+    /// From the beginning of the first of these.
     position: u64,
     /// The position after the last byte that it gives, where the body has as
     /// many.
@@ -488,6 +809,44 @@ pub struct Reader {
 impl Reader {
     pub fn head(&self) -> &Head {
         &self.source.head
+    }
+
+    /// The forms of the object. The first is the one that the origin sent.
+    pub fn forms(&self) -> Vec<Form> {
+        let forms = &self.source.forms;
+        let progress = *self.source.progress.borrow();
+        let ended = progress.is_complete.then_some(progress.written);
+        let forms = forms.iter().map(|form| Form {
+            length: form.length.or(ended),
+            ..*form
+        });
+        forms.collect()
+    }
+
+    /// The number of the body that the origin sent, of which every form of the
+    /// object is one. It is another for every response that is stored, and an
+    /// object that is refreshed or gets a form keeps it. It is `None` when the
+    /// store did not [give](Store::read) the object.
+    ///
+    /// It may be that of an older body when the object is replaced just as it is
+    /// read, and never that of a newer one.
+    pub fn body_number(&self) -> Option<u64> {
+        self.source.version.map(|version| version.body)
+    }
+
+    /// A reader that starts at the beginning of the form with this coding, or
+    /// `None` when the object has none.
+    pub fn of_form(&self, coding: Coding) -> Option<Self> {
+        let forms = &self.source.forms;
+        let place = forms.iter().position(|form| form.coding == coding)?;
+        Some(self.source.reader_of(place..place + 1))
+    }
+
+    /// A reader that starts at the beginning of the first form and takes all
+    /// forms of the object for one body, for a writer that
+    /// [copies](Writer::copy) them.
+    pub fn of_every_form(&self) -> Self {
+        self.source.reader_of(0..self.source.forms.len())
     }
 
     /// A reader of this part of the body alone. The part may begin beyond what
@@ -507,13 +866,32 @@ impl Reader {
 
     /// The length of the whole body, or `None` while it is written.
     pub fn body_length(&self) -> Option<u64> {
-        let progress = *self.source.progress.borrow();
+        let progress = self.progress();
         progress.is_complete.then_some(progress.written)
     }
 
     /// How many bytes of the whole body are written.
     pub fn written(&self) -> u64 {
-        self.source.progress.borrow().written
+        self.progress().written
+    }
+
+    fn progress(&self) -> Progress {
+        self.span().progress(*self.source.progress.borrow())
+    }
+
+    /// Where the forms that it reads lie among all.
+    fn span(&self) -> Span {
+        let forms = &self.source.forms;
+        let is_to_the_end = self.forms.end == forms.len();
+        Span {
+            start: known_length(&forms[..self.forms.start]),
+            end: (!is_to_the_end).then(|| known_length(&forms[..self.forms.end])),
+        }
+    }
+
+    /// Where the next byte that it gives is in the file.
+    fn file_position(&self) -> u64 {
+        self.source.body_start + self.span().start + self.position
     }
 
     /// The next bytes of the body, or `None` at its end or at that of the part
@@ -527,7 +905,7 @@ impl Reader {
             return Ok(None);
         }
         let file = self.source.file.clone();
-        let start = self.source.body_start + self.position;
+        let start = self.file_position();
         let part = blocking(move || {
             let mut part = vec![0; length as usize];
             file.read_exact_at(&mut part, start)?;
@@ -546,12 +924,16 @@ impl Reader {
         if position >= self.end {
             return Ok(0);
         }
+        let span = self.span();
         let progress = self
             .source
             .progress
-            .wait_for(|progress| progress.written > position || progress.is_complete)
+            .wait_for(|progress| {
+                let progress = span.progress(*progress);
+                progress.written > position || progress.is_complete
+            })
             .await
-            .map(|progress| *progress);
+            .map(|progress| span.progress(*progress));
         let Ok(progress) = progress else {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -561,6 +943,41 @@ impl Reader {
         let end = progress.written.min(self.end);
         Ok(end.saturating_sub(position).min(most))
     }
+}
+
+/// A part of the forms of an object, as if they were one body.
+#[derive(Clone, Copy)]
+struct Span {
+    start: u64,
+    /// `None` when it ends with them. Such a part is complete when the writer
+    /// says so, and any other when its last byte is written.
+    end: Option<u64>,
+}
+
+impl Span {
+    /// How far this part is written when all of them together are so far.
+    fn progress(self, all: Progress) -> Progress {
+        let written = self.end.map_or(all.written, |end| all.written.min(end));
+        Progress {
+            written: written.saturating_sub(self.start),
+            is_complete: all.is_complete || self.end.is_some_and(|end| all.written >= end),
+        }
+    }
+}
+
+/// The length of those forms together that have one.
+fn known_length(forms: &[Form]) -> u64 {
+    forms.iter().filter_map(|form| form.length).sum()
+}
+
+/// Whether an object may have these forms: the identity form first, and after it
+/// the Brotli form or none.
+fn may_have(forms: &[Form]) -> bool {
+    let codings: Vec<_> = forms.iter().map(|form| form.coding).collect();
+    matches!(
+        codings[..],
+        [Coding::Identity] | [Coding::Identity, Coding::Brotli]
+    )
 }
 
 /// Copies `length` bytes from one position to another, and finds out which
@@ -607,6 +1024,9 @@ struct Files {
     /// What the sizes of the objects together may not pass.
     size: u64,
     index: Index,
+    /// What a test has done just before a form goes to its object.
+    #[cfg(test)]
+    before_addition: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// Held to give a file its name or to take the name away, and to tell
     /// the index, so that the index always learns of these in their order.
     /// This mutex, unlike that of `std`, serves those who wait in turn, so
@@ -728,7 +1148,7 @@ impl Files {
         self.index.insert(
             id,
             Object {
-                size: object.body_start + object.body_length,
+                size: object.size,
                 state: ObjectState {
                     times,
                     failed: None,
@@ -738,6 +1158,18 @@ impl Files {
             },
         );
         true
+    }
+
+    /// Makes a file under `tmp/`, for one who holds a change.
+    fn create_tmp(&self) -> io::Result<(PathBuf, File)> {
+        let name = RandomState::new().hash_one(());
+        let path = self.tmp.join(format!("{name:016x}"));
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok((path, file))
     }
 
     /// Opens the file of an object. When it is gone, the index forgets it.
@@ -849,66 +1281,61 @@ struct UnfinishedFile {
     files: Arc<Files>,
     id: u128,
     tmp_path: PathBuf,
-    /// Whether it has its name in the store, and is no longer under `tmp/`.
-    is_named: bool,
+    /// Whether it is still under `tmp/`: it has not got its name in the store,
+    /// and was not removed.
+    is_in_tmp: bool,
     source: Source,
+    /// The number of the body that is copied, if one is.
+    copied: Option<u64>,
     progress: watch::Sender<Progress>,
 }
 
 impl UnfinishedFile {
-    fn create(files: Arc<Files>, id: u128, head: Head, meta: &[u8]) -> io::Result<Self> {
+    fn create(
+        files: Arc<Files>,
+        id: u128,
+        head: Head,
+        forms: Vec<Form>,
+        copied: Option<u64>,
+        meta: &[u8],
+    ) -> io::Result<Self> {
         let _change = files.begin_change()?;
-        let name = RandomState::new().hash_one(id);
-        let tmp_path = files.tmp.join(format!("{name:016x}"));
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let (tmp_path, file) = files.create_tmp()?;
         let (progress, receiver) = watch::channel(Progress {
             written: 0,
             is_complete: false,
         });
+        let start = [&encode_header(meta.len(), &forms)[..], meta].concat();
         let unfinished = Self {
             files,
             id,
             tmp_path,
-            is_named: false,
+            is_in_tmp: true,
             source: Source {
                 file: OpenFile::new(file),
                 head: Arc::new(head),
-                body_start: (HEADER_LENGTH + meta.len()) as u64,
+                body_start: start.len() as u64,
+                forms: forms.into(),
+                version: None,
                 progress: receiver,
             },
+            copied,
             progress,
         };
-        let start = [&encode_header(meta.len(), UNKNOWN_LENGTH)[..], meta].concat();
         unfinished.source.file.write_all_at(&start, 0)?;
         Ok(unfinished)
     }
 
     /// Gives the file its name in the store, within a change.
     fn finish(mut self, now: SystemTime, eviction_order: impl FnOnce() -> i32) -> io::Result<()> {
-        let Source {
-            file,
-            head,
-            body_start,
-            ..
-        } = &self.source;
-        let body_length = self.progress.borrow().written;
-        file.write_all_at(&body_length.to_le_bytes(), BODY_LENGTH_AT)?;
-        file.sync_data()?;
-        let path = self.files.path(self.id);
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let _names = self.files.lock_names();
-        fs::rename(&self.tmp_path, path)?;
-        self.is_named = true;
-        self.files.index.insert_with(self.id, || Object {
-            size: body_start + body_length,
+        let size = self.complete()?;
+        let files = self.files.clone();
+        let _names = files.lock_names();
+        self.rename()?;
+        files.index.insert_with(self.id, self.copied, || Object {
+            size,
             state: ObjectState {
-                times: head.times,
+                times: self.source.head.times,
                 failed: None,
             },
             last_used: now,
@@ -916,11 +1343,64 @@ impl UnfinishedFile {
         });
         Ok(())
     }
+
+    /// Gives the file, which has a form more, the name of its object, within a
+    /// change. It does so only when that is still the one of this version, whose
+    /// forms were copied, and removes the file otherwise.
+    fn finish_addition(mut self, version: Version) -> io::Result<Addition> {
+        let size = self.complete()?;
+        #[cfg(test)]
+        if let Some(work) = &mut *self.files.before_addition.lock().unwrap() {
+            work();
+        }
+        let files = self.files.clone();
+        let names = files.lock_names();
+        let addition = match files.index.version(self.id) {
+            Some(current) if current == version => {
+                self.rename()?;
+                files.index.resize(self.id, size);
+                return Ok(Addition::Added);
+            }
+            Some(current) if current.body == version.body => Addition::Refreshed,
+            _ => Addition::OtherBody,
+        };
+        drop(names);
+        log_if_left(&self.tmp_path, fs::remove_file(&self.tmp_path));
+        self.is_in_tmp = false;
+        Ok(addition)
+    }
+
+    /// Writes the length that was not known, has the file written to the disk
+    /// and makes the directory that it goes to. Gives the size of the file.
+    fn complete(&self) -> io::Result<u64> {
+        let Source {
+            file,
+            body_start,
+            forms,
+            ..
+        } = &self.source;
+        let written = self.progress.borrow().written;
+        if forms[0].length.is_none() {
+            file.write_all_at(&written.to_le_bytes(), FIRST_LENGTH_AT)?;
+        }
+        file.sync_data()?;
+        if let Some(dir) = self.files.path(self.id).parent() {
+            fs::create_dir_all(dir)?;
+        }
+        Ok(body_start + written)
+    }
+
+    /// Gives the file its name for one who holds the lock of the names.
+    fn rename(&mut self) -> io::Result<()> {
+        fs::rename(&self.tmp_path, self.files.path(self.id))?;
+        self.is_in_tmp = false;
+        Ok(())
+    }
 }
 
 impl Drop for UnfinishedFile {
     fn drop(&mut self) {
-        if self.is_named {
+        if !self.is_in_tmp {
             return;
         }
         let path = mem::take(&mut self.tmp_path);
@@ -938,25 +1418,32 @@ struct ObjectFile {
     key: Vec<u8>,
     head: Head,
     body_start: u64,
-    body_length: u64,
+    forms: Vec<Form>,
+    size: u64,
 }
 
 impl ObjectFile {
     /// Opens the file at `path` and reads its head. It gives `None` when the
-    /// file is damaged or of another version.
+    /// file is damaged, of another version or has what this one does not know,
+    /// and an error for a directory.
     fn open(path: &Path) -> io::Result<Option<Self>> {
         let file = File::open(path)?;
-        let file_length = file.metadata()?.len();
-        if file_length < HEADER_LENGTH as u64 {
+        let metadata = file.metadata()?;
+        if metadata.is_dir() {
+            return Err(io::ErrorKind::IsADirectory.into());
+        }
+        let size = metadata.len();
+        if size < HEADER_LENGTH as u64 {
             return Ok(None);
         }
         let mut header = [0; HEADER_LENGTH];
         file.read_exact_at(&mut header, 0)?;
-        let Some((meta_length, body_length)) = decode_header(&header) else {
+        let Some((meta_length, forms)) = decode_header(&header) else {
             return Ok(None);
         };
         let body_start = (HEADER_LENGTH + meta_length) as u64;
-        if body_start.checked_add(body_length) != Some(file_length) {
+        let mut lengths = forms.iter().filter_map(|form| form.length);
+        if lengths.try_fold(body_start, u64::checked_add) != Some(size) {
             return Ok(None);
         }
         let mut meta = vec![0; meta_length];
@@ -966,19 +1453,23 @@ impl ObjectFile {
             key: key.to_owned(),
             head,
             body_start,
-            body_length,
+            forms,
+            size,
         }))
     }
 
-    fn reader(self) -> Reader {
+    /// `version` is that of the object before this was opened.
+    fn reader(self, version: Version) -> Reader {
         let (_, progress) = watch::channel(Progress {
-            written: self.body_length,
+            written: self.size - self.body_start,
             is_complete: true,
         });
         Source {
             file: OpenFile::new(self.file),
             head: Arc::new(self.head),
             body_start: self.body_start,
+            forms: self.forms.into(),
+            version: Some(version),
             progress,
         }
         .reader()
@@ -991,30 +1482,66 @@ fn id(key: &[u8]) -> u128 {
     u128::from_be_bytes(array::from_fn(|i| hash[i]))
 }
 
-fn encode_header(meta_length: usize, body_length: u64) -> Vec<u8> {
+fn encode_header(meta_length: usize, forms: &[Form]) -> Vec<u8> {
     let mut header = MAGIC.to_vec();
     header.extend(VERSION.to_le_bytes());
     header.extend((meta_length as u32).to_le_bytes());
-    header.extend(body_length.to_le_bytes());
+    header.push(forms.len() as u8);
+    for form in forms {
+        header.push(match form.coding {
+            Coding::Identity => 0,
+            Coding::Gzip => 1,
+            Coding::Brotli => 2,
+        });
+        header.extend(form.length.unwrap_or(UNKNOWN_LENGTH).to_le_bytes());
+    }
+    header.resize(HEADER_LENGTH, 0);
     header
 }
 
-/// The lengths of the meta and of the body, or `None` when the file is of
-/// another kind or version or its meta is too large.
-fn decode_header(header: &[u8]) -> Option<(usize, u64)> {
+/// The length of the meta and the forms, or `None` when the file is of another
+/// kind or version, its meta is too large or no object may have its forms.
+fn decode_header(header: &[u8]) -> Option<(usize, Vec<Form>)> {
     let mut fields = Fields(header);
     if fields.array()? != MAGIC || u32::from_le_bytes(fields.array()?) != VERSION {
         return None;
     }
     let meta_length = u32::from_le_bytes(fields.array()?) as usize;
-    let body_length = u64::from_le_bytes(fields.array()?);
-    (meta_length <= MAX_META_LENGTH).then_some((meta_length, body_length))
+    let [number] = fields.array()?;
+    let mut forms = Vec::new();
+    for place in 0..MAX_FORMS {
+        let form: [u8; FORM_LENGTH] = fields.array()?;
+        if place < number.into() {
+            forms.push(decode_form(&form)?);
+        } else if form != [0; FORM_LENGTH] {
+            return None;
+        }
+    }
+    if fields.array()? != [0; 3] {
+        return None;
+    }
+    (meta_length <= MAX_META_LENGTH && may_have(&forms)).then_some((meta_length, forms))
+}
+
+fn decode_form(form: &[u8]) -> Option<Form> {
+    let mut fields = Fields(form);
+    let coding = match fields.array()? {
+        [0] => Coding::Identity,
+        [1] => Coding::Gzip,
+        [2] => Coding::Brotli,
+        _ => return None,
+    };
+    Some(Form {
+        coding,
+        length: Some(u64::from_le_bytes(fields.array()?)),
+    })
 }
 
 fn encode_meta(key: &Key, head: &Head) -> Vec<u8> {
     let mut meta = Vec::new();
     let times = &head.times;
     encode_string(&mut meta, key.as_str().as_bytes());
+    meta.extend(NO_VARIANT);
     for time in [
         times.born,
         times.fresh,
@@ -1039,10 +1566,14 @@ fn encode_string(meta: &mut Vec<u8>, string: &[u8]) {
     meta.extend(string);
 }
 
-/// The key and the head, or `None` when the meta is damaged.
+/// The key and the head, or `None` when the meta is damaged or that of a
+/// variant.
 fn decode_meta(meta: &[u8]) -> Option<(&[u8], Head)> {
     let mut fields = Fields(meta);
     let key = fields.string()?;
+    if fields.array()? != NO_VARIANT {
+        return None;
+    }
     let times = Times {
         born: fields.time()?,
         fresh: fields.time()?,
@@ -2004,13 +2535,728 @@ mod tests {
         let meta_length = encode_meta(&key("/"), &head()).len();
         assert_eq!(
             header(&writer.file.tmp_path),
-            encode_header(meta_length, u64::MAX)
+            encode_header(meta_length, &[form(Coding::Identity, u64::MAX)])
         );
         writer.end(*NOW, || 0).await.unwrap();
         assert_eq!(
             header(&path(&store, &key("/"))),
-            encode_header(meta_length, 4)
+            encode_header(meta_length, &[form(Coding::Identity, 4)])
         );
+    }
+
+    fn form(coding: Coding, length: u64) -> Form {
+        Form {
+            coding,
+            length: Some(length),
+        }
+    }
+
+    /// So many bytes, which are others for another `seed`.
+    fn bytes(length: u64, seed: u64) -> Vec<u8> {
+        (0..length).map(|i| ((i + seed) % 251) as u8).collect()
+    }
+
+    /// A Brotli form with this body, which is no object's yet.
+    async fn brotli_form(store: &Store, body: &[u8]) -> FormWriter {
+        let mut form = store.write_form(Coding::Brotli).await.unwrap();
+        for part in body.chunks(50_000) {
+            form.write(Bytes::copy_from_slice(part)).await.unwrap();
+        }
+        assert_eq!(form.length(), body.len() as u64);
+        form
+    }
+
+    /// The number of the body of the object with this key.
+    async fn body_number(store: &Store, key: &Key) -> u64 {
+        let object = store.read(key).await.unwrap().unwrap();
+        object.body_number().unwrap()
+    }
+
+    /// Adds a Brotli form with this body to the object with this key.
+    async fn add_brotli(store: &Store, key: &Key, body: &[u8]) {
+        let number = body_number(store, key).await;
+        let form = brotli_form(store, body).await;
+        let added = store.add_form(key, number, form, *NOW, |_| true).await;
+        assert_eq!(added.unwrap(), Addition::Added);
+    }
+
+    /// The form of the object with this key that has this coding.
+    async fn form_of(store: &Store, key: &Key, coding: Coding) -> Reader {
+        let object = store.read(key).await.unwrap().unwrap();
+        object.of_form(coding).unwrap()
+    }
+
+    fn index_entry(store: &Store, key: &Key) -> Object {
+        let object = store.files.index.get(id(key.as_str().as_bytes()));
+        object.unwrap()
+    }
+
+    fn file_length(store: &Store, key: &Key) -> u64 {
+        fs::metadata(path(store, key)).unwrap().len()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_has_the_format_of_version_2() {
+        let second = 1_000_000_000_i128;
+        let at = |seconds: i64| match u64::try_from(seconds) {
+            Ok(after) => UNIX_EPOCH + Duration::from_secs(after),
+            Err(_) => UNIX_EPOCH - Duration::from_secs(seconds.unsigned_abs()),
+        };
+        let head = Head {
+            times: Times {
+                born: at(-1),
+                fresh: at(2),
+                while_revalidate: at(3),
+                if_error: at(4),
+                keep: at(1 << 33),
+            },
+            status: StatusCode::GONE,
+            headers: HeaderMap::from_iter([
+                (header::ETAG, HeaderValue::from_static("\"a\"")),
+                (header::AGE, HeaderValue::from_static("")),
+            ]),
+        };
+        let meta = [
+            &17_u32.to_le_bytes()[..],
+            b"www.example.com/a",
+            &[0, 0],
+            &(-second).to_le_bytes(),
+            &(2 * second).to_le_bytes(),
+            &(3 * second).to_le_bytes(),
+            &(4 * second).to_le_bytes(),
+            &((1 << 33) * second).to_le_bytes(),
+            &[0x9a, 0x01],
+            &[4, 0, 0, 0],
+            b"etag",
+            &[3, 0, 0, 0],
+            b"\"a\"",
+            &[3, 0, 0, 0],
+            b"age",
+            &[0, 0, 0, 0],
+        ]
+        .concat();
+        assert_eq!(meta.len(), 0x83);
+        let start = b"forebay\0\x02\0\0\0\x83\0\0\0";
+        let identity = [0, 4, 0, 0, 0, 0, 0, 0, 0];
+
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/a"), head, &[b"bo", b"dy"]).await;
+        let header = [&start[..], &[1], &identity, &[0; 30]].concat();
+        assert_eq!(header.len(), 56);
+        let expected = [&header[..], &meta, b"body"].concat();
+        assert_eq!(fs::read(path(&store, &key("/a"))).unwrap(), expected);
+
+        add_brotli(&store, &key("/a"), &[7; 0x102]).await;
+        let brotli = [2, 2, 1, 0, 0, 0, 0, 0, 0];
+        let header = [&start[..], &[2], &identity, &brotli, &[0; 21]].concat();
+        assert_eq!(header.len(), 56);
+        let expected = [&header[..], &meta, b"body", &[7; 0x102]].concat();
+        assert_eq!(fs::read(path(&store, &key("/a"))).unwrap(), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_that_gets_a_form_is_what_it_was_and_has_both() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let identity = bytes(MAX_COPY_LENGTH + 5, 0);
+        let brotli = bytes(MAX_PART_LENGTH + 7, 100);
+        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        writer.write(identity.clone().into()).await.unwrap();
+        writer.end(*NOW, || 7).await.unwrap();
+
+        let old = store.read(&key("/")).await.unwrap().unwrap();
+        let number = old.body_number().unwrap();
+        let form = brotli_form(&store, &brotli).await;
+        store.mark_used(&key("/"), *NOW + DAY, -7);
+        store.mark_failed(&key("/"), *NOW);
+        let before = index_entry(&store, &key("/"));
+        let is_wanted = |new: &Head| *new == head();
+        let now = *NOW + 2 * DAY;
+        let added = store
+            .add_form(&key("/"), number, form, now, is_wanted)
+            .await;
+        assert_eq!(added.unwrap(), Addition::Added);
+
+        let size = file_length(&store, &key("/"));
+        assert_eq!(size, before.size + brotli.len() as u64);
+        let expected = Object { size, ..before };
+        assert_eq!(before.eviction_order, Some(-7));
+        assert_eq!(before.state.failed, Some(*NOW));
+        assert_eq!(index_entry(&store, &key("/")), expected);
+        assert_eq!(store.files.index.size(), size);
+        assert_eq!(files_in(&store.files.tmp), BTreeSet::new());
+
+        let object = store.read(&key("/")).await.unwrap().unwrap();
+        assert_eq!(*object.head(), head());
+        assert_eq!(object.body_number(), Some(number));
+        let forms = [
+            self::form(Coding::Identity, identity.len() as u64),
+            self::form(Coding::Brotli, brotli.len() as u64),
+        ];
+        assert_eq!(object.forms(), forms);
+        assert!(object.of_form(Coding::Gzip).is_none());
+        for (coding, expected) in [(Coding::Identity, &identity), (Coding::Brotli, &brotli)] {
+            let length = expected.len() as u64;
+            let whole = object.of_form(coding).unwrap();
+            assert_eq!(*whole.head(), head());
+            assert_eq!(whole.body_length(), Some(length), "{coding:?}");
+            assert_eq!(whole.written(), length, "{coding:?}");
+            assert!(body(whole).await == *expected, "{coding:?} is another body");
+            for (first, last) in [
+                (0, 0),
+                (3, MAX_PART_LENGTH + 3),
+                (length - 1, length - 1),
+                (length - 2, length + 9),
+                (length, length + 9),
+            ] {
+                let reader = object.of_form(coding).unwrap();
+                let got = body(reader.of_part(Part { first, last })).await;
+                let end = (last + 1).min(length) as usize;
+                let part = &expected[first as usize..end];
+                assert!(got == part, "{first}-{last} of {coding:?}");
+            }
+        }
+        // Without being asked for a form it gives the first.
+        assert_eq!(object.body_length(), Some(identity.len() as u64));
+        assert_eq!(object.written(), identity.len() as u64);
+        assert!(body(object.source().reader()).await == identity);
+        assert!(body(object).await == identity);
+        assert_eq!(old.forms(), forms[..1]);
+        assert!(body(old).await == identity, "the old file changed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forms_without_a_byte_are_read_to_their_end() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        for (path, identity, brotli) in [
+            ("/first", &b""[..], &b"brotli"[..]),
+            ("/last", b"body", b""),
+            ("/both", b"", b""),
+        ] {
+            put(&store, &key(path), head(), &[identity]).await;
+            add_brotli(&store, &key(path), brotli).await;
+            for (coding, expected) in [(Coding::Identity, identity), (Coding::Brotli, brotli)] {
+                let reader = form_of(&store, &key(path), coding).await;
+                assert_eq!(body(reader).await, expected, "{coding:?} of {path}");
+            }
+        }
+    }
+
+    /// What happens to the object for `/` while a form is added to it.
+    #[derive(Clone, Copy, Debug)]
+    enum Event {
+        Response,
+        NotModified,
+        Purge,
+        Eviction,
+        Loss,
+    }
+
+    /// The head that a 304 gives an object.
+    fn refreshed_head() -> Head {
+        Head {
+            times: times(*NOW),
+            headers: HeaderMap::from_iter([(header::ETAG, HeaderValue::from_static("\"b\""))]),
+            ..head()
+        }
+    }
+
+    impl Event {
+        async fn happen(self, store: &Store) {
+            let key = key("/");
+            match self {
+                Self::Response => put(store, &key, head(), &[b"new"]).await,
+                Self::NotModified => {
+                    let old = store.read(&key).await.unwrap().unwrap();
+                    write_again(store, &key, refreshed_head(), old.of_every_form()).await;
+                }
+                Self::Purge => store.remove(&key).await.unwrap(),
+                Self::Eviction => {
+                    let _names = store.files.names.lock().await;
+                    take(&store.files, "/");
+                }
+                Self::Loss => {
+                    fs::remove_file(path(store, &key)).unwrap();
+                    assert!(store.read(&key).await.unwrap().is_none());
+                }
+            }
+        }
+    }
+
+    /// Has each of `events` happen just before the next form goes to its object,
+    /// and says how many are left.
+    fn before_additions(store: &Store, events: &[Event]) -> Arc<Mutex<Vec<Event>>> {
+        let left = Arc::new(Mutex::new(events.to_vec()));
+        let events = left.clone();
+        // The store has the work, which is not to keep it open.
+        let (files, closer) = (Arc::downgrade(&store.files), Arc::downgrade(&store._closer));
+        let runtime = Handle::current();
+        let work = move || {
+            let mut events = events.lock().unwrap();
+            if !events.is_empty() {
+                let store = Store {
+                    files: files.upgrade().unwrap(),
+                    _closer: closer.upgrade().unwrap(),
+                };
+                runtime.block_on(events.remove(0).happen(&store));
+            }
+        };
+        *store.files.before_addition.lock().unwrap() = Some(Box::new(work));
+        left
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_form_of_a_body_that_is_replaced_or_gone_is_refused() {
+        use Event::*;
+        for (before, during) in [
+            (vec![Response], vec![]),
+            (vec![Purge], vec![]),
+            (vec![Eviction], vec![]),
+            (vec![Loss], vec![]),
+            (vec![Purge, Response], vec![]),
+            (vec![Response, NotModified], vec![]),
+            (vec![], vec![Response]),
+            (vec![], vec![Purge]),
+            (vec![], vec![Eviction]),
+            (vec![], vec![Loss]),
+            (vec![NotModified], vec![NotModified, Response]),
+            (vec![], vec![NotModified, NotModified, Purge]),
+            (vec![], vec![NotModified, NotModified, Response]),
+        ] {
+            let name = format!("{before:?} before and {during:?} during the tries");
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            put(&store, &key("/"), head(), &[b"old"]).await;
+            let number = body_number(&store, &key("/")).await;
+            let form = brotli_form(&store, b"late").await;
+            for event in &before {
+                event.happen(&store).await;
+            }
+            let left = before_additions(&store, &during);
+            let added = store
+                .add_form(&key("/"), number, form, *NOW, |_| true)
+                .await;
+            assert_eq!(added.unwrap(), Addition::OtherBody, "{name}");
+            assert!(left.lock().unwrap().is_empty(), "{name}");
+            assert_eq!(files_in(&store.files.tmp), BTreeSet::new(), "{name}");
+            let is_new = matches!(
+                before.iter().chain(&during).last(),
+                Some(Response | NotModified)
+            );
+            let expected = is_new.then_some(&b"new"[..]);
+            let object = store.read(&key("/")).await.unwrap();
+            let forms = object.as_ref().map(Reader::forms);
+            assert_eq!(
+                forms,
+                is_new.then(|| vec![self::form(Coding::Identity, 3)]),
+                "{name}"
+            );
+            let stored = stored(&store, &key("/")).await;
+            assert_eq!(stored.as_deref(), expected, "{name}");
+            let size = if is_new {
+                file_length(&store, &key("/"))
+            } else {
+                0
+            };
+            assert_eq!(store.files.index.size(), size, "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_form_goes_to_the_object_that_a_304_has_refreshed() {
+        use Event::NotModified;
+        for (before, during) in [(1, 0), (2, 0), (0, 1), (0, 2), (1, 2)] {
+            let name = format!("{before} before and {during} during the tries");
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            put(&store, &key("/"), head(), &[b"body"]).await;
+            let number = body_number(&store, &key("/")).await;
+            let form = brotli_form(&store, b"brotli").await;
+            for _ in 0..before {
+                NotModified.happen(&store).await;
+            }
+            let left = before_additions(&store, &vec![NotModified; during]);
+            let added = store
+                .add_form(&key("/"), number, form, *NOW, |_| true)
+                .await;
+            assert_eq!(added.unwrap(), Addition::Added, "{name}");
+            assert!(left.lock().unwrap().is_empty(), "{name}");
+            assert_eq!(files_in(&store.files.tmp), BTreeSet::new(), "{name}");
+            let object = store.read(&key("/")).await.unwrap().unwrap();
+            assert_eq!(*object.head(), refreshed_head(), "{name}");
+            assert_eq!(object.body_number(), Some(number), "{name}");
+            let brotli = object.of_form(Coding::Brotli).unwrap();
+            assert_eq!(body(brotli).await, b"brotli", "{name}");
+            assert_eq!(body(object).await, b"body", "{name}");
+            let entry = index_entry(&store, &key("/"));
+            assert_eq!(entry.state, state(refreshed_head().times), "{name}");
+            assert_eq!(entry.size, file_length(&store, &key("/")), "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_form_is_given_up_when_the_object_is_refreshed_during_three_tries() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"body"]).await;
+        let number = body_number(&store, &key("/")).await;
+        let form = brotli_form(&store, b"brotli").await;
+        let left = before_additions(&store, &[Event::NotModified; 4]);
+        let added = store
+            .add_form(&key("/"), number, form, *NOW, |_| true)
+            .await;
+        assert_eq!(added.unwrap(), Addition::Refreshed);
+        assert_eq!(left.lock().unwrap().len(), 1, "it was tried three times");
+        assert_eq!(files_in(&store.files.tmp), BTreeSet::new());
+        let object = store.read(&key("/")).await.unwrap().unwrap();
+        assert_eq!(*object.head(), refreshed_head());
+        assert_eq!(object.forms(), [self::form(Coding::Identity, 4)]);
+        assert_eq!(body(object).await, b"body");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_form_that_the_head_does_not_want_any_more_is_refused() {
+        for (before, during) in [(1, 0), (0, 1)] {
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            put(&store, &key("/"), head(), &[b"body"]).await;
+            let number = body_number(&store, &key("/")).await;
+            let form = brotli_form(&store, b"brotli").await;
+            for _ in 0..before {
+                Event::NotModified.happen(&store).await;
+            }
+            before_additions(&store, &vec![Event::NotModified; during]);
+            let is_wanted = |new: &Head| *new == head();
+            let added = store
+                .add_form(&key("/"), number, form, *NOW, is_wanted)
+                .await;
+            assert_eq!(added.unwrap(), Addition::NotWanted);
+            assert_eq!(files_in(&store.files.tmp), BTreeSet::new());
+            let object = store.read(&key("/")).await.unwrap().unwrap();
+            assert_eq!(*object.head(), refreshed_head());
+            assert_eq!(object.forms(), [self::form(Coding::Identity, 4)]);
+            let size = file_length(&store, &key("/"));
+            assert_eq!(index_entry(&store, &key("/")).size, size);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_number_of_a_body_is_kept_by_its_copies_alone() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"body"]).await;
+        let first = body_number(&store, &key("/")).await;
+        add_brotli(&store, &key("/"), b"brotli").await;
+        assert_eq!(body_number(&store, &key("/")).await, first);
+        let old = store.read(&key("/")).await.unwrap().unwrap();
+        write_again(&store, &key("/"), head(), old.of_every_form()).await;
+        assert_eq!(body_number(&store, &key("/")).await, first);
+        write_again(&store, &key("/"), head(), old).await;
+        assert_eq!(body_number(&store, &key("/")).await, first);
+
+        let mut old = store.read(&key("/")).await.unwrap().unwrap();
+        let writer = store.write(&key("/"), head()).await.unwrap();
+        let written = writer.source().reader();
+        writer.end(*NOW, || 0).await.unwrap();
+        assert_eq!(written.body_number(), None);
+        let second = body_number(&store, &key("/")).await;
+        assert_ne!(second, first);
+        // A reader may say the number of the body before, when that is replaced
+        // just as it is read. A copy does not bring that number back.
+        old.source.version = old.source.version.map(|version| Version {
+            file: version.file,
+            body: first,
+        });
+        write_again(&store, &key("/"), head(), old).await;
+        let third = body_number(&store, &key("/")).await;
+        assert!(![first, second].contains(&third));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_form_that_an_object_may_not_have_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/one"), head(), &[b"body"]).await;
+        put(&store, &key("/two"), head(), &[b"body"]).await;
+        add_brotli(&store, &key("/two"), b"brotli").await;
+        let before = tree(dir.path());
+        for (path, coding) in [
+            ("/one", Coding::Identity),
+            ("/one", Coding::Gzip),
+            ("/two", Coding::Identity),
+            ("/two", Coding::Gzip),
+            ("/two", Coding::Brotli),
+        ] {
+            let number = body_number(&store, &key(path)).await;
+            let form = store.write_form(coding).await.unwrap();
+            let added = store
+                .add_form(&key(path), number, form, *NOW, |_| true)
+                .await;
+            let Err(error) = added else {
+                panic!("{path} gets a form in {coding:?}");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        let brotli = form_of(&store, &key("/two"), Coding::Brotli).await;
+        let Err(error) = store.write_again(&key("/two"), head(), &brotli).await else {
+            panic!("an object without the identity form is written");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(tree(dir.path()) == before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_form_that_is_given_up_or_misses_a_part_leaves_the_store_as_it_was() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"body"]).await;
+        let number = body_number(&store, &key("/")).await;
+        let before = tree(dir.path());
+
+        let form = brotli_form(&store, b"brotli").await;
+        assert_eq!(files_in(&store.files.tmp).len(), 1);
+        drop(form);
+        spin_until(|| files_in(&store.files.tmp).is_empty());
+
+        let mut cut = brotli_form(&store, b"brotli").await;
+        drop(cut.write("lost".into()));
+        assert!(cut.write("more".into()).await.is_err());
+        let mut full = brotli_form(&store, b"brotli").await;
+        let device = File::options().write(true).open("/dev/full").unwrap();
+        full.file = OpenFile::new(device);
+        let error = full.write("more".into()).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        for form in [cut, full] {
+            let added = store
+                .add_form(&key("/"), number, form, *NOW, |_| true)
+                .await;
+            assert!(added.is_err());
+        }
+        assert!(tree(dir.path()) == before);
+        assert_eq!(body_number(&store, &key("/")).await, number);
+    }
+
+    #[test]
+    fn a_form_whose_addition_was_not_waited_for_leaves_no_file() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        runtime_with_one_thread().block_on(async {
+            put(&store, &key("/"), head(), &[b"body"]).await;
+            let number = body_number(&store, &key("/")).await;
+            let before = tree(dir.path());
+            let form = brotli_form(&store, b"brotli").await;
+            cut_short(store.add_form(&key("/"), number, form, *NOW, |_| true)).await;
+            for _ in 0..2 {
+                spawn_blocking(|| ()).await.unwrap();
+            }
+            assert!(tree(dir.path()) == before);
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_form_is_added_in_a_store_that_is_closed() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"body"]).await;
+        let number = body_number(&store, &key("/")).await;
+        let before = tree(dir.path());
+        let form = brotli_form(&store, b"brotli").await;
+        store.close().await;
+        let added = store
+            .add_form(&key("/"), number, form, *NOW, |_| true)
+            .await;
+        let error = added.unwrap_err();
+        assert_eq!(error.to_string(), "the store is closed");
+        let written = store.write_form(Coding::Brotli).await;
+        assert!(written.is_err());
+        assert!(tree(dir.path()) == before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_form_that_passes_the_size_makes_room() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), 10 * small_size(), *NOW, |_| None).unwrap();
+        for (i, name) in SMALL[..10].iter().enumerate() {
+            put_small(&store, name, head(), after(i)).await;
+        }
+        add_brotli(&store, &key("/9"), b"b").await;
+        store.close().await;
+        let is_there = |name: &&str| store.state(&key(name)).is_some();
+        let left: Vec<_> = SMALL.into_iter().filter(is_there).collect();
+        assert_eq!(left, SMALL[2..10]);
+        assert_eq!(store.files.index.size(), 8 * small_size() + 1);
+    }
+
+    /// Writes an object with this key and what `bodies` reads.
+    async fn write_again(store: &Store, key: &Key, head: Head, mut bodies: Reader) {
+        let mut writer = store.write_again(key, head, &bodies).await.unwrap();
+        while writer.copy(&mut bodies).await.unwrap() {}
+        writer.end(*NOW, || 0).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_that_is_written_again_has_every_form() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        // The second part that is copied has the end of one form and the
+        // beginning of the other.
+        let identity = bytes(MAX_COPY_LENGTH + 5, 0);
+        let brotli = bytes(MAX_COPY_LENGTH + 7, 100);
+        put(&store, &key("/"), head(), &[&identity]).await;
+        add_brotli(&store, &key("/"), &brotli).await;
+        let forms = [
+            form(Coding::Identity, identity.len() as u64),
+            form(Coding::Brotli, brotli.len() as u64),
+        ];
+
+        let new_head = Head {
+            times: times(*NOW),
+            headers: HeaderMap::new(),
+            ..head()
+        };
+        let old = store.read(&key("/")).await.unwrap().unwrap();
+        let mut bodies = old.of_every_form();
+        let key = key("/");
+        let written = store.write_again(&key, new_head.clone(), &bodies).await;
+        let mut writer = written.unwrap();
+        let meta_length = encode_meta(&key, &new_head).len();
+        let header = fs::read(&writer.file.tmp_path).unwrap()[..HEADER_LENGTH].to_vec();
+        assert_eq!(header, encode_header(meta_length, &forms));
+
+        let first = writer.source().reader();
+        assert_eq!(first.forms(), forms);
+        let mut second = first.of_form(Coding::Brotli).unwrap();
+        let mut first = first;
+        assert_waits(&mut first).await;
+        assert_waits(&mut second).await;
+        let (mut first_body, mut second_body) = (Vec::new(), Vec::new());
+
+        assert!(writer.copy(&mut bodies).await.unwrap());
+        while first_body.len() < MAX_COPY_LENGTH as usize {
+            first_body.extend(part(&mut first).await.unwrap());
+        }
+        assert_waits(&mut first).await;
+        assert_waits(&mut second).await;
+        assert_eq!((first.written(), second.written()), (MAX_COPY_LENGTH, 0));
+        assert_eq!((first.body_length(), second.body_length()), (None, None));
+
+        assert!(writer.copy(&mut bodies).await.unwrap());
+        first_body.extend(rest(&mut first).await.0);
+        assert!(first_body == identity, "the first form is another body");
+        assert_eq!(first.body_length(), Some(identity.len() as u64));
+        let beginning = MAX_COPY_LENGTH as usize - 5;
+        while second_body.len() < beginning {
+            second_body.extend(part(&mut second).await.unwrap());
+        }
+        assert_eq!(second_body.len(), beginning);
+        assert_waits(&mut second).await;
+        assert_eq!(second.written(), beginning as u64);
+        assert_eq!(second.body_length(), None);
+
+        assert!(writer.copy(&mut bodies).await.unwrap());
+        assert!(!writer.copy(&mut bodies).await.unwrap());
+        writer.end(*NOW, || 0).await.unwrap();
+        let (last, end) = rest(&mut second).await;
+        end.unwrap();
+        second_body.extend(last);
+        assert!(second_body == brotli, "the second form is another body");
+        assert_eq!(second.body_length(), Some(brotli.len() as u64));
+
+        let new = store.read(&key).await.unwrap().unwrap();
+        assert_eq!(*new.head(), new_head);
+        assert_eq!(new.forms(), forms);
+        assert!(body(new.of_form(Coding::Brotli).unwrap()).await == brotli);
+        assert!(body(new).await == identity);
+        let size = file_length(&store, &key);
+        assert_eq!(index_entry(&store, &key).size, size);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_is_written_again_with_its_first_form_alone() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"body"]).await;
+        let one = fs::read(path(&store, &key("/"))).unwrap();
+        add_brotli(&store, &key("/"), b"brotli").await;
+        let old = store.read(&key("/")).await.unwrap().unwrap();
+        assert_eq!(old.forms().len(), 2);
+        write_again(&store, &key("/"), head(), old).await;
+        assert!(fs::read(path(&store, &key("/"))).unwrap() == one);
+        assert_eq!(index_entry(&store, &key("/")).size, one.len() as u64);
+        let object = store.read(&key("/")).await.unwrap().unwrap();
+        assert_eq!(object.forms(), [form(Coding::Identity, 4)]);
+        assert!(object.of_form(Coding::Brotli).is_none());
+        assert_eq!(body(object).await, b"body");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_does_not_end_before_every_form_is_copied() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"body"]).await;
+        add_brotli(&store, &key("/"), b"brotli").await;
+        let before = tree(&store.files.objects);
+        let old = store.read(&key("/")).await.unwrap().unwrap();
+        for is_stored in [true, false] {
+            for more in [None, Some("one byte more than that")] {
+                let bodies = old.of_every_form();
+                let written = store.write_again(&key("/"), head(), &bodies).await;
+                let mut writer = written.unwrap();
+                let mut first = old.source().reader();
+                assert!(writer.copy(&mut first).await.unwrap());
+                // The first form is at its end, and nothing of the next is there.
+                let copied = body(writer.source().reader()).await;
+                assert_eq!(copied, b"body");
+                if let Some(more) = more {
+                    writer.write(more.into()).await.unwrap();
+                }
+                let mut brotli = writer.source().reader().of_form(Coding::Brotli).unwrap();
+                let ended = if is_stored {
+                    writer.end(*NOW, || 0).await
+                } else {
+                    writer.end_without_storing()
+                };
+                assert!(ended.is_err(), "stored: {is_stored}, with {more:?}");
+                assert!(rest(&mut brotli).await.1.is_err());
+            }
+        }
+        assert!(tree(&store.files.objects) == before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_finds_an_object_with_its_forms() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"body"]).await;
+        add_brotli(&store, &key("/"), b"brotli").await;
+        let size = file_length(&store, &key("/"));
+        drop(store);
+        let store = open(&dir);
+        assert_eq!(index_entry(&store, &key("/")).size, size);
+        assert_eq!(store.files.index.size(), size);
+        let object = store.read(&key("/")).await.unwrap().unwrap();
+        let forms = [form(Coding::Identity, 4), form(Coding::Brotli, 6)];
+        assert_eq!(object.forms(), forms);
+        let brotli = object.of_form(Coding::Brotli).unwrap();
+        assert_eq!(body(brotli).await, b"brotli");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_length_of_a_form_is_known_when_its_body_has_ended() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let mut writer = store.write(&key("/"), head()).await.unwrap();
+        let reader = writer.source().reader();
+        writer.write("body".into()).await.unwrap();
+        let unknown = Form {
+            coding: Coding::Identity,
+            length: None,
+        };
+        assert_eq!(reader.forms(), [unknown]);
+        writer.end(*NOW, || 0).await.unwrap();
+        assert_eq!(reader.forms(), [form(Coding::Identity, 4)]);
     }
 
     #[test]
@@ -2159,6 +3405,20 @@ mod tests {
         assert_eq!(stored(&store, &key("/")).await, None);
         assert_eq!(store.state(&key("/")), None);
         assert_eq!(store.files.index.size(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_directory_in_the_place_of_a_file_cannot_be_read() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"body"]).await;
+        let path = path(&store, &key("/"));
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let Err(error) = store.read(&key("/")).await else {
+            panic!("a directory is taken for a file");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2458,7 +3718,8 @@ mod tests {
     /// The file of an object with the body `body`.
     fn file(key: &Key, head: &Head) -> Vec<u8> {
         let meta = encode_meta(key, head);
-        [&encode_header(meta.len(), 4), &meta[..], b"body"].concat()
+        let header = encode_header(meta.len(), &[form(Coding::Identity, 4)]);
+        [&header, &meta[..], b"body"].concat()
     }
 
     fn keep(keep: SystemTime) -> Head {
@@ -2476,26 +3737,80 @@ mod tests {
         }
         type Damage<'a> = &'a dyn Fn(&mut Vec<u8>);
         let key_at = HEADER_LENGTH + 4;
-        let status_at = key_at + "www.example.com/00".len() + 5 * 16;
-        let damages: [(&str, Damage); 17] = [
+        let variant_at = key_at + "www.example.com/00".len();
+        let status_at = variant_at + 2 + 5 * 16;
+        /// Puts this into the header from the number of forms on, and `more` at
+        /// the end.
+        fn forms(places: &[(u8, u64)], more: &[u8]) -> impl Fn(&mut Vec<u8>) {
+            let mut bytes = vec![places.len() as u8];
+            for (coding, length) in places {
+                bytes.push(*coding);
+                bytes.extend(length.to_le_bytes());
+            }
+            let more = more.to_vec();
+            move |file| {
+                file[16..16 + bytes.len()].copy_from_slice(&bytes);
+                file.extend(&more);
+            }
+        }
+        // The last does not fit into the header, which has room for four.
+        let five = |file: &mut Vec<u8>| {
+            forms(&[(0, 4), (2, 0), (2, 0), (2, 0)], b"")(file);
+            file[16] = 5;
+        };
+        let damages: [(&str, Damage); 36] = [
             ("empty", &|file| file.clear()),
-            ("cut short in its header", &|file| file.truncate(23)),
-            ("cut short after its header", &|file| file.truncate(24)),
-            ("cut short in its meta", &|file| file.truncate(60)),
+            ("cut short in its header", &|file| file.truncate(55)),
+            ("cut short after its header", &|file| file.truncate(56)),
+            ("cut short in its meta", &|file| file.truncate(92)),
             ("cut short in its body", &|file| {
                 file.pop();
             }),
             ("longer than it says", &|file| file.push(0)),
             ("another magic number", &edit(0, *b"F")),
-            ("an older version", &edit(8, 0_u32.to_le_bytes())),
-            ("a newer version", &edit(8, 2_u32.to_le_bytes())),
+            ("an older version", &edit(8, 1_u32.to_le_bytes())),
+            ("a newer version", &edit(8, 3_u32.to_le_bytes())),
             ("a huge meta", &edit(12, u32::MAX.to_le_bytes())),
-            ("a body that has not ended", &edit(16, [0xff; 8])),
+            ("a body that has not ended", &edit(18, [0xff; 8])),
             (
                 "a body that overflows",
-                &edit(16, (u64::MAX - 9).to_le_bytes()),
+                &edit(18, (u64::MAX - 9).to_le_bytes()),
             ),
-            ("a key that is too long", &edit(24, u32::MAX.to_le_bytes())),
+            ("no form", &edit(16, [0])),
+            ("no form, and no place for one", &|file| {
+                file[16..53].fill(0);
+                file.truncate(file.len() - 4);
+            }),
+            ("five forms", &five),
+            ("255 forms", &edit(16, [255])),
+            (
+                "a coding that is not known",
+                &forms(&[(0, 4), (3, 1)], b"x"),
+            ),
+            ("a first coding that is not known", &edit(17, [3])),
+            ("the identity form twice", &forms(&[(0, 4), (0, 1)], b"x")),
+            (
+                "the Brotli form twice",
+                &forms(&[(0, 4), (2, 1), (2, 1)], b"xx"),
+            ),
+            ("a coding beyond the forms", &edit(26, [2])),
+            ("a length beyond the forms", &edit(45, [1])),
+            ("the Brotli form alone", &edit(17, [2])),
+            ("the Brotli form first", &forms(&[(2, 4), (0, 1)], b"x")),
+            ("a gzip form", &forms(&[(0, 4), (1, 1)], b"x")),
+            ("a gzip form first", &forms(&[(1, 4), (2, 1)], b"x")),
+            (
+                "a second form that is cut short",
+                &forms(&[(0, 4), (2, 2)], b"x"),
+            ),
+            (
+                "forms that overflow together",
+                &forms(&[(0, u64::MAX - 60), (2, 66)], b"x"),
+            ),
+            ("a first byte that is not used", &edit(53, [1])),
+            ("a last byte that is not used", &edit(55, [1])),
+            ("a variant", &edit(variant_at, [1, 0])),
+            ("a key that is too long", &edit(56, u32::MAX.to_le_bytes())),
             ("another key", &edit(key_at, *b"x")),
             ("no status", &edit(status_at, [0, 0])),
             ("a header without a name", &edit(status_at + 2, [0; 4])),
@@ -2515,10 +3830,13 @@ mod tests {
         put_file(&key("/whole"), file(&key("/whole"), &head()));
         let soon = *NOW + Duration::from_nanos(1);
         put_file(&key("/kept"), file(&key("/kept"), &keep(soon)));
+        let mut two = file(&key("/two"), &head());
+        forms(&[(0, 4), (2, 1)], b"x")(&mut two);
+        put_file(&key("/two"), two.clone());
         let elsewhere = dir.path().join("elsewhere");
         fs::write(&elsewhere, file(&key("/link"), &head())).unwrap();
         let whole = files_in(dir.path());
-        assert_eq!(whole.len(), 3);
+        assert_eq!(whole.len(), 4);
         let mut damaged = Vec::new();
         for (number, (name, damage)) in damages.iter().enumerate() {
             let key = key(&format!("/{number:02}"));
@@ -2534,6 +3852,19 @@ mod tests {
             )]),
             ..head()
         };
+        // Its header is as version 1 had it, and its meta too.
+        let mut meta = encode_meta(&key("/version/1"), &head());
+        let variant_at = 4 + "www.example.com/version/1".len();
+        meta.drain(variant_at..variant_at + 2);
+        let version_1 = [
+            b"forebay\0\x01\0\0\0",
+            &(meta.len() as u32).to_le_bytes()[..],
+            &4_u64.to_le_bytes(),
+            &meta,
+            b"body",
+        ];
+        put_file(&key("/version/1"), version_1.concat());
+        damaged.push(("a file of version 1", key("/version/1")));
         for (name, head) in [
             ("past its keep time", keep(*NOW)),
             ("a meta above 1 MiB", large),
@@ -2562,7 +3893,7 @@ mod tests {
         assert_eq!(store.state(&key("/kept")), Some(state(keep(soon).times)));
         assert_eq!(
             store.files.index.size(),
-            (object.len() + file(&key("/kept"), &keep(soon)).len()) as u64
+            (object.len() + file(&key("/kept"), &keep(soon)).len() + two.len()) as u64
         );
     }
 

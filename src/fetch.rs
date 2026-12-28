@@ -535,15 +535,15 @@ impl Fetcher {
         }
     }
 
-    /// Stores an object again with new times and with the headers of a 304
-    /// laid over its own, unless the fetch is cut off. Its head says how long
-    /// the body is while that is still copied. When its body cannot be
-    /// read, it is removed. When it cannot be stored for another reason, the
+    /// Stores an object again, in every form that it has, with new times and
+    /// with the headers of a 304 laid over its own, unless the fetch is cut off.
+    /// Its head says how long the body is while that is still copied. When a
+    /// form cannot be read, it is removed. When it cannot be stored for another reason, the
     /// store stays as it was.
     async fn refresh(
         &self,
         place: Place,
-        mut object: Reader,
+        object: Reader,
         times: Times,
         headers: &HeaderMap,
         from: Authority,
@@ -559,7 +559,9 @@ impl Fetcher {
             status: object.head().status,
             headers,
         };
-        let mut writer = match self.store.write(&place.key, head).await {
+        let mut bodies = object.of_every_form();
+        let written = self.store.write_again(&place.key, head, &bodies).await;
+        let mut writer = match written {
             Ok(writer) => writer,
             Err(error) => {
                 log_not_stored(&place.key, &error);
@@ -572,7 +574,7 @@ impl Fetcher {
             from,
         });
         loop {
-            match writer.copy(&mut object).await {
+            match writer.copy(&mut bodies).await {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(error) => {
@@ -1276,6 +1278,8 @@ mod tests {
     use tempfile::TempDir;
     use tokio::{runtime, task::spawn_blocking};
 
+    use crate::{policy::Coding, store::Addition};
+
     use super::*;
 
     /// A head that is a 200 with these times and no headers.
@@ -1521,6 +1525,48 @@ mod tests {
             let stored = refresh(is_readable, is_cut).await;
             let expected = expected.map(Bytes::from);
             assert_eq!(stored, expected, "readable: {is_readable}, cut: {is_cut}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_304_keeps_every_form() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = Store::open(dir.path(), u64::MAX, now, |_| None).unwrap();
+        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now));
+        let key = Key::new("www.example.com", "/");
+        put(&store, &key, over_at(now), "body").await;
+        let object = store.read(&key).await.unwrap().unwrap();
+        let body = object.body_number().unwrap();
+        let mut form = store.write_form(Coding::Brotli).await.unwrap();
+        form.write("brotli".into()).await.unwrap();
+        let added = store.add_form(&key, body, form, now, |_| true).await;
+        assert_eq!(added.unwrap(), Addition::Added);
+
+        let object = store.read(&key).await.unwrap().unwrap();
+        let place = running_with(&fetcher, &key, Arc::default(), 0);
+        let (outcome, mut told) = watch::channel(None);
+        let (own, _) = oneshot::channel();
+        let waiters = Waiters { outcome, own };
+        let times = over_at(now + Duration::from_secs(1));
+        let from = Authority::from_static("192.0.2.10:8080");
+        let headers = HeaderMap::new();
+        let refresh = fetcher.refresh(place, object, times, &headers, from, waiters);
+        refresh.await;
+        let Some(Outcome::Refreshed { object, .. }) = told.borrow_and_update().clone() else {
+            panic!("the object is not refreshed");
+        };
+        let refreshed = store.read(&key).await.unwrap().unwrap();
+        assert_eq!(refreshed.head().times, times);
+        assert_eq!(refreshed.body_number(), Some(body));
+        for object in [object.reader(), refreshed] {
+            let length = &object.head().headers[header::CONTENT_LENGTH];
+            assert_eq!(length, "4", "it is that of the first form");
+            let mut brotli = object.of_form(Coding::Brotli).unwrap();
+            assert_eq!(brotli.part().await.unwrap().unwrap(), "brotli");
+            let mut first = object;
+            assert_eq!(first.part().await.unwrap().unwrap(), "body");
+            assert_eq!(first.part().await.unwrap(), None);
         }
     }
 

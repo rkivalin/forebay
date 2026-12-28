@@ -133,6 +133,15 @@ impl Key {
     }
 }
 
+/// The content coding of a form, which is the body of an object in that coding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Coding {
+    /// The body as it is.
+    Identity,
+    Gzip,
+    Brotli,
+}
+
 /// When an object was born, and until when it may be used in which way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Times {
