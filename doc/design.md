@@ -81,6 +81,7 @@ store     the object files
 index     what is stored, in memory: times, sizes, variants, eviction
 upstream  the addresses of the upstreams, their order, which of them are down
 probe     the probes: when one is sent, and which addresses fail them
+unstored  which requests had a response that was not stored, in memory (§7)
 fetch     requests to the upstream, shared by the requests for an object
 forms     the forms that the origin did not send: the queue and the job (§8)
 handler   one request, from the route to the response
@@ -105,11 +106,12 @@ stored, by which names and values, when it was born and the four times of
 §6. The rest say what an object is at a given time, whether a client's
 conditions match it, which part of it a request asks for and whether a file
 is near enough to that part, which codings a fetch asks for, what a response
-means to it, which objects forebay compresses, which forms an object is to
-have, which form a request gets, and what headers a form has. A setting or a
-script changes a decision and never the code that acts on it. The first such
-settings are the `lifetime` of a route and its two times to serve stale
-(§4), which the decision on a response takes.
+means to it and to what is remembered of those that were not stored, which
+objects forebay compresses, which forms an object is to have, which form a
+request gets, and what headers a form has. A setting or a script changes a
+decision and never the code that acts on it. The first such settings are the
+`lifetime` of a route and its two times to serve stale (§4), which the
+decision on a response takes.
 
 The time comes from a clock that is handed in. A test moves it by a month
 without waiting.
@@ -281,7 +283,9 @@ late_after = "8s"
    | stale otherwise, or absent | what the fetch gives (§7) | one that runs and that the request can join (§7), or a new one |
 
    A HEAD for an absent object is passed and starts no fetch. A request
-   that no form of the object answers does not get the object (below).
+   that no form of the object answers does not get the object (below). A
+   request that finds the object absent is passed where forebay remembers
+   that the response to one like it was not stored (§7).
 
 An object is sent with its stored status and headers, but for `Vary` and
 what the form changes (both below), with an `Age` that is computed and a
@@ -573,8 +577,9 @@ meanwhile, until the head of a response that is stored (below). A request
 that needs a fetch joins one that runs for its own object, by the same names
 and the same values, and starts one only where there is none that it can
 join. So the readers of one variant do not wait for the fetch of another.
-The request then waits for what the fetch gives. A fetch outlives the
-request that started it: a client that goes away stops nothing.
+The request then waits for what the fetch gives, unless it is passed for
+what forebay remembers (below). A fetch outlives the request that started
+it: a client that goes away stops nothing.
 
 So all who wait for the head of a response asked for the same object, and an
 object that a fetch gives without storing a response is for each of them:
@@ -616,7 +621,8 @@ When the head of the response has arrived, the fetch is one of these:
   the fetch was started for, the one variant or the object without names,
   and every other variant of the key stays, whatever the `Vary` of the
   response: that the response to one reader may not be stored, as one with
-  `Set-Cookie`, says nothing about what the others were sent.
+  `Set-Cookie`, says nothing about what the others were sent. What the
+  fetch was for is remembered (below).
 - **Failed.** No response came: the connection did not open, broke or
   timed out. A 500, 502, 503 or 504 is a failure too. The object that was
   there stays in every case. Who waits gets it if its if-error time has
@@ -689,6 +695,68 @@ to the upstream unless the rest has arrived already. It drops no more than
 8 MB: for a part that begins later, the response is dropped and the
 request is passed. A response with a `Content-Encoding` goes whole and as
 it came, as the client counts its bytes in the identity form.
+
+When a fetch ends as not stored, forebay **remembers** what it was for: the
+key and, for the names in the `Vary` of the response as §6 has them, the
+values of the request that started the fetch. Where the `Vary` gives no such
+names, or keeps the response out by itself, they are the names that the
+object of the fetch had. These may be none, and then it is the key alone. For
+60 seconds a request that has the key and those values, and that finds no
+object for itself, is passed at once. So where an application answers every
+user of one URL with a response of their own, nobody waits for the head of
+another's response and then for that of their own.
+
+- A request that finds an object for itself gets what it gets without this,
+  also where the object is stale and may not be served before the origin was
+  asked: the request starts a fetch or joins one, and has the object where that
+  fails or is late. An object that counts as absent for it (§5) is none.
+- A request that finds none joins a fetch that has the head of a response for
+  it, as it reads the file and need not wait.
+- When the 60 seconds are over, the next such request starts a fetch, unless
+  one runs that it would join. That one it does not wait for, and is passed.
+  What is remembered stays until the head of the fetch that it started has
+  come, and the requests that come before that are passed.
+- Where the response of a fetch may be stored, or a 304 refreshes the object,
+  all that is remembered of the values of the request that started it is
+  forgotten, and those who come find the object. Where the response is not
+  stored, that is forgotten too, and what is remembered in its place, by the
+  `Vary` of the new response, holds for 60 seconds anew.
+- A fetch that fails, and a 304 after which the object is removed, do not say
+  whether a response would be stored. What is remembered stays as it was, and
+  neither has anything remembered that was not.
+- When a request that is passed for this gets a 200 that a fetch could have
+  stored, what it was passed for is forgotten, and the next request starts a
+  fetch. That is for an origin that names no `Vary` on what may not be
+  stored: the page of a reader who is signed in would otherwise keep that of
+  the readers without a cookie from being stored. Such an origin still pays for
+  it: the very next request for the key has to be one whose response can be
+  stored, as any other has the key alone remembered again, so the fewer such
+  readers there are, the longer the page stays unstored. A reader who sends a
+  validator and gets a 304 forgets nothing. An origin that names the `Vary` on
+  both kinds of response has none of this.
+- A response is not remembered whose head may be stored and of which nothing
+  is in the store all the same: its body grew too large (below), or the store
+  did not take it.
+
+It goes by the values and not by the key alone for a page with `Vary: Cookie`
+that is stored for the reader without a cookie and not for one who is signed
+in. By the key alone the response to the one who is signed in would have all
+readers passed once the stored variant is gone, and those without a cookie
+would never bring it back. So only the next requests of that one reader are
+passed.
+
+A key may have several lists of names here, one for each `Vary` that its
+responses had. A request is compared by each of them, and where it has the
+values of more than one, the time counts from the last.
+
+This is in memory, and a restart begins with none. A purge of the key forgets
+all that is remembered of it (§9), and a configuration that is read again
+(§10) changes nothing of it. forebay remembers 10000 of these at most, and
+the oldest goes first. A key has at most 8 lists of names, and the one whose
+last response is the oldest goes with all that is remembered by it. forebay
+keeps a number for the key and one for the values, not the text, so large
+headers take no memory here. There is no setting for the time or for how many
+there are.
 
 A fetch that fails after the body began removes its temporary file, and
 the clients that read it lose their connection: the response that they
@@ -1057,9 +1125,13 @@ The answer is 204 whether there was one or not, 403 for another token or
 none, and 405 without `[purge]`. It is 500 when an object cannot be removed.
 A power failure just after the answer may bring an object back.
 
+What forebay remembers of the responses for the key that were not stored
+(§7) is forgotten.
+
 Every fetch that runs for the key at that moment is cut off from it. It
-stores nothing, and a request that comes later joins none of them. Those who
-wait get what §7 gives them, with nothing stored:
+stores nothing, it has nothing remembered or forgotten, and a request that
+comes later joins none of them. Those who wait get what §7 gives them, with
+nothing stored:
 
 - The file, where the response would have been stored and is for their
   values, or a pass where its form does not answer them (§5). One who has
@@ -1092,8 +1164,10 @@ fetch (§7), a request that no form answers has `fwd=vary-miss` too when it
 gets the response of the fetch that it starts or joins, with `stored` and
 `collapsed` as any request has them. Otherwise a request that gets the
 response of the fetch for a stale object has `fwd=stale`, whether or not a
-form of the object answered it. A response that forebay makes itself, such
-as the 404 without a route, has none.
+form of the object answered it. A request that is passed for what forebay
+remembers of a response that was not stored (§7) has `fwd=bypass` with
+`detail=remembered`, and the log says a pass. A response that forebay makes
+itself, such as the 404 without a route, has none.
 
 forebay logs one line for each request on standard error: the method,
 the host and the path, the status, what the cache did, the coding of the
@@ -1210,6 +1284,9 @@ the next start refuses it.
     next address when no connection opened.
 13. **Probes.** A request of forebay's own to each address of a route, by
     whose answers the route stops asking an address and asks it again.
+14. **What is not stored, remembered.** The requests whose last response was
+    not stored are passed at once, without waiting for one another, until it
+    is asked again whether that still holds.
 
 After the third the prototype is tried in front of a real origin and
 measured against an established cache. The fourth is what that trial asks
@@ -1229,7 +1306,9 @@ header, such as the `Origin` of a page that asks or the language of a reader.
 The twelfth is for an application on several servers, which share the
 requests, and one of which may restart while a user sends a form. The
 thirteenth is for an application whose server takes connections and no
-longer answers them well.
+longer answers them well. The fourteenth is for an application whose
+responses to one URL are each for one reader: without it, each of them waits
+for the response to another first.
 
 ## 13. Later
 
@@ -1279,9 +1358,7 @@ Each says where it would meet the code that the prototype has.
   stored without the whole.
 - **HTTP**: more statuses; several ranges in one request; a `Range` with an
   `If-Match` or an `If-Unmodified-Since` answered from an object that has
-  that very validator; an object made stale by a POST to its URL; memory of
-  a key whose response is not stored, so that its requests do not wait for
-  one another, and of the names in the `Vary` of such a response;
+  that very validator; an object made stale by a POST to its URL;
   `CDN-Cache-Control`; WebSocket; HTTP/2 from the front proxy; the PROXY
   protocol.
 - **Operation**: metrics; a `size` of the cache that changes without a
