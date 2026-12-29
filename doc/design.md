@@ -805,6 +805,8 @@ into a new one with `copy_file_range`, and from the job that adds a form
 (below), which copies the forms that are there so. Removing an object
 unlinks its file. A client that reads a file keeps reading it after it is
 replaced or removed. So nothing locks a file, and no file is half an object.
+A file is made with the mode 0600, as an object file holds what a request
+sent, the values of a variant, and only forebay reads it.
 
 A file under `tmp/` has a writer and any number of readers. The writer
 says how many bytes it has written and when it has finished. A reader

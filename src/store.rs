@@ -8,7 +8,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     mem,
     ops::{Deref, Range},
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -1324,7 +1324,8 @@ impl Files {
         lost
     }
 
-    /// Makes a file under `tmp/`, for one who holds a change.
+    /// Makes a file under `tmp/`, for one who holds a change. Only forebay's own
+    /// user can read it, as it may have the values of a variant.
     fn create_tmp(&self) -> io::Result<(PathBuf, File)> {
         let name = RandomState::new().hash_one(());
         let path = self.tmp.join(format!("{name:016x}"));
@@ -1332,6 +1333,7 @@ impl Files {
             .read(true)
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&path)?;
         Ok((path, file))
     }
@@ -1965,7 +1967,7 @@ mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet},
         future::ready,
-        os::unix::fs::symlink,
+        os::unix::fs::{PermissionsExt, symlink},
         pin::{Pin, pin},
         slice,
         sync::{LazyLock, OnceLock, mpsc},
@@ -2164,6 +2166,30 @@ mod tests {
             dir.path()
                 .join("objects/55/5522cc587b9004cb5b6fc6531f07c881")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_is_only_for_the_user_of_forebay() {
+        /// Checks the permission bits of the files under `dir`, which are so many.
+        #[track_caller]
+        fn check(dir: &Path, count: usize) {
+            let files = files_in(dir);
+            assert_eq!(files.len(), count, "{files:?}");
+            for file in files {
+                let mode = fs::metadata(dir.join(&file)).unwrap().permissions().mode();
+                assert_eq!(mode & 0o7777, 0o600, "{file} has the mode {mode:o}");
+            }
+        }
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let id = by_cookie("/", "session=secret");
+        let writer = store.write(&id, head(), Coding::Identity).await.unwrap();
+        check(&store.files.tmp, 1);
+        let form = store.write_form(Coding::Brotli).await.unwrap();
+        check(&store.files.tmp, 2);
+        writer.end(*NOW, || 0).await.unwrap();
+        check(&store.files.objects, 1);
+        drop(form);
     }
 
     #[tokio::test(start_paused = true)]
