@@ -11,7 +11,7 @@ use crate::{
     addresses::{failure, send},
     cache_status,
     client::status_and_text,
-    fresh, get,
+    fresh, get, no_upstream,
     origin::{Exchange, Origin},
     passed, start, whole,
 };
@@ -95,7 +95,7 @@ async fn each_address_that_a_fetch_asks_gets_its_own_host() {
     check_text(response.await.unwrap(), "second").await;
 }
 
-/// A POST with a body, which goes to one address only.
+/// A POST with a body.
 fn post(text: &'static str) -> Request<Body> {
     let mut request = get("/");
     *request.method_mut() = Method::POST;
@@ -121,6 +121,15 @@ async fn an_address_that_a_pass_asks_gets_its_own_host() {
     let exchange = request_with(&mut first, &first_host).await;
     exchange.answer(failure(503, "first"));
     let exchange = request_with(&mut second, &second_host).await;
+    exchange.answer(fresh("second"));
+    check_text(response.await.unwrap(), "second").await;
+
+    let (_socket, refused) = no_upstream();
+    let upstream = [refused.to_string(), second_host.clone()];
+    forebay.reload(&format!("route = [{{ upstream = {upstream:?}{OWN} }}]"));
+    let response = send(&forebay, post("some text"));
+    let mut exchange = request_with(&mut second, &second_host).await;
+    assert_eq!(exchange.rest().await, "some text");
     exchange.answer(fresh("second"));
     check_text(response.await.unwrap(), "second").await;
 }

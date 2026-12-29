@@ -131,6 +131,14 @@ pub enum NoResponse {
     UnknownCoding,
 }
 
+impl NoResponse {
+    /// Whether no connection was open, so that nothing of the request was
+    /// written.
+    fn is_before_the_request(self) -> bool {
+        matches!(self, Self::NotOpened | Self::NotOpenedInTime)
+    }
+}
+
 /// What an upstream gave.
 pub struct Answer {
     /// It is without the headers of the connection, and has the time when it
@@ -774,7 +782,7 @@ impl Fetcher {
             let answer = self.send_to_one(&request, to, listed, revalidated).await;
             let goes_on = match &answer {
                 Ok(answer) => policy::is_unavailable(answer.response.status()),
-                Err(why) => matches!(why, NoResponse::NotOpened | NoResponse::NotOpenedInTime),
+                Err(why) => why.is_before_the_request(),
             };
             if answer.is_ok() || given.is_err() {
                 given = answer;
@@ -797,13 +805,12 @@ impl Fetcher {
         revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
         let client = self.client_for(request.method());
-        let first = request.clone().map(|()| None);
-        match self.send_with(client, first, to, listed, revalidated).await {
-            Err(NoResponse::Broken) => {
-                let second = request.clone().map(|()| None);
-                self.send_with(&self.unpooled, second, to, listed, revalidated)
-                    .await
-            }
+        let send = async |client| {
+            self.send_with(client, request, &mut None, to, listed, revalidated)
+                .await
+        };
+        match send(client).await {
+            Err(NoResponse::Broken) => send(&self.unpooled).await,
             result => result,
         }
     }
@@ -812,8 +819,8 @@ impl Fetcher {
     /// one, and without the headers of the connection. A GET or a HEAD without
     /// a body is sent once more, on a new connection, when the first one breaks
     /// before the head of a response has arrived, and goes on to the next
-    /// address as a fetch does. Any other request goes to the first
-    /// address that is up and to no other.
+    /// address as a fetch does. Any other request goes on, with its body, only
+    /// when the connection to an address does not open.
     pub async fn send(
         &self,
         request: Request<Incoming>,
@@ -822,18 +829,31 @@ impl Fetcher {
         if policy::is_repeatable(request.method(), request.headers()) {
             return self.send_repeatable(request.map(|_| ()), to, None).await;
         }
-        let listed = to.upstream.up().next().ok_or(NoResponse::NotOpened)?;
+        let (head, body) = request.into_parts();
+        let request = Request::from_parts(head, ());
+        let mut body = Some(body);
         let client = self.client_for(request.method());
-        self.send_with(client, request.map(Some), to, listed, None)
-            .await
+        let mut given = Err(NoResponse::NotOpened);
+        for listed in to.upstream.up() {
+            given = self
+                .send_with(client, &request, &mut body, to, listed, None)
+                .await;
+            let goes_on = matches!(given, Err(why) if why.is_before_the_request());
+            if !goes_on || body.is_none() {
+                break;
+            }
+        }
+        given
     }
 
     /// Sends a request to this address with this client. The address learns of
-    /// a connection that did not open.
+    /// a connection that did not open. `body` is taken, and is there again after
+    /// such a connection, whole.
     async fn send_with(
         &self,
         client: &Client<HttpConnector, RequestBody>,
-        mut request: Request<Option<Incoming>>,
+        request: &Request<()>,
+        body: &mut Option<Incoming>,
         to: &Destination,
         Listed {
             address,
@@ -841,6 +861,7 @@ impl Fetcher {
         }: &Listed,
         revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
+        let mut request = request.clone();
         let host = to.host.as_ref().unwrap_or(own_host).clone();
         request.headers_mut().insert(header::HOST, host);
         *request.uri_mut() = upstream_uri(address.authority(), request.uri());
@@ -858,13 +879,19 @@ impl Fetcher {
         let codings = policy::accepted_codings(request.headers());
         let sent = (self.clock)();
         let (moved, last_move) = watch::channel(Instant::now());
-        let request = request.map(|incoming| RequestBody { incoming, moved });
+        let (untouched, mut given_back) = oneshot::channel();
+        let request = request.map(|()| RequestBody {
+            incoming: body.take(),
+            moved,
+            untouched: Some(untouched),
+        });
         let mut response = pin!(client.request(request));
         let mut response = loop {
             let deadline = *last_move.borrow() + to.head_timeout;
             match timeout_at(deadline, &mut response).await {
                 Ok(Ok(response)) => break response,
                 Ok(Err(error)) if error.is_connect() => {
+                    *body = given_back.try_recv().ok();
                     address.did_not_open(&error);
                     return Err(if is_timeout(&error) {
                         NoResponse::NotOpenedInTime
@@ -1316,10 +1343,21 @@ impl Waiting {
 }
 
 /// The body of a request on its way to the upstream. It tells when it last
-/// moved.
+/// moved. Dropped before anything was read from it, it gives back what came
+/// from the client.
 struct RequestBody {
     incoming: Option<Incoming>,
     moved: watch::Sender<Instant>,
+    /// `None` once something was to be read.
+    untouched: Option<oneshot::Sender<Incoming>>,
+}
+
+impl Drop for RequestBody {
+    fn drop(&mut self) {
+        if let (Some(untouched), Some(incoming)) = (self.untouched.take(), self.incoming.take()) {
+            let _ = untouched.send(incoming);
+        }
+    }
 }
 
 impl HttpBody for RequestBody {
@@ -1330,6 +1368,7 @@ impl HttpBody for RequestBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        self.untouched = None;
         let Some(incoming) = &mut self.incoming else {
             return Poll::Ready(None);
         };
@@ -1502,13 +1541,17 @@ fn remove_connection_headers(headers: &mut HeaderMap) {
 mod tests {
     use std::{
         fs::{self, File},
-        future::ready,
+        future::{pending, ready},
         sync::mpsc,
         time::SystemTime,
     };
 
+    use http_body_util::Empty;
+    use hyper::{server::conn::http1, service::service_fn};
+    use hyper_util::rt::TokioIo;
     use tempfile::TempDir;
     use tokio::{
+        io::{AsyncWriteExt, DuplexStream, duplex},
         runtime,
         task::{self, spawn_blocking},
     };
@@ -1516,6 +1559,48 @@ mod tests {
     use crate::store::Addition;
 
     use super::*;
+
+    /// The body of a request as a server gets it. Dropping the stream closes the
+    /// connection.
+    async fn incoming(text: &str) -> (Incoming, DuplexStream) {
+        let (mut client, server) = duplex(1024);
+        let (sender, mut bodies) = sync::mpsc::unbounded_channel();
+        let service = service_fn(move |request: Request<Incoming>| {
+            sender.send(request.into_body()).unwrap();
+            pending::<io::Result<Response<Empty<Bytes>>>>()
+        });
+        tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(server), service));
+        let length = text.len();
+        let request =
+            format!("POST / HTTP/1.1\r\nhost: a\r\ncontent-length: {length}\r\n\r\n{text}");
+        client.write_all(request.as_bytes()).await.unwrap();
+        (bodies.recv().await.unwrap(), client)
+    }
+
+    #[tokio::test]
+    async fn a_body_comes_back_whole_unless_something_was_read() {
+        let on_its_way = |incoming| {
+            let (untouched, given_back) = oneshot::channel();
+            let body = RequestBody {
+                incoming: Some(incoming),
+                moved: watch::channel(Instant::now()).0,
+                untouched: Some(untouched),
+            };
+            (body, given_back)
+        };
+        let (body, _client) = incoming("some text").await;
+        let (body, mut given_back) = on_its_way(body);
+        assert!(!body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(9));
+        drop(body);
+        let body = given_back.try_recv().expect("nothing was read");
+
+        let (mut body, mut given_back) = on_its_way(body);
+        let read = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(read, "some text");
+        drop(body);
+        assert!(given_back.try_recv().is_err(), "something was read");
+    }
 
     /// The object without names of the key with this path.
     fn id(path: &str) -> ObjectId {

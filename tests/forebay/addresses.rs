@@ -2,14 +2,15 @@
 
 use std::{net::SocketAddr, time::Duration};
 
+use http_body_util::{BodyExt, Full};
 use hyper::{
     Method, Request, Response, StatusCode,
     body::Incoming,
-    header::{CACHE_CONTROL, CONTENT_LENGTH, ETAG, IF_NONE_MATCH},
+    header::{CACHE_CONTROL, CONTENT_LENGTH, ETAG, IF_NONE_MATCH, TRANSFER_ENCODING},
 };
 use tokio::{
-    io::AsyncReadExt,
-    net::{TcpListener, TcpSocket},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpSocket, TcpStream},
     task::{JoinHandle, yield_now},
     time::{Instant, advance, pause, resume, sleep},
 };
@@ -75,7 +76,7 @@ fn repeatable() -> [Request<Body>; 3] {
     [get("/"), passed("/"), head]
 }
 
-/// Requests that go to one address only.
+/// Requests that are sent on only when a connection does not open.
 fn single() -> [Request<Body>; 3] {
     let with_method = |method, text: &'static str| {
         let mut request = get("/");
@@ -92,6 +93,11 @@ fn single() -> [Request<Body>; 3] {
     ]
 }
 
+/// One request of each kind.
+fn every_kind() -> impl Iterator<Item = Request<Body>> {
+    repeatable().into_iter().chain(single())
+}
+
 /// Checks the status of a response and its body, which a HEAD does not get.
 async fn check(response: Response<Incoming>, method: &Method, status: u16, text: &str) {
     let text = if method == Method::HEAD { "" } else { text };
@@ -101,17 +107,98 @@ async fn check(response: Response<Incoming>, method: &Method, status: u16, text:
 
 #[tokio::test]
 async fn a_request_goes_on_when_the_connection_does_not_open() {
-    for request in repeatable() {
+    for request in every_kind() {
         let (_socket, refused) = no_upstream();
         let mut second = Origin::start().await;
         let mut third = Origin::start().await;
         let forebay = start_for_all(&[refused, second.address(), third.address()]).await;
         let method = request.method().clone();
         let response = send(&forebay, request);
-        second.request().await.answer(fresh("second"));
+        let exchange = second.request().await;
+        assert_eq!(exchange.request.method, method);
+        exchange.answer(fresh("second"));
         check(response.await.unwrap(), &method, 200, "second").await;
         third.got_nothing();
     }
+}
+
+#[tokio::test]
+async fn a_body_reaches_the_next_address_whole() {
+    let text: String = (0..200_000).map(|number| format!("{number}\n")).collect();
+    let (socket, refused) = no_upstream();
+    let (_silent, silent) = silent_upstream().await;
+    for (address, has_length) in [
+        (refused, true),
+        (refused, false),
+        (silent, true),
+        (silent, false),
+    ] {
+        let mut second = Origin::start().await;
+        let forebay = start_for_all(&[address, second.address()]).await;
+        let mut request = get("/a");
+        *request.method_mut() = Method::PUT;
+        if has_length {
+            let length = text.len().into();
+            request.headers_mut().insert(CONTENT_LENGTH, length);
+        } else {
+            let chunked = "chunked".parse().unwrap();
+            request.headers_mut().insert(TRANSFER_ENCODING, chunked);
+        }
+        *request.body_mut() = Full::from(text.clone()).boxed();
+        pause();
+        let response = send(&forebay, request);
+        let mut exchange = second.request().await;
+        resume();
+        assert_eq!(exchange.request.method, Method::PUT);
+        assert_eq!(exchange.request.uri, "/a");
+        let length = exchange.request.headers.get(CONTENT_LENGTH);
+        assert_eq!(length.is_some(), has_length);
+        assert!(exchange.rest().await == text, "{address} {has_length}");
+        exchange.answer(fresh("second"));
+        check(response.await.unwrap(), &Method::PUT, 200, "second").await;
+        second.got_nothing();
+    }
+    open(socket).got_nothing();
+}
+
+/// Sends the head of a POST whose client waits for a `100 Continue` before it
+/// sends the 9 bytes of the body.
+async fn send_head_alone(forebay: &Forebay) -> BufReader<TcpStream> {
+    let mut stream = TcpStream::connect(forebay.address()).await.unwrap();
+    let head = "POST / HTTP/1.1\r\nhost: www.example.com\r\ncontent-length: 9\r\n\
+                expect: 100-continue\r\n\r\n";
+    stream.write_all(head.as_bytes()).await.unwrap();
+    BufReader::new(stream)
+}
+
+async fn line(stream: &mut BufReader<TcpStream>) -> String {
+    let mut line = String::new();
+    bounded(stream.read_line(&mut line)).await.unwrap();
+    line
+}
+
+#[tokio::test]
+async fn a_client_is_asked_for_its_body_once_a_connection_is_open() {
+    let (_first, first) = silent_upstream().await;
+    let (_second, second) = silent_upstream().await;
+    let mut third = Origin::start().await;
+    pause();
+    let forebay = start_for_all(&[first, second]).await;
+    let mut client = send_head_alone(&forebay).await;
+    assert_eq!(line(&mut client).await, "HTTP/1.1 504 Gateway Timeout\r\n");
+
+    let forebay = start_for_all(&[first, third.address()]).await;
+    let start = Instant::now();
+    let mut client = send_head_alone(&forebay).await;
+    assert_eq!(line(&mut client).await, "HTTP/1.1 100 Continue\r\n");
+    assert_elapsed(start, 5);
+    resume();
+    assert_eq!(line(&mut client).await, "\r\n");
+    client.write_all(b"some text").await.unwrap();
+    let mut exchange = third.request().await;
+    assert_eq!(exchange.rest().await, "some text");
+    exchange.answer(fresh("third"));
+    assert_eq!(line(&mut client).await, "HTTP/1.1 200 OK\r\n");
 }
 
 #[tokio::test]
@@ -173,7 +260,7 @@ async fn each_address_is_asked_once_in_the_order_of_the_list() {
 #[tokio::test]
 async fn the_connection_of_each_address_has_5_seconds_to_open() {
     pause();
-    for request in repeatable() {
+    for request in every_kind() {
         let (_first, first) = silent_upstream().await;
         let (_second, second) = silent_upstream().await;
         let forebay = start_for_all(&[first, second]).await;
@@ -194,7 +281,7 @@ async fn without_a_response_the_failure_of_the_last_address_counts() {
         ([silent, refused], StatusCode::BAD_GATEWAY),
         ([refused, silent], StatusCode::GATEWAY_TIMEOUT),
     ] {
-        for request in repeatable() {
+        for request in every_kind() {
             let forebay = start_for_all(&addresses).await;
             let mut client = Client::connect(forebay.address()).await;
             let response = bounded(client.send(request)).await;
@@ -347,25 +434,25 @@ async fn no_other_failure_sends_a_request_on() {
 }
 
 #[tokio::test]
-async fn a_pass_that_is_not_repeatable_goes_to_one_address() {
+async fn a_pass_that_is_not_repeatable_goes_no_further_than_a_connection() {
+    let mut first = Origin::start().await;
+    let mut second = Origin::start().await;
+    let forebay = start_for_all(&[first.address(), second.address()]).await;
+    for status in [500, 502, 503, 504] {
+        for request in single() {
+            let method = request.method().clone();
+            let response = send(&forebay, request);
+            first.request().await.answer(failure(status, "first"));
+            check(response.await.unwrap(), &method, status, "first").await;
+        }
+    }
     for request in single() {
-        let mut first = Origin::start().await;
-        let mut second = Origin::start().await;
-        let forebay = start_for_all(&[first.address(), second.address()]).await;
-        let method = request.method().clone();
         let response = send(&forebay, request);
-        first.request().await.answer(failure(503, "first"));
-        check(response.await.unwrap(), &method, 503, "first").await;
-        second.got_nothing();
+        drop(first.request().await);
+        assert_eq!(response.await.unwrap().status(), StatusCode::BAD_GATEWAY);
     }
-    for request in single() {
-        let (_socket, refused) = no_upstream();
-        let mut second = Origin::start().await;
-        let forebay = start_for_all(&[refused, second.address()]).await;
-        let response = send(&forebay, request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        second.got_nothing();
-    }
+    first.got_nothing();
+    second.got_nothing();
 }
 
 /// Has an address whose connections were refused open them.
@@ -389,7 +476,7 @@ pub async fn is_back(address: SocketAddr) {
 
 /// Checks that `origin` gets a request of each kind, and no other does.
 async fn check_goes_to(forebay: &Forebay, origin: &mut Origin, others: &mut [&mut Origin]) {
-    for request in repeatable().into_iter().chain(single()) {
+    for request in every_kind() {
         let method = request.method().clone();
         let response = send(forebay, request);
         // It has no lifetime, so it is not stored.
@@ -407,7 +494,7 @@ async fn check_goes_to(forebay: &Forebay, origin: &mut Origin, others: &mut [&mu
 async fn check_is_answered_at_once(forebay: &Forebay) {
     pause();
     let start = Instant::now();
-    for request in repeatable().into_iter().chain(single()) {
+    for request in every_kind() {
         let method = request.method().clone();
         let response = send(forebay, request).await.unwrap();
         assert_eq!(cache_status(&response), "");
@@ -419,7 +506,7 @@ async fn check_is_answered_at_once(forebay: &Forebay) {
 
 #[tokio::test]
 async fn an_address_is_down_until_a_connection_opens() {
-    for request in repeatable() {
+    for request in every_kind() {
         let (socket, refused) = no_upstream();
         let mut second = Origin::start().await;
         let forebay = start_for_all(&[refused, second.address()]).await;
@@ -434,19 +521,6 @@ async fn an_address_is_down_until_a_connection_opens() {
         check_goes_to(&forebay, &mut second, &mut [&mut first]).await;
         is_back(refused).await;
         check_goes_to(&forebay, &mut first, &mut [&mut second]).await;
-    }
-}
-
-#[tokio::test]
-async fn a_request_that_goes_to_one_address_finds_it_down_for_the_next() {
-    for request in single() {
-        let (socket, refused) = no_upstream();
-        let mut second = Origin::start().await;
-        let forebay = start_for_all(&[refused, second.address()]).await;
-        let response = send(&forebay, request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        let mut first = open(socket);
-        check_goes_to(&forebay, &mut second, &mut [&mut first]).await;
     }
 }
 
@@ -506,18 +580,7 @@ async fn a_connection_that_forebay_cannot_make_takes_no_address_down() {
     let unusable = "[fe80::1]:80".parse().unwrap();
     let mut second = Origin::start().await;
     let forebay = start_for_all(&[unusable, second.address()]).await;
-    for request in repeatable() {
-        let method = request.method().clone();
-        let response = send(&forebay, request);
-        second.request().await.answer(Response::new(whole("here")));
-        check(response.await.unwrap(), &method, 200, "here").await;
-    }
-    // It is still the first that is up.
-    for request in single() {
-        let response = send(&forebay, request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-    }
-    second.got_nothing();
+    check_goes_to(&forebay, &mut second, &mut []).await;
     let lines = log::lines();
     let is_down = |line: &String| line.contains(" is down: ");
     assert!(!lines.iter().any(is_down), "{lines:#?}");
