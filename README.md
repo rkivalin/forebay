@@ -5,7 +5,7 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype and **not ready for use**. It has the twelve milestones of
+It is a prototype and **not ready for use**. It has the thirteen milestones of
 [doc/design.md](doc/design.md):
 
 - It stores the response to a GET where the headers of the origin allow it
@@ -62,6 +62,9 @@ It is a prototype and **not ready for use**. It has the twelve milestones of
 - An upstream may have more than one address, and another answers when the
   first is down. With `upstream_order = "turns"` the addresses share the
   requests, and those of `upstream_backup` are asked only after all others.
+- A route may have a `probe`, a path that forebay asks each address for by
+  itself. An address that does not answer it well gets no requests of the route
+  until it does.
 - A route may have a `lifetime`, for how long a 200 is fresh that does not say
   so itself. With `"0s"` such a response is stale at once. It is stored if it
   has an `ETag` or a `Last-Modified` or may be served stale, and unless it is
@@ -115,6 +118,8 @@ host = "www.example.com"
 upstream = ["192.0.2.10:8080", "192.0.2.20:8080"]
 upstream_order = "turns"
 upstream_backup = "192.0.2.30:8080"
+probe = "/health"
+probe_interval = "5s"
 
 [[route]]
 host = "files.example.com"
@@ -171,7 +176,16 @@ the addresses of `upstream_backup`, one or a list of them, in their order.
 An address is down once it refused a connection, could not be reached or left
 one without an answer for 5 seconds. It gets no requests until forebay can
 connect to it again, which it tries 2 seconds after each connection that
-failed. §7 of the design has the rest.
+failed.
+
+A server may take connections and no longer answer them well. With a `probe`
+forebay sends a GET for that path to every address of the route, every 10
+seconds or as often as `probe_interval` says. After two in a row without a
+status from 200 to 399 within 5 seconds the route stops asking the address, and
+the first good one puts it back. The log says both. When no address is left, a
+request that needs one gets a 502 or a stale object. The probe has the `host` of
+the route as its `Host`, so a route without one needs
+`upstream_host = "address"`. §7 of the design has the rest.
 
 With that in `forebay.toml`, and an origin of yours as the upstream:
 
