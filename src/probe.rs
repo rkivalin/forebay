@@ -299,6 +299,10 @@ impl Drop for Probing {
 
 #[cfg(test)]
 mod tests {
+    use std::future::ready;
+
+    use tokio::{net::TcpSocket, time::sleep};
+
     use crate::{
         config::UpstreamOrder,
         upstream::{RouteAddresses, Upstreams},
@@ -343,6 +347,59 @@ mod tests {
             }
             assert_eq!(probe.is_passed_in(1), passes, "{count} probes");
         }
+    }
+
+    /// Sends one with this lookup. Gives what became of it, and after how long.
+    async fn send_with(
+        look_up: impl Future<Output = io::Result<Vec<SocketAddr>>>,
+    ) -> (Sent, Duration) {
+        let start = Instant::now();
+        let sent = probe_of("origin.example.com:80").send(look_up).await;
+        (sent, start.elapsed())
+    }
+
+    /// Whether a paused time is this one, but for the grain of the timers.
+    fn is_about(elapsed: Duration, seconds: u64) -> bool {
+        let expected = Duration::from_secs(seconds);
+        (expected..expected + Duration::from_millis(10)).contains(&elapsed)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_5_seconds_begin_before_the_lookup_and_the_connection() {
+        let listen = |backlog| {
+            let socket = TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let listener = socket.listen(backlog).unwrap();
+            let address = listener.local_addr().unwrap();
+            (listener, address)
+        };
+        // Its one place is taken, so it leaves every other connection without an
+        // answer.
+        let (_full, silent) = listen(0);
+        let _first = TcpStream::connect(silent).await.unwrap();
+        // It opens connections, and nobody answers on them.
+        let (_open, open) = listen(16);
+        let look_up = async {
+            sleep(Duration::from_secs(1)).await;
+            Ok(vec![silent, open])
+        };
+        // The second address is tried after half the time that a connection has.
+        let (sent, elapsed) = send_with(look_up).await;
+        assert!(matches!(sent, Sent::NotGood(why) if why == "no response came in 5s"));
+        assert!(is_about(elapsed, 5), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_has_5_seconds_and_its_failure_is_no_probe() {
+        let hangs = async {
+            sleep(Duration::from_secs(60)).await;
+            Ok(Vec::new())
+        };
+        let (sent, elapsed) = send_with(hangs).await;
+        assert!(matches!(sent, Sent::Not(why) if why == "its name was not looked up in 5s"));
+        assert!(is_about(elapsed, 5), "{elapsed:?}");
+        let (sent, _) = send_with(ready(Err(io::Error::other("no such name")))).await;
+        assert!(matches!(sent, Sent::Not(why) if why == "cannot look up its name: no such name"));
     }
 
     #[test]
