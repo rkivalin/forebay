@@ -86,6 +86,7 @@ fetch     requests to the upstream, shared by the requests for an object
 forms     the forms that the origin did not send: the queue and the job (§8)
 websocket the bytes between a client and an upstream that speak WebSocket (§7)
 handler   one request, from the route to the response
+metrics   the numbers that forebay keeps of its work, and their text (§10)
 ```
 
 Two rules shape the rest.
@@ -133,6 +134,9 @@ size = "5GB"
 [purge]
 token_file = "/etc/forebay/purge-token"
 
+[metrics]
+listen = "127.0.0.1:6082"
+
 [[route]]
 host = "www.example.com"
 upstream = ["192.0.2.10:8080", "192.0.2.20:8080"]
@@ -169,9 +173,9 @@ late_after = "8s"
   so is one without it where there is none: one place says where forebay
   listens.
 - forebay reads the file at its start, and again when it is told to
-  (§10). The routes and `[purge]` are then those of the new file. `listen`
-  and `[cache]` are of the start, and a file that has them otherwise is
-  refused whole when it is read again.
+  (§10). The routes and `[purge]` are then those of the new file. `listen`,
+  `[cache]` and `[metrics]` are of the start, and a file that has them
+  otherwise is refused whole when it is read again.
 - A route matches on `host`, compared whole, without a port and without
   regard to case, on `path` as a prefix, on `suffix` as an end, or on any
   of them together. `suffix` is one text or a list of them, and the path
@@ -256,6 +260,11 @@ late_after = "8s"
   whose body is larger than a tenth of `size` is not stored (§6).
 - Without `[purge]` nothing can be purged. The token is what the file
   holds, without a newline at its end.
+- `listen` of `[metrics]` is the address where forebay tells its metrics
+  (§10), also where systemd hands over the socket for the requests. Without
+  `[metrics]` there are none and nothing listens for them. It is not that of
+  `listen` above, and a file where the two are the same is refused, unless
+  their port is 0, for which each gets a port of its own.
 
 ## 5. A request
 
@@ -1223,10 +1232,83 @@ one that is not good gives the line of a failure, also where the address had
 failed the probe before. When forebay cannot send a probe it logs why, and
 nothing more of that until it has sent one.
 
+With `[metrics]` (§4) forebay answers a GET for `/metrics` on a listener of its
+own, in the text format of Prometheus, version 0.0.4, and any other request
+there with a 404. Whoever reaches that listener reads the metrics, which name
+the routes and the addresses: it has no token and no TLS. A request to it is
+neither logged nor counted. Every counter begins at zero with a start, and these
+are all the metrics:
+
+| Name | Type | What |
+| --- | --- | --- |
+| `forebay_requests_total{route, cache, status}` | counter | The requests of clients. |
+| `forebay_request_duration_seconds{route, cache}` | histogram | The time from the head of a request to the head of its response. |
+| `forebay_response_body_bytes_total{route, cache}` | counter | The bytes of the bodies that were sent, as they go. |
+| `forebay_upstream_requests_total{address, result}` | counter | The requests to an address, each time that one is sent. |
+| `forebay_upstream_duration_seconds{address}` | histogram | The time from when forebay begins a request to an address, and with it a connection where it needs one, to the head of its response. |
+| `forebay_address_up{address}` | gauge | 1, or 0 while the address is down (§7). |
+| `forebay_probe_passed{address, route}` | gauge | 1 where the probe of the route lets it ask the address (§7), and 0 where the address fails it, is down, or has had no good one since it was. |
+| `forebay_store_objects` | gauge | The objects in the store. |
+| `forebay_store_bytes` | gauge | The sizes of their files together. |
+| `forebay_store_size_bytes` | gauge | The `size` that they may have. |
+| `forebay_store_evicted_objects_total` | counter | The objects that were removed to make room (§8), those past their keep time among them. |
+| `forebay_store_errors_total{kind}` | counter | What the system did not do with a file of the store: `read` for an object that could not be read, and `write` for a file that could not be written or get its name and for an object that could not be removed. A file that is no object any more and could not be removed is only in the log, such as that of a variant that a new object displaced or one that a start was to remove. |
+| `forebay_fetches` | gauge | The fetches that run, but for those that a purge cut off. |
+| `forebay_websockets` | gauge | The connections of clients that carry a WebSocket. |
+| `forebay_forms_queued` | gauge | The objects that wait for a form (§8). |
+| `forebay_forms_made_total{coding}` | counter | The forms that forebay made, by `identity` and `br`. |
+| `forebay_forms_failed_total` | counter | The forms that could not be made. |
+| `forebay_unstored_entries` | gauge | What forebay remembers of the responses that were not stored (§7). |
+| `forebay_build_info{version}` | gauge | Always 1. |
+
+- `route` is what the route matches on, as the file writes it: its `host`, its
+  `path` and its `suffix` with a `*` before it, one behind the other, as in
+  `www.example.com/pub/*.zip`. Several suffixes are divided by a comma, as in
+  `mirror.example.com*.tar.zst,*.tar.zst.sig`. What a route does not have is
+  left out, so one without a `host` begins with its path or with the `*` of its
+  suffix, and one with none of the three is `*`. Routes that read the same are
+  counted as one, and pass a probe where all of them do. The label is empty for
+  a request that no route took, and so for one that was refused before its
+  route was found (§5).
+- `cache` is what the log says that the cache did: `hit`, `stale`,
+  `revalidated`, `miss`, `pass` or `purged`, and `none` where the log says
+  nothing, as for a refusal.
+- `status` is the class of the status, from `1xx` to `5xx`, and `none` where the
+  client was gone before the response had a head, also when it left while it
+  sent its body. A status above 599 counts as a `5xx`, as RFC 9110 has it
+  understood.
+- `result` is the class of the status of the response, `not_opened` when no
+  connection opened, in time or at all, `timeout` when the head did not come in
+  its time, and `broken` when what came is no response that forebay can use: the
+  connection broke, the head cannot be read, or it has a transfer coding or a
+  switch of the protocol that forebay did not ask for. A request that was given
+  up before any of this, as its client left, is not counted, nor is one that got
+  no response as its client did not send the body: it left, stood still or sent
+  a chunk that cannot be read. A probe is no request here. The time is that of
+  the responses alone.
+- Each histogram has buckets up to 5, 10, 25, 50, 100, 250 and 500 ms, and up to
+  1, 2.5, 5, 15 and 60 s.
+
+A request is counted when its response has a head, and its bytes as they are
+sent, so a long download shows while it runs. What a WebSocket carries after
+its 101 is not counted. A request that forebay's HTTP library answers by itself
+is neither counted nor logged, such as one whose head cannot be read, with a
+400, or is too large, with a 431.
+
+How many series there are is bounded by the routes and the addresses of the
+configuration. No label has anything that a client sent, or that an origin did
+but for the class of its status. A route has its series for a value of `cache`
+from the first request with that value on, and then those of every `status`: so
+a dashboard sees the first error of a route that has answered before, and a
+route has none for what it never does. Every other series is there from the
+start.
+
 On SIGTERM forebay stops listening, lets the requests in progress finish
 and leaves. A connection that carries a WebSocket (§7) is no request in
 progress: one open page must not hold a restart. forebay closes it at once,
-and one that begins during the stop right after its 101.
+and one that begins during the stop right after its 101. The listener of the
+metrics stops with the other, and its connections are closed at once, whatever
+is on them: nobody needs the metrics of a forebay that stops.
 
 The job that makes a form is abandoned at once and does not delay the stop,
 and the next start finds again what was queued (§8). Only where the job has
@@ -1252,26 +1334,29 @@ The routes and the token of the new file hold for every request that comes
 from then on. A request in progress and a fetch that runs end by the route
 that they began with, and a request that joins such a fetch gets its
 response. A connection that carries a WebSocket goes on, whatever the new
-file says. An address that the new file names too keeps what is known of
-it: that it is down, the tries to reach it and the connections that are
-kept (§7). One that it names no more is forgotten when the requests of
-before have ended, and a new one counts as up. A probe goes on with what it
-found where a route of the new file has the same address, `Host` and path,
-also with another interval, and ends at once where none has. The turns of a
-route (§7) begin anew. An object stays as it was stored, and gets the
-`eviction_order` of its route with the next request for it (§8). A file
-that a start would refuse, or one that has another `listen` or `[cache]`,
-changes nothing: forebay logs why and goes on as it was. It logs that it
-took a file over, too.
+file says. An address that the new file names too keeps what is known of it:
+that it is down, the tries to reach it, the connections that are kept (§7)
+and what is counted of it. One that it names no more is forgotten when the
+requests of before have ended, and a new one counts as up. A probe goes on
+with what it found where a route of the new file has the same address,
+`Host` and path, also with another interval, and ends at once where none
+has. The turns of a route (§7) begin anew. What is counted of a route goes
+on where the new file has one with the same label, and ends where it has
+none, as what is counted of an address does that no route names any more. An
+object stays as it was stored, and gets the `eviction_order` of its route
+with the next request for it (§8). A file that a start would refuse, or one
+that has another `listen`, `[cache]` or `[metrics]`, or has `[metrics]`
+where the start had none or the other way round, changes nothing: forebay
+logs why and goes on as it was. It logs that it took a file over, too.
 
 `forebay --check` reads the configuration and the token as a start does,
-opens nothing, and says by its exit status whether forebay can use them.
-A unit runs it before it sends the signal, so that a file that forebay
-refuses fails where the change was asked for. The check knows neither the
-forebay that runs nor whether systemd hands over a socket. So a file with
-another `listen` or `[cache]` passes it, and only the log says that it was
-refused. One whose `listen` does not go with the socket passes it too, and
-the next start refuses it.
+opens nothing, and says by its exit status whether forebay can use them. A
+unit runs it before it sends the signal, so that a file that forebay refuses
+fails where the change was asked for. The check knows neither the forebay
+that runs nor whether systemd hands over a socket. So a file with another
+`listen`, `[cache]` or `[metrics]` passes it, and only the log says that it
+was refused. One whose `listen` does not go with the socket passes it too,
+and the next start refuses it.
 
 ## 11. Tests
 
@@ -1334,6 +1419,8 @@ the next start refuses it.
     is asked again whether that still holds.
 15. **WebSocket.** The request that asks for one, the 101, and the bytes in
     both directions after it.
+16. **Metrics.** What forebay counts of the requests by route, of the
+    addresses, of the store and of what is in work, on a listener of its own.
 
 After the third the prototype is tried in front of a real origin and
 measured against an established cache. The fourth is what that trial asks
@@ -1357,7 +1444,8 @@ longer answers them well. The fourteenth is for an application whose
 responses to one URL are each for one reader: without it, each of them waits
 for the response to another first. The fifteenth is for an application that
 pushes to its clients over a WebSocket, which otherwise could not stand
-behind forebay.
+behind forebay. The sixteenth is for one who runs forebay, and sees what it
+does under load without reading every line of the log.
 
 ## 13. Later
 
@@ -1409,8 +1497,7 @@ Each says where it would meet the code that the prototype has.
   `If-Match` or an `If-Unmodified-Since` answered from an object that has
   that very validator; an object made stale by a POST to its URL;
   `CDN-Cache-Control`; HTTP/2 from the front proxy; the PROXY protocol.
-- **Operation**: metrics; a `size` of the cache that changes without a
-  restart.
+- **Operation**: a `size` of the cache that changes without a restart.
 - **The rules of the front proxy.** The front proxy keeps TLS, HTTP/2 and
   HTTP/3, and what is not HTTP, and sends every HTTP request to forebay as
   its one backend. What it decided moves here: which upstream takes a host
@@ -1419,8 +1506,8 @@ Each says where it would meet the code that the prototype has.
   hosts, and may do something other than send to an upstream. A route may
   turn the cache off, and every request of it is then a pass. These are
   more kinds of route and more decisions at the request, and `fetch` and
-  the store do not change. It asks for other ideas of this list first:
-  a start that listens at once and metrics by route. Every site then waits
+  the store do not change. It asks for another idea of this list first: a
+  start that listens at once. Every site then waits
   on forebay, where a cache alone can be gone around when it fails, so a
   host moves when what it needs is there, one at a time.
 - **In place of the front proxy.** A listener with TLS, certificates read
