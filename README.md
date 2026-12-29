@@ -5,7 +5,7 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype and **not ready for use**. It has the eleven milestones of
+It is a prototype and **not ready for use**. It has the twelve milestones of
 [doc/design.md](doc/design.md):
 
 - It stores the response to a GET where the headers of the origin allow it
@@ -60,7 +60,8 @@ It is a prototype and **not ready for use**. It has the eleven milestones of
   Objects whose key no route takes any more go before all of these from the
   next start on, also where no route has an `eviction_order`.
 - An upstream may have more than one address, and another answers when the
-  first is down.
+  first is down. With `upstream_order = "turns"` the addresses share the
+  requests, and those of `upstream_backup` are asked only after all others.
 - A route may have a `lifetime`, for how long a 200 is fresh that does not say
   so itself. With `"0s"` such a response is stale at once. It is stored if it
   has an `ETag` or a `Last-Modified` or may be served stale, and unless it is
@@ -112,6 +113,8 @@ size = "5GB"
 [[route]]
 host = "www.example.com"
 upstream = ["192.0.2.10:8080", "192.0.2.20:8080"]
+upstream_order = "turns"
+upstream_backup = "192.0.2.30:8080"
 
 [[route]]
 host = "files.example.com"
@@ -157,13 +160,18 @@ The first route that matches takes a request, and a request that no route
 takes gets a 404. §4 of the design has the rest.
 
 An upstream is one address or a list of them, for servers that give the same
-answers. A request goes to the first address of the list that is up. A GET or
-a HEAD without a body goes on to the next one when the connection does not
-open within 5 seconds, or when the answer is a 502, 503 or 504. An address is
-down once it refused a connection, could not be reached or left one without an
-answer for 5 seconds. It gets no requests until forebay can connect to it
-again, which it tries 2 seconds after each connection that failed. §7 of the
-design has the rest.
+answers. A request goes to the first address of the list that is up, or with
+`upstream_order = "turns"` to the one after that of the last request. The
+requests of one client reach every address then, so leave the key out where a
+server keeps a session in its own memory. A request goes on to the next address
+when the connection does not open within 5 seconds, and a GET or a HEAD without
+a body also when the answer is a 502, 503 or 504. After the list it goes on to
+the addresses of `upstream_backup`, one or a list of them, in their order.
+
+An address is down once it refused a connection, could not be reached or left
+one without an answer for 5 seconds. It gets no requests until forebay can
+connect to it again, which it tries 2 seconds after each connection that
+failed. §7 of the design has the rest.
 
 With that in `forebay.toml`, and an origin of yours as the upstream:
 
