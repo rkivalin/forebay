@@ -19,6 +19,7 @@ use tokio::{
 
 use crate::{
     config::UpstreamOrder,
+    metrics::AddressCounts,
     probe::{Probe, ProbeId, Probing, RouteProbe},
 };
 
@@ -55,6 +56,12 @@ struct Lists {
     /// The position where the last request began. `None` where the addresses
     /// have no turns.
     last_turn: Option<Mutex<usize>>,
+}
+
+impl Lists {
+    fn all(&self) -> impl Iterator<Item = &Listed> {
+        self.addresses.iter().chain(&self.backups)
+    }
 }
 
 /// What a route says of its addresses.
@@ -132,6 +139,23 @@ impl Upstreams {
     pub fn of_route(&self, at: usize) -> &Upstream {
         &self.of_routes[at]
     }
+
+    /// The addresses of all routes. One is there as often as they name it.
+    pub fn addresses(&self) -> impl Iterator<Item = &Address> {
+        let listed = self.of_routes.iter().flat_map(|upstream| upstream.0.all());
+        listed.map(|listed| &*listed.address)
+    }
+
+    /// The addresses of those routes that have a probe, each with the place of the
+    /// route and with whether the address is up for it.
+    pub fn probes(&self) -> impl Iterator<Item = (usize, &Address, bool)> {
+        let routes = self.of_routes.iter().enumerate();
+        let listed = routes.flat_map(|(at, upstream)| {
+            let listed = upstream.0.all().filter(|listed| listed.probe.is_some());
+            listed.map(move |listed| (at, listed))
+        });
+        listed.map(|(at, listed)| (at, &*listed.address, listed.is_up()))
+    }
 }
 
 /// The addresses and the probes that the routes name, each once.
@@ -145,8 +169,7 @@ struct Named<'a> {
 
 impl<'a> Named<'a> {
     fn new(known: &'a Upstreams) -> Self {
-        let lists = known.of_routes.iter().map(|upstream| &*upstream.0);
-        let listed = lists.flat_map(|lists| lists.addresses.iter().chain(&lists.backups));
+        let listed = known.of_routes.iter().flat_map(|upstream| upstream.0.all());
         let addresses = listed.map(|listed| listed.address.clone());
         Self {
             known,
@@ -227,6 +250,8 @@ impl Upstream {
 pub struct Address {
     authority: Authority,
     reach: watch::Sender<Reach>,
+    /// What is counted of the requests to it. A probe is none.
+    pub counts: AddressCounts,
 }
 
 /// Whether connections to an address open.
@@ -247,6 +272,7 @@ impl Address {
         Self {
             authority,
             reach: watch::Sender::new(reach),
+            counts: AddressCounts::default(),
         }
     }
 

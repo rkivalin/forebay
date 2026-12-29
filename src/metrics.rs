@@ -17,6 +17,8 @@ use hyper::{
     header::{self, HeaderValue},
 };
 
+use crate::{fetch::NoResponse, upstream::Upstreams};
+
 /// The path where the metrics are.
 const PATH: &str = "/metrics";
 
@@ -176,9 +178,60 @@ impl Routes {
         found.map(|(_, counts)| counts.clone())
     }
 
-    /// That of the route at this place.
+    /// The label of the route at this place.
+    fn label(&self, at: usize) -> &str {
+        &self.0[at].0
+    }
+
+    /// What is counted of the route at this place.
     pub fn counts(&self, at: usize) -> &Arc<RouteCounts> {
         &self.0[at].1
+    }
+}
+
+/// What is counted of the requests to an address.
+#[derive(Default)]
+pub struct AddressCounts {
+    by_class: [Counter; CLASSES.len()],
+    not_opened: Counter,
+    timeout: Counter,
+    broken: Counter,
+    /// Those that got a response.
+    durations: Histogram,
+}
+
+impl AddressCounts {
+    /// Counts a request that was sent, or was to be, with the status of its response
+    /// or why it got none. It took this long until that was known. One that got none
+    /// as its client did not send the body says nothing of the address.
+    pub fn count(&self, result: Result<StatusCode, NoResponse>, took: Duration) {
+        let requests = match result {
+            Ok(status) => {
+                self.durations.count(took);
+                &self.by_class[class(status)]
+            }
+            Err(NoResponse::NotOpened | NoResponse::NotOpenedInTime) => &self.not_opened,
+            Err(NoResponse::NotInTime) => &self.timeout,
+            Err(
+                NoResponse::Broken
+                | NoResponse::UnreadableHead
+                | NoResponse::SwitchedProtocol
+                | NoResponse::UnknownCoding,
+            ) => &self.broken,
+            Err(
+                NoResponse::ClientLeft | NoResponse::UnreadableBody | NoResponse::ClientStoodStill,
+            ) => return,
+        };
+        requests.add(1);
+    }
+
+    /// Each result by its name.
+    fn results(&self) -> impl Iterator<Item = (&'static str, &Counter)> {
+        CLASSES.into_iter().zip(&self.by_class).chain([
+            ("not_opened", &self.not_opened),
+            ("timeout", &self.timeout),
+            ("broken", &self.broken),
+        ])
     }
 }
 
@@ -233,6 +286,58 @@ impl Text {
         );
         for (labels, counts) in all() {
             family.sample(&labels, counts.body_bytes.get());
+        }
+        self
+    }
+
+    /// The addresses of the upstreams, which are those of `routes`, and what is
+    /// found out about them.
+    pub fn addresses(mut self, upstreams: &Upstreams, routes: &Routes) -> Self {
+        let addresses = upstreams.addresses();
+        let addresses: BTreeMap<_, _> = addresses
+            .map(|address| (address.authority().as_str(), address))
+            .collect();
+        let mut family = self.family(
+            "forebay_upstream_requests_total",
+            "counter",
+            "Requests to an address of an upstream, by what came of them.",
+        );
+        for (name, address) in &addresses {
+            for (result, requests) in address.counts.results() {
+                family.sample(&[("address", name), ("result", result)], requests.get());
+            }
+        }
+        let mut family = self.family(
+            "forebay_upstream_duration_seconds",
+            "histogram",
+            "Time from the begin of a request to an address to the head of its response.",
+        );
+        for (name, address) in &addresses {
+            family.histogram(&[("address", name)], &address.counts.durations);
+        }
+        let mut family = self.family(
+            "forebay_address_up",
+            "gauge",
+            "Whether an address is up: 0 while connections to it do not open.",
+        );
+        for (name, address) in &addresses {
+            let is_up = address.period().is_some();
+            family.sample(&[("address", name)], u8::from(is_up));
+        }
+
+        let mut probes = BTreeMap::new();
+        for (at, address, is_passed) in upstreams.probes() {
+            let labels = (address.authority().as_str(), routes.label(at));
+            *probes.entry(labels).or_insert(true) &= is_passed;
+        }
+        let mut family = self.family(
+            "forebay_probe_passed",
+            "gauge",
+            "Whether the probe of a route lets it ask an address.",
+        );
+        for ((address, route), is_passed) in probes {
+            let labels = [("address", address), ("route", route)];
+            family.sample(&labels, u8::from(is_passed));
         }
         self
     }
@@ -462,5 +567,40 @@ forebay_build_info{version="0.143"} 1
             let content_type = &response.headers()[header::CONTENT_TYPE];
             assert_eq!(content_type == CONTENT_TYPE, status == 200);
         }
+    }
+
+    #[test]
+    fn a_request_to_an_address_is_counted_by_what_came_of_it() {
+        let counts = AddressCounts::default();
+        for result in [
+            Ok(StatusCode::SWITCHING_PROTOCOLS),
+            Ok(StatusCode::OK),
+            Ok(StatusCode::NOT_FOUND),
+            Err(NoResponse::NotOpened),
+            Err(NoResponse::NotOpenedInTime),
+            Err(NoResponse::Broken),
+            Err(NoResponse::UnreadableHead),
+            Err(NoResponse::NotInTime),
+            Err(NoResponse::SwitchedProtocol),
+            Err(NoResponse::UnknownCoding),
+        ] {
+            counts.count(result, Duration::from_secs(1));
+        }
+        let results = counts
+            .results()
+            .map(|(name, requests)| (name, requests.get()));
+        let expected = [
+            ("1xx", 1),
+            ("2xx", 1),
+            ("3xx", 0),
+            ("4xx", 1),
+            ("5xx", 0),
+            ("not_opened", 2),
+            ("timeout", 1),
+            ("broken", 4),
+        ];
+        assert_eq!(results.collect::<Vec<_>>(), expected);
+        let with_time = counts.durations.buckets.iter().map(Counter::get);
+        assert_eq!(with_time.sum::<u64>(), 3, "only a response has a time");
     }
 }

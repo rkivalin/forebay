@@ -247,6 +247,7 @@ impl Handler {
         let rules = self.rules().clone();
         Text::default()
             .requests(&rules.counts, &self.unrouted)
+            .addresses(&rules.upstreams, &rules.counts)
             .build_info(VERSION)
             .end()
     }

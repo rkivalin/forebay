@@ -9,7 +9,7 @@ use std::{
 use hyper::{Method, Response, StatusCode, header::HOST};
 use tempfile::TempDir;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     task::yield_now,
     time::{advance, pause, resume},
@@ -17,15 +17,17 @@ use tokio::{
 
 use crate::{
     Forebay, TestClock,
-    addresses::send,
+    addresses::{route_to_all, send},
     client::{Client, part, status_and_text},
     config, exchange, fresh, get, headers, in_time, log, no_upstream,
-    origin::Origin,
+    origin::{Origin, RawOrigin},
     passed,
     purge::{purge_with, with_token},
     route_to,
     socket::try_start_on,
-    start, store, try_start, whole,
+    start, store,
+    timeouts::{bounded, move_time},
+    try_start, whole,
 };
 
 /// What a text in the format of Prometheus says: the value of each series, by the
@@ -377,7 +379,7 @@ async fn nothing_that_a_client_sends_gives_a_series() {
 #[tokio::test]
 async fn a_route_goes_on_counting_as_long_as_its_label_stays() {
     // Nothing listens there, and each request is a 502.
-    let (_socket, refused) = crate::no_upstream();
+    let (_socket, refused) = no_upstream();
     let route = |path: &str, rest: &str| {
         format!("[[route]]\npath = \"{path}\"\nupstream = \"{refused}\"\n{rest}\n")
     };
@@ -523,4 +525,204 @@ async fn a_shutdown_stops_the_listener_of_the_metrics_at_once() {
     exchange.answer(Response::new(whole("")));
     status_and_text(response.await.unwrap()).await;
     in_time(stopping).await.unwrap();
+}
+
+#[tokio::test]
+async fn each_request_to_an_address_is_counted_there() {
+    let (_socket, refused) = no_upstream();
+    let mut second = Origin::start().await;
+    let mut third = Origin::start().await;
+    let route = route_to_all(&[refused, second.address(), third.address()]);
+    let forebay = start(&with_metrics(&route)).await;
+    let to = |address: SocketAddr, result: &str| {
+        format!("upstream_requests_total{{address=\"{address}\",result=\"{result}\"}}")
+    };
+    let times =
+        |address: SocketAddr| format!("upstream_duration_seconds_count{{address=\"{address}\"}}");
+    let up = |address: SocketAddr| format!("address_up{{address=\"{address}\"}}");
+    let before = metrics(&forebay).await;
+    for address in [refused, second.address(), third.address()] {
+        assert_eq!(before.get(&to(address, "2xx")), Some(0.0));
+        assert_eq!(before.get(&up(address)), Some(1.0));
+    }
+    assert_eq!(before.series(|name| name.contains("probe")).len(), 0);
+
+    // It goes on after a connection that did not open, one that broke twice ends
+    // it, and a 503 sends it on.
+    let response = send(&forebay, passed("/"));
+    second.request().await.answer(with_status(200, ""));
+    assert_eq!(response.await.unwrap().status(), 200);
+    let response = send(&forebay, passed("/"));
+    for _ in 0..2 {
+        drop(second.request().await);
+    }
+    assert_eq!(response.await.unwrap().status(), 502);
+    let response = send(&forebay, get("/"));
+    second.request().await.answer(with_status(503, ""));
+    third.request().await.answer(with_status(404, ""));
+    assert_eq!(response.await.unwrap().status(), 404);
+    let response = send(&forebay, passed("/"));
+    let exchange = second.request().await;
+    pause();
+    let response = bounded(response).await.unwrap();
+    resume();
+    assert_eq!(response.status(), 504);
+    drop(exchange);
+
+    let after = [
+        (to(refused, "not_opened"), 1.0),
+        (times(refused), 0.0),
+        (up(refused), 0.0),
+        (to(second.address(), "2xx"), 1.0),
+        (to(second.address(), "broken"), 2.0),
+        (to(second.address(), "5xx"), 1.0),
+        (to(second.address(), "timeout"), 1.0),
+        (times(second.address()), 2.0),
+        (up(second.address()), 1.0),
+        (to(third.address(), "4xx"), 1.0),
+        (times(third.address()), 1.0),
+    ];
+    let after: Vec<_> = after
+        .iter()
+        .map(|(name, value)| (&name[..], *value))
+        .collect();
+    check(&forebay, &after).await;
+
+    // What is counted of an address is not of the route that names it.
+    let other = format!(
+        "[[route]]\npath = \"/other\"\nupstream = \"{}\"\n",
+        second.address()
+    );
+    forebay.reload(&with_metrics(&other));
+    let metrics = metrics(&forebay).await;
+    assert_eq!(metrics.get(&to(second.address(), "2xx")), Some(1.0));
+    for address in [refused, third.address()] {
+        let address = format!("\"{address}\"");
+        let series = metrics.series(|series| series.contains(&address));
+        assert_eq!(series.len(), 0, "{series:?}");
+    }
+}
+
+/// Sends the head of a POST with this line and with a part of the body.
+async fn post(forebay: &Forebay, line: &str, body: &str) -> TcpStream {
+    let mut client = TcpStream::connect(forebay.address()).await.unwrap();
+    let request = format!("POST / HTTP/1.1\r\nhost: www.example.com\r\n{line}\r\n\r\n{body}");
+    client.write_all(request.as_bytes()).await.unwrap();
+    client
+}
+
+/// The first line of the next response.
+async fn status_line(client: &mut TcpStream) -> String {
+    let mut line = String::new();
+    let mut client = BufReader::new(client);
+    bounded(client.read_line(&mut line)).await.unwrap();
+    line.trim_end().to_owned()
+}
+
+#[tokio::test]
+async fn a_body_that_the_client_does_not_send_is_no_failure_of_the_address() {
+    const LENGTH: &str = "content-length: 1000";
+    let mut origin = RawOrigin::start().await;
+    let forebay = start(&with_metrics(&route_to(origin.address()))).await;
+    let address = origin.address();
+    let of_address = |series: &str| series.starts_with("forebay_upstream_requests_total");
+    let status =
+        |status: &str| format!("requests_total{{route=\"*\",cache=\"pass\",status=\"{status}\"}}");
+
+    let client = post(&forebay, LENGTH, "abc").await;
+    let _first = origin.request().await;
+    drop(client);
+    is_told(&forebay, &status("none"), 1.0).await;
+    check(&forebay, &[(&status("5xx"), 0.0)]).await;
+    let logged = log::lines().pop().unwrap();
+    assert!(logged.contains("status=502"), "{logged}");
+
+    let mut client = post(&forebay, "transfer-encoding: chunked", "3\r\nabc\r\n").await;
+    let _second = origin.request().await;
+    client.write_all(b"x\r\n").await.unwrap();
+    assert_eq!(status_line(&mut client).await, "HTTP/1.1 502 Bad Gateway");
+    check(&forebay, &[(&status("5xx"), 1.0)]).await;
+
+    let mut client = post(&forebay, LENGTH, "abc").await;
+    let _third = origin.request().await;
+    pause();
+    let line = status_line(&mut client).await;
+    resume();
+    assert_eq!(line, "HTTP/1.1 504 Gateway Timeout");
+    check(&forebay, &[(&status("5xx"), 2.0), (&status("none"), 1.0)]).await;
+    let metrics = metrics(&forebay).await;
+    for series in metrics.series(of_address) {
+        assert_eq!(metrics.0[series], 0.0, "{series}");
+    }
+
+    // The address fails while the client has more to send, and when it has sent all.
+    let mut client = post(&forebay, LENGTH, "abc").await;
+    origin.request().await.close().await;
+    assert_eq!(status_line(&mut client).await, "HTTP/1.1 502 Bad Gateway");
+    let mut client = post(&forebay, "content-length: 3", "abc").await;
+    let _last = origin.request().await;
+    pause();
+    let line = status_line(&mut client).await;
+    resume();
+    assert_eq!(line, "HTTP/1.1 504 Gateway Timeout");
+    let result = |result: &str| {
+        format!("upstream_requests_total{{address=\"{address}\",result=\"{result}\"}}")
+    };
+    let expected = [
+        (&result("broken")[..], 1.0),
+        (&result("timeout"), 1.0),
+        (&status("5xx"), 4.0),
+    ];
+    check(&forebay, &expected).await;
+}
+
+#[tokio::test]
+async fn a_probe_is_told_for_each_address_and_route_and_is_no_request() {
+    let mut first = RawOrigin::start().await;
+    let (_socket, refused) = no_upstream();
+    // The first two routes read the same, and count as one that passes both of their
+    // probes. The last has none, and the first address is not in it.
+    let address = first.address();
+    let route = |host: &str, probe: &str| {
+        format!(
+            "[[route]]\nhost = \"{host}\"\nupstream = \"{address}\"\n\
+             upstream_backup = \"{refused}\"\n{probe}\n"
+        )
+    };
+    let routes = [
+        route("www.example.com", "probe = \"/other\""),
+        route("www.example.com", "probe = \"/health\""),
+        format!("[[route]]\nhost = \"files.example.com\"\nupstream = \"{refused}\"\n"),
+    ];
+    let routes = with_metrics(&routes.concat());
+    let forebay = start(&routes).await;
+    let passes = |address: SocketAddr| {
+        format!("probe_passed{{address=\"{address}\",route=\"www.example.com\"}}")
+    };
+    is_told(&forebay, &passes(refused), 0.0).await;
+    check(&forebay, &[(&passes(address), 1.0)]).await;
+    for _ in 0..2 {
+        for _ in 0..2 {
+            let probe = first.request().await;
+            let status = match probe.line.as_str() {
+                "GET /health HTTP/1.1" => 200,
+                "GET /other HTTP/1.1" => 503,
+                line => panic!("the origin got {line}"),
+            };
+            probe.send(&format!("HTTP/1.1 {status} a\r\n\r\n")).await;
+            probe.closed().await;
+        }
+        move_time(10).await;
+    }
+    is_told(&forebay, &passes(address), 0.0).await;
+    let metrics = metrics(&forebay).await;
+    let up = format!("address_up{{address=\"{address}\"}}");
+    assert_eq!(metrics.get(&up), Some(1.0));
+    assert_eq!(metrics.series(|name| name.contains("probe")).len(), 2);
+    let requests = |series: &&str| series.starts_with("forebay_upstream_requests_total");
+    let of_requests = metrics
+        .0
+        .iter()
+        .filter(|(series, _)| requests(&series.as_str()));
+    assert_eq!(of_requests.map(|(_, value)| value).sum::<f64>(), 0.0);
 }

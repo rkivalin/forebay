@@ -73,7 +73,8 @@ from them, it says so, and the design holds.
   request asks those of its route, by the list or in turn and then the backups,
   without those that fail the probe of the route. It keeps which of them are
   down, and tries to connect to those until it can. It says which routes share a
-  probe, and what a reload keeps of the addresses and the probes.
+  probe, and what a reload keeps of the addresses and the probes. An address has
+  what is counted of the requests to it.
 - `src/probe.rs` has the probes: it sends them, says which are good, keeps
   whether an address fails one, and logs when that changes.
 - `src/unstored.rs` keeps in memory what the responses that were not stored were
@@ -111,9 +112,10 @@ from them, it says so, and the design holds.
   token. It holds the routes and the token, which a reload replaces, and puts the
   metrics together.
 - `src/metrics.rs` has the types of what forebay counts, a counter and a
-  histogram, and what is counted of the requests of a route, which a reload
-  keeps for a label that stays. It writes all metrics as the text of
-  Prometheus, and answers the requests on their listener.
+  histogram, what is counted of the requests to an address, and what is counted
+  of those of a route, which a reload keeps for a label that stays. It writes
+  all metrics as the text of Prometheus, and answers the requests on their
+  listener.
 - `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is
   the origin that a test scripts, `client.rs` one connection of a client,
   and `main.rs` starts forebay between the two, with a clock that the test

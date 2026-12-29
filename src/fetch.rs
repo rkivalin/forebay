@@ -950,10 +950,30 @@ impl Fetcher {
         given
     }
 
-    /// Sends a request to this address with this client. The address learns of
-    /// a connection that did not open. `body` is taken, and is there again after
-    /// such a connection, whole.
+    /// Sends a request to this address with this client, and has it counted there.
+    /// The address learns of a connection that did not open. `body` is taken, and is
+    /// there again after such a connection, whole.
     async fn send_with(
+        &self,
+        client: &Client<HttpConnector, RequestBody>,
+        request: &Request<()>,
+        body: &mut Option<Incoming>,
+        to: &Destination,
+        listed: &Listed,
+        revalidated: Option<Revalidated<'_>>,
+    ) -> Result<Answer, NoResponse> {
+        let begin = Instant::now();
+        let given = self
+            .send_uncounted(client, request, body, to, listed, revalidated)
+            .await;
+        let result = given.as_ref().map(|answer| answer.response.status());
+        let result = result.map_err(|why| *why);
+        listed.address.counts.count(result, begin.elapsed());
+        given
+    }
+
+    /// The same, but for the count.
+    async fn send_uncounted(
         &self,
         client: &Client<HttpConnector, RequestBody>,
         request: &Request<()>,
