@@ -5,7 +5,7 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype and **not ready for use**. It has the fourteen milestones of
+It is a prototype and **not ready for use**. It has the fifteen milestones of
 [doc/design.md](doc/design.md):
 
 - It stores the response to a GET where the headers of the origin allow it
@@ -96,6 +96,11 @@ It is a prototype and **not ready for use**. It has the fourteen milestones of
   same URL with the same values of the headers that its `Vary` names. After that
   one request finds out whether the response is stored now. There is no setting
   for this.
+- It carries a WebSocket over HTTP/1.1: once the origin has agreed to one, it
+  copies the bytes in both directions until both sides have closed, for 10
+  seconds at most after the first, or until one has been gone for about 2
+  minutes. No timeout of a route holds after the switch, however long nothing
+  is said. The front proxy has to send `Connection` and `Upgrade` on.
 - A `PURGE` with a token removes an object ([below](#purge)).
 - A `Cache-Status` header (RFC 9211) in each response of an origin and a
   field in the log say what the cache did.
@@ -201,7 +206,8 @@ curl -i -H 'Host: www.example.com' http://127.0.0.1:6081/
 ```
 
 It logs a line for each request on standard error. SIGTERM or Ctrl-C
-stops it once the requests in progress have finished.
+stops it once the requests in progress have finished. It does not wait for
+connections that carry a WebSocket.
 
 ## Run it as a service
 
@@ -261,7 +267,7 @@ systemctl start forebay
 
 `systemctl restart forebay` then refuses no connection. As without the
 socket, a stop closes a connection that forebay has taken and that waits
-without a request.
+without a request or carries a WebSocket.
 
 A connection also starts a forebay that is stopped, so stop both units to
 keep it down:
