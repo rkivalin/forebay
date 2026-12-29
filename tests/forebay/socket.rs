@@ -30,7 +30,7 @@ use crate::{
 
 /// Starts forebay on the directory `dir` and on `socket`, with `keys` before its
 /// table for the cache.
-async fn try_start_on(
+pub async fn try_start_on(
     socket: Option<TcpListener>,
     dir: &Path,
     keys: &str,

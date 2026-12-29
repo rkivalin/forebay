@@ -8,20 +8,13 @@ use std::{
 
 use clap::Parser;
 use forebay::{
+    VERSION,
     config::Config,
     server::{self, Server},
 };
 use tokio::{
     runtime::Runtime,
     signal::unix::{SignalKind, signal},
-};
-
-/// The version of this build: that of the release, such as `0.143`, which the
-/// build is given as `FOREBAY_VERSION`, or the version in `Cargo.toml` for a
-/// build without it.
-const VERSION: &str = match option_env!("FOREBAY_VERSION") {
-    Some(version) if !version.is_empty() => version,
-    _ => env!("CARGO_PKG_VERSION"),
 };
 
 /// A caching reverse proxy.
@@ -86,17 +79,5 @@ fn reload(server: &Server, path: &Path) {
     match server.reload(path) {
         Ok(()) => tracing::info!("took over {}", path.display()),
         Err(error) => tracing::error!("the configuration stays as it was: {error}"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_build_without_a_version_has_that_of_the_package() {
-        if option_env!("FOREBAY_VERSION").is_none_or(str::is_empty) {
-            assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
-        }
     }
 }

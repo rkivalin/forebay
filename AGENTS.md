@@ -27,15 +27,15 @@ from them, it says so, and the design holds.
   line here when it exists, and so does every file that a change adds
   outside them.
 - `src/main.rs` is the command line, and `src/lib.rs` the library, which
-  holds everything else, and the type of the clock.
+  holds everything else, and the type of the clock and the version.
 - `src/config.rs` reads the configuration file.
 - `src/server.rs` has the listener, on an address or on a socket that systemd
-  hands over, the connections of clients and the shutdown. It starts the job
-  of `forms` with what the store found, and stops it. It checks a
-  configuration, and reads that of a forebay that runs again. A test starts
-  forebay with its `start`.
+  hands over, that of the metrics, the connections of clients and the
+  shutdown. It starts the job of `forms` with what the store found, and stops
+  it. It checks a configuration, and reads that of a forebay that runs again.
+  A test starts forebay with its `start`.
 - `src/route.rs` finds the route of a request, and that of the key of an
-  object.
+  object, and gives a route the label that the metrics have for it.
 - `src/token.rs` reads the token of a purge from its file, and says whether a
   request has it.
 - `src/policy.rs` decides whether a request is looked up, and under what
@@ -106,9 +106,14 @@ from them, it says so, and the design holds.
   stored, or with a refusal. It looks the key up again when a fetch has stored an
   object for other values. It sends the form of an object that `policy` decides,
   the part of a body that the request asks for, or a 304 where its conditions
-  match an object or a response that is not stored, adds `Cache-Status` and logs
-  the request. It has a purge carried out for one who has the token. It holds the
-  routes and the token, which a reload replaces.
+  match an object or a response that is not stored, adds `Cache-Status`, and logs
+  the request and has it counted. It has a purge carried out for one who has the
+  token. It holds the routes and the token, which a reload replaces, and puts the
+  metrics together.
+- `src/metrics.rs` has the types of what forebay counts, a counter and a
+  histogram, and what is counted of the requests of a route, which a reload
+  keeps for a label that stays. It writes all metrics as the text of
+  Prometheus, and answers the requests on their listener.
 - `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is
   the origin that a test scripts, `client.rs` one connection of a client,
   and `main.rs` starts forebay between the two, with a clock that the test
@@ -188,8 +193,8 @@ Conventional commits: `type(scope): summary`, e.g.
   `build`, `ci`, `chore`.
 - `scope` is the module touched: `config`, `server`, `route`, `policy`,
   `store`, `index`, `upstream`, `probe`, `unstored`, `fetch`, `forms`,
-  `websocket`, `handler`, `token`. Reuse the scopes already in `git log`, and
-  leave the scope out when a change spans several.
+  `websocket`, `handler`, `metrics`, `token`. Reuse the scopes already in
+  `git log`, and leave the scope out when a change spans several.
 - The summary is imperative, starts in lower case, has no final period and
   keeps the whole line within 72 characters. It says what the commit does,
   not how.

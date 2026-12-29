@@ -1,8 +1,9 @@
-//! The listener and the connections of clients.
+//! The listeners and the connections of clients.
 
 use std::{
     convert::Infallible,
     env,
+    error::Error,
     ffi::{OsStr, OsString},
     io,
     net::{self, SocketAddr},
@@ -17,20 +18,26 @@ use std::{
     time::Duration,
 };
 
-use hyper::{server::conn::http1, service::service_fn};
+use hyper::{
+    Request, Response,
+    body::{Body, Incoming},
+    server::conn::http1,
+    service::service_fn,
+};
 use hyper_util::rt::TokioIo;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{oneshot, watch},
+    sync::watch,
     task::{JoinHandle, spawn_blocking},
     time::sleep,
 };
 
 use crate::{
     Clock,
-    config::{Cache, Config},
+    config::{Cache, Config, Metrics},
     forms::{self, Forms},
     handler::Handler,
+    metrics,
     policy::Coding,
     route,
     store::{Head, Store},
@@ -104,21 +111,41 @@ fn purge_token(config: &Config) -> io::Result<Option<Token>> {
 
 /// A forebay that listens.
 pub struct Server {
-    /// What the configuration of the start says of the address and the cache.
-    of_start: (Option<SocketAddr>, Cache),
+    of_start: OfStart,
     address: SocketAddr,
+    /// `None` where the metrics are not told.
+    metrics_address: Option<SocketAddr>,
     handler: Arc<Handler>,
     store: Store,
     forms: Forms,
-    stop: oneshot::Sender<()>,
-    task: JoinHandle<()>,
+    stop: watch::Sender<()>,
+    /// One for each listener.
+    tasks: Vec<JoinHandle<()>>,
+}
+
+/// What a configuration says that only a start takes over.
+struct OfStart {
+    listen: Option<SocketAddr>,
+    cache: Cache,
+    metrics: Option<Metrics>,
+}
+
+impl OfStart {
+    fn new(config: &Config) -> Self {
+        Self {
+            listen: config.listen,
+            cache: config.cache.clone(),
+            metrics: config.metrics.clone(),
+        }
+    }
 }
 
 /// Reads the token of a purge if `config` names its file, opens the store in
 /// the directory of `config`, then listens and answers requests by it, in the
 /// background. It listens on the address of `config` or on `socket`, and has to
-/// be given one of the two and not both. The time of day comes from `clock`. An
-/// error says what could not be done.
+/// be given one of the two and not both. It listens for those who ask for the
+/// metrics too, where `config` says so. The time of day comes from `clock`. An error
+/// says what could not be done.
 pub async fn start(
     config: Config,
     socket: Option<net::TcpListener>,
@@ -127,7 +154,7 @@ pub async fn start(
     let place = Place::new(config.listen, socket).map_err(io::Error::other)?;
     let purge_token = purge_token(&config)?;
     let now = clock();
-    let of_start = (config.listen, config.cache.clone());
+    let of_start = OfStart::new(&config);
     let cache = config.cache;
     let routes = config.routes.clone();
     let open = move || {
@@ -139,6 +166,12 @@ pub async fn start(
     let (store, without_form) = spawn_blocking(open)
         .await
         .unwrap_or_else(|error| Err(io::Error::other(error)))?;
+    // First, as `place` may take a connection that would be lost with an error.
+    let metrics = match &config.metrics {
+        Some(metrics) => Some(listen_on(metrics.listen).await?),
+        None => None,
+    };
+    let metrics_address = metrics.as_ref().map(TcpListener::local_addr).transpose()?;
     let (listener, first) = place.listen().await?;
     let address = listener.local_addr()?;
     let forms = Forms::start(store.clone(), clock.clone(), without_form);
@@ -149,16 +182,42 @@ pub async fn start(
         clock,
         forms.queue(),
     ));
-    let (stop, stopped) = oneshot::channel();
-    let task = tokio::spawn(serve(listener, first, handler.clone(), stopped));
+    let (stop, stopped) = watch::channel(());
+    let of_requests = handler.clone();
+    let answer = move |request| {
+        let handler = of_requests.clone();
+        async move { Ok::<_, Infallible>(handler.handle(request).await) }
+    };
+    let mut tasks = vec![tokio::spawn(serve(
+        listener,
+        first,
+        answer,
+        AtStop::Finish,
+        stopped.clone(),
+    ))];
+    if let Some(listener) = metrics {
+        let handler = handler.clone();
+        let answer = move |request: Request<Incoming>| {
+            let response = metrics::respond(&request, || handler.metrics());
+            async { Ok::<_, Infallible>(response) }
+        };
+        tasks.push(tokio::spawn(serve(
+            listener,
+            None,
+            answer,
+            AtStop::Close,
+            stopped,
+        )));
+    }
     Ok(Server {
         of_start,
         address,
+        metrics_address,
         handler,
         store,
         forms,
         stop,
-        task,
+        tasks,
     })
 }
 
@@ -190,13 +249,7 @@ impl Place {
     /// Listens there. Gives a connection too if one has waited on the socket.
     async fn listen(self) -> io::Result<(TcpListener, Option<TcpStream>)> {
         match self {
-            Self::Address(address) => match TcpListener::bind(address).await {
-                Ok(listener) => Ok((listener, None)),
-                Err(error) => {
-                    let why = format!("cannot listen on {address}: {error}");
-                    Err(io::Error::new(error.kind(), why))
-                }
-            },
+            Self::Address(address) => Ok((listen_on(address).await?, None)),
             Self::Socket(socket) => take(socket).map_err(|error| {
                 let why = format!(
                     "cannot listen on the socket of systemd: {error}. It must be a TCP \
@@ -207,6 +260,13 @@ impl Place {
             }),
         }
     }
+}
+
+async fn listen_on(address: SocketAddr) -> io::Result<TcpListener> {
+    TcpListener::bind(address).await.map_err(|error| {
+        let why = format!("cannot listen on {address}: {error}");
+        io::Error::new(error.kind(), why)
+    })
 }
 
 /// Makes a socket one of the runtime, and gives a connection that has waited on
@@ -244,20 +304,27 @@ impl Server {
         self.address
     }
 
+    /// The address where it answers those who ask for the metrics, likewise, or
+    /// `None` where the configuration has no `[metrics]`.
+    pub fn metrics_address(&self) -> Option<SocketAddr> {
+        self.metrics_address
+    }
+
     /// Reads the configuration file at `path` and the token of a purge again,
     /// and answers every request that comes from then on by its routes and by
     /// that token. What is in progress ends by the route that it began with, and
     /// a request that joins a fetch from before gets the response of that.
     ///
     /// An error says why nothing has changed: forebay cannot use the file or
-    /// the token, or the file has another `listen` or `[cache]` than that of
-    /// the start.
+    /// the token, or the file has another `listen`, `[cache]` or `[metrics]` than
+    /// that of the start.
     pub fn reload(&self, path: &Path) -> io::Result<()> {
         let (config, purge_token) = load(path)?;
-        let (listen, cache) = &self.of_start;
+        let of_start = &self.of_start;
         for (key, is_of_start) in [
-            ("listen", config.listen == *listen),
-            ("[cache]", config.cache == *cache),
+            ("listen", config.listen == of_start.listen),
+            ("[cache]", config.cache == of_start.cache),
+            ("[metrics]", config.metrics == of_start.metrics),
         ] {
             if !is_of_start {
                 return Err(io::Error::other(format!(
@@ -290,35 +357,54 @@ impl Server {
     /// show. It waits for no other fetch, and one that still runs stores
     /// nothing any more. A form that is made is abandoned at once, unless its
     /// object is just stored with it. A connection that carries a WebSocket is
-    /// closed at once.
+    /// closed at once, and so is one on the listener of the metrics.
     pub async fn shutdown(self) {
         self.forms.stop();
         self.handler.close_websockets();
-        let _ = self.stop.send(());
-        let _ = self.task.await;
+        self.stop.send_replace(());
+        for task in self.tasks {
+            let _ = task.await;
+        }
         self.store.close().await;
     }
 }
 
-/// Serves the connections of `listener` until it is stopped, after `first`.
-async fn serve(
+/// What becomes of a connection when forebay stops.
+#[derive(Clone, Copy)]
+enum AtStop {
+    /// The request in progress is its last.
+    Finish,
+    /// It is closed at once.
+    Close,
+}
+
+/// Serves the connections of `listener` until it is stopped, after `first`. Each
+/// request gets what `answer` gives. Returns when all of them are over.
+async fn serve<A, F, B>(
     listener: TcpListener,
     first: Option<TcpStream>,
-    handler: Arc<Handler>,
-    mut stopped: oneshot::Receiver<()>,
-) {
+    answer: A,
+    at_stop: AtStop,
+    mut stopped: watch::Receiver<()>,
+) where
+    A: Fn(Request<Incoming>) -> F + Clone + Send + 'static,
+    F: Future<Output = Result<Response<B>, Infallible>> + Send,
+    B: Body<Data: Send, Error: Into<Box<dyn Error + Send + Sync>>> + Send + 'static,
+{
     // Each connection has a receiver until it is over.
     let stopping = watch::Sender::new(());
     if let Some(stream) = first {
-        serve_connection(stream, handler.clone(), stopping.subscribe());
+        serve_connection(stream, answer.clone(), at_stop, stopping.subscribe());
     }
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
-            _ = &mut stopped => break,
+            _ = stopped.changed() => break,
         };
         match accepted {
-            Ok((stream, _)) => serve_connection(stream, handler.clone(), stopping.subscribe()),
+            Ok((stream, _)) => {
+                serve_connection(stream, answer.clone(), at_stop, stopping.subscribe())
+            }
             Err(error) => {
                 tracing::error!("cannot accept a connection: {error}");
                 sleep(ACCEPT_PAUSE).await;
@@ -331,22 +417,31 @@ async fn serve(
 }
 
 /// Serves a connection in the background until it is closed or carries a
-/// WebSocket. When `stopping` changes, the request in progress is the last.
-fn serve_connection(stream: TcpStream, handler: Arc<Handler>, mut stopping: watch::Receiver<()>) {
+/// WebSocket. When `stopping` changes, `at_stop` says what becomes of it.
+fn serve_connection<A, F, B>(
+    stream: TcpStream,
+    answer: A,
+    at_stop: AtStop,
+    mut stopping: watch::Receiver<()>,
+) where
+    A: Fn(Request<Incoming>) -> F + Send + 'static,
+    F: Future<Output = Result<Response<B>, Infallible>> + Send,
+    B: Body<Data: Send, Error: Into<Box<dyn Error + Send + Sync>>> + Send + 'static,
+{
     let _ = stream.set_nodelay(true);
-    let service = service_fn(move |request| {
-        let handler = handler.clone();
-        async move { Ok::<_, Infallible>(handler.handle(request).await) }
-    });
+    let service = service_fn(answer);
     let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service);
     tokio::spawn(async move {
         let mut connection = pin!(connection.with_upgrades());
         tokio::select! {
             _ = connection.as_mut() => {}
-            _ = stopping.changed() => {
-                connection.as_mut().graceful_shutdown();
-                let _ = connection.await;
-            }
+            _ = stopping.changed() => match at_stop {
+                AtStop::Finish => {
+                    connection.as_mut().graceful_shutdown();
+                    let _ = connection.await;
+                }
+                AtStop::Close => {}
+            },
         }
     });
 }

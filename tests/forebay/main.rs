@@ -17,6 +17,7 @@ mod identity;
 mod lifetime;
 mod limit;
 mod log;
+mod metrics;
 mod origin;
 mod pass;
 mod probes;

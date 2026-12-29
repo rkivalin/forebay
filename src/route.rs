@@ -1,4 +1,4 @@
-//! Which route a request takes.
+//! Which route a request takes, and what the metrics call it.
 
 use hyper::Uri;
 
@@ -17,6 +17,19 @@ pub fn find(routes: &[Route], host: &str, uri: &Uri) -> Option<usize> {
 pub fn find_of_key(routes: &[Route], key: &str) -> Option<usize> {
     let (host, path) = Key::host_and_path(key)?;
     find_for(routes, host, path)
+}
+
+/// What the metrics call a route: its host, its path and its suffixes, each of
+/// these with a `*` before it. One that has none of them is a `*`.
+pub fn label(route: &Route) -> String {
+    let suffixes = route.suffix.iter().flatten();
+    let suffixes: Vec<_> = suffixes.map(|suffix| format!("*{suffix}")).collect();
+    let (host, path) = (route.host.as_deref(), route.path.as_deref());
+    let label = [host.unwrap_or(""), path.unwrap_or(""), &suffixes.join(",")].concat();
+    if label.is_empty() {
+        return "*".to_owned();
+    }
+    label
 }
 
 fn find_for(routes: &[Route], host: &str, path: &str) -> Option<usize> {
@@ -176,6 +189,27 @@ mod tests {
                 ),
             ],
         );
+    }
+
+    #[test]
+    fn a_route_is_called_by_what_it_matches_on() {
+        let host = Some("Www.example.com");
+        let path = Some("/pub/");
+        for (host, path, suffixes, expected) in [
+            (host, None, &[][..], "Www.example.com"),
+            (host, path, &[], "Www.example.com/pub/"),
+            (None, path, &[], "/pub/"),
+            (None, None, &[], "*"),
+            (None, None, &[".zip"], "*.zip"),
+            (host, None, &[".b", ".a"], "Www.example.com*.b,*.a"),
+            (host, path, &[".zip"], "Www.example.com/pub/*.zip"),
+        ] {
+            let mut route = route(host, path, "a:1");
+            if !suffixes.is_empty() {
+                route = with_suffix(route, suffixes);
+            }
+            assert_eq!(label(&route), expected);
+        }
     }
 
     #[test]

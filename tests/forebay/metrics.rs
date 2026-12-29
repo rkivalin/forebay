@@ -1,0 +1,526 @@
+//! What forebay tells on the listener of the metrics.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    time::Duration,
+};
+
+use hyper::{Method, Response, StatusCode, header::HOST};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::yield_now,
+    time::{advance, pause, resume},
+};
+
+use crate::{
+    Forebay, TestClock,
+    addresses::send,
+    client::{Client, part, status_and_text},
+    config, exchange, fresh, get, headers, in_time, log, no_upstream,
+    origin::Origin,
+    passed,
+    purge::{purge_with, with_token},
+    route_to,
+    socket::try_start_on,
+    start, store, try_start, whole,
+};
+
+/// What a text in the format of Prometheus says: the value of each series, by the
+/// name and the labels as the text has them.
+struct Metrics(BTreeMap<String, f64>);
+
+impl Metrics {
+    /// Reads a text, and fails the test where it breaks a rule of the format.
+    #[track_caller]
+    fn read(text: &str) -> Self {
+        assert!(text.ends_with('\n'), "the last line has no end");
+        let mut series = BTreeMap::new();
+        let mut families = BTreeSet::new();
+        let (mut name, mut kind) = ("", "");
+        for line in text.lines() {
+            if let Some(help) = line.strip_prefix("# HELP ") {
+                name = help.split_once(' ').expect("a family has a help").0;
+                kind = "";
+                assert!(families.insert(name), "{name} is there twice");
+                assert!(name.starts_with("forebay_"), "{name}");
+                continue;
+            }
+            if let Some(of_type) = line.strip_prefix("# TYPE ") {
+                let (of, is) = of_type.split_once(' ').unwrap();
+                assert_eq!((of, kind), (name, ""), "{line}");
+                assert!(["counter", "gauge", "histogram"].contains(&is), "{line}");
+                assert_eq!(is == "counter", of.ends_with("_total"), "{line}");
+                kind = is;
+                continue;
+            }
+            let (id, value) = line.rsplit_once(' ').expect("a sample has a value");
+            let (sample, labels) = id.split_at(id.find('{').unwrap_or(id.len()));
+            let suffix = sample.strip_prefix(name);
+            let suffix = suffix.unwrap_or_else(|| panic!("{line} is not of {name}"));
+            let suffixes: &[&str] = match kind {
+                "histogram" => &["_bucket", "_sum", "_count"],
+                "" => panic!("{name} has no type"),
+                _ => &[""],
+            };
+            assert!(suffixes.contains(&suffix), "{line} is not of a {kind}");
+            read_labels(labels);
+            let value = value.parse().unwrap();
+            let other = series.insert(id.to_owned(), value);
+            assert!(other.is_none(), "{id} is there twice");
+            if suffix == "_count" {
+                check_buckets(text, name, labels, value);
+            }
+        }
+        Self(series)
+    }
+
+    /// The value of a series, or `None` when it is not there.
+    fn get(&self, series: &str) -> Option<f64> {
+        self.0.get(&format!("forebay_{series}")).copied()
+    }
+
+    /// The names and the labels of all series that `is_meant` chooses.
+    fn series(&self, is_meant: impl Fn(&str) -> bool) -> BTreeSet<&str> {
+        let series = self.0.keys().map(String::as_str);
+        series.filter(|series| is_meant(series)).collect()
+    }
+}
+
+/// The labels of a sample, such as `{a="b"}`, with their values as they were.
+#[track_caller]
+fn read_labels(text: &str) -> Vec<(&str, String)> {
+    let mut labels = Vec::new();
+    let Some(mut rest) = text.strip_prefix('{') else {
+        assert_eq!(text, "");
+        return labels;
+    };
+    loop {
+        let (name, after) = rest.split_once("=\"").expect("a label has a value");
+        let is_of_name = |c: char| c.is_ascii_lowercase() || c == '_';
+        assert!(!name.is_empty() && name.chars().all(is_of_name), "{text}");
+        let mut value = String::new();
+        let mut chars = after.chars();
+        loop {
+            match chars.next().expect("a value has an end") {
+                '"' => break,
+                '\\' => value.push(match chars.next() {
+                    Some('n') => '\n',
+                    Some(c @ ('\\' | '"')) => c,
+                    other => panic!("{other:?} is escaped in {text}"),
+                }),
+                c => value.push(c),
+            }
+        }
+        labels.push((name, value));
+        rest = chars.as_str();
+        match rest.strip_prefix(',') {
+            Some(next) => rest = next,
+            None => break,
+        }
+    }
+    assert_eq!(rest, "}", "{text}");
+    labels
+}
+
+/// Checks that the buckets of a histogram are in order, that none has less than
+/// the one before, and that the last has all.
+#[track_caller]
+fn check_buckets(text: &str, name: &str, labels: &str, count: f64) {
+    let start = match labels.strip_suffix('}') {
+        Some(labels) => format!("{name}_bucket{labels},le=\""),
+        None => format!("{name}_bucket{{le=\""),
+    };
+    let buckets = text.lines().filter_map(|line| line.strip_prefix(&start));
+    let buckets: Vec<(f64, f64)> = buckets
+        .map(|bucket| {
+            let (bound, count) = bucket.split_once("\"} ").unwrap();
+            (bound.parse().unwrap(), count.parse().unwrap())
+        })
+        .collect();
+    let bounds = [
+        0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 15.0, 60.0,
+    ];
+    let expected: Vec<_> = bounds.into_iter().chain([f64::INFINITY]).collect();
+    let found: Vec<_> = buckets.iter().map(|bucket| bucket.0).collect();
+    assert_eq!(found, expected, "{name}{labels}");
+    assert!(buckets.is_sorted_by_key(|bucket| bucket.1), "{buckets:?}");
+    assert_eq!(buckets.last().unwrap().1, count, "{name}{labels}");
+    let sum = format!("\n{name}_sum{labels} ");
+    assert!(text.contains(&sum), "{name}{labels} has no sum");
+}
+
+/// `routes` with metrics on a free port.
+fn with_metrics(routes: &str) -> String {
+    format!("metrics = {{ listen = \"127.0.0.1:0\" }}\n{routes}")
+}
+
+async fn metrics(forebay: &Forebay) -> Metrics {
+    let address = forebay.server.metrics_address().unwrap();
+    let response = Client::connect(address).await.send(get("/metrics")).await;
+    let content_type = &response.headers()["content-type"];
+    assert_eq!(content_type, "text/plain; version=0.0.4; charset=utf-8");
+    let (status, text) = status_and_text(response).await;
+    assert_eq!(status, StatusCode::OK);
+    Metrics::read(&text)
+}
+
+/// Checks the values of these series.
+async fn check(forebay: &Forebay, expected: &[(&str, f64)]) {
+    let metrics = metrics(forebay).await;
+    for (series, value) in expected {
+        assert_eq!(metrics.get(series), Some(*value), "{series}");
+    }
+}
+
+/// Returns when a series has this value.
+async fn is_told(forebay: &Forebay, series: &str, value: f64) {
+    in_time(async {
+        while metrics(forebay).await.get(series) != Some(value) {
+            yield_now().await;
+        }
+    })
+    .await;
+}
+
+fn with_status(status: u16, text: &'static str) -> Response<crate::Body> {
+    let mut response = Response::new(whole(text));
+    *response.status_mut() = StatusCode::from_u16(status).unwrap();
+    response
+}
+
+#[tokio::test]
+async fn a_request_is_counted_by_what_the_cache_did_and_by_its_status() {
+    let mut origin = Origin::start().await;
+    let route = format!(
+        "[[route]]\nhost = \"www.example.com\"\nupstream = \"{}\"\n",
+        origin.address()
+    );
+    let (_file, config) = with_token("made-up", &with_metrics(&route));
+    let forebay = start(&config).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let mut answer = fresh("some text");
+    let lines = [
+        (
+            "cache-control",
+            "max-age=60, stale-while-revalidate=10, stale-if-error=20",
+        ),
+        ("etag", "\"a\""),
+    ];
+    answer.headers_mut().extend(headers(&lines));
+    // A miss and a hit.
+    store(&forebay, &mut origin, answer).await;
+    // One that is stale while the 304 comes, and one that waits for the 304.
+    forebay.clock.advance(65);
+    let response = exchange(&mut client, &mut origin, get("/"), with_status(304, "")).await;
+    status_and_text(response).await;
+    forebay.no_fetch_runs().await;
+    forebay.clock.advance(75);
+    let response = exchange(&mut client, &mut origin, get("/"), with_status(304, "")).await;
+    status_and_text(response).await;
+    for status in [204, 302, 404, 503, 999] {
+        let answer = with_status(status, "");
+        let response = exchange(&mut client, &mut origin, passed("/"), answer).await;
+        status_and_text(response).await;
+    }
+    for (token, status) in [("Bearer made-up", 204), ("Bearer other", 403)] {
+        let response = client.send(purge_with("/", &[token])).await;
+        assert_eq!(status_and_text(response).await.0, status);
+    }
+    let mut elsewhere = get("/");
+    elsewhere
+        .headers_mut()
+        .insert(HOST, "files.example.com".parse().unwrap());
+    status_and_text(client.send(elsewhere).await).await;
+    let mut without_host = get("/");
+    without_host.headers_mut().remove(HOST);
+    status_and_text(client.send(without_host).await).await;
+
+    let metrics = metrics(&forebay).await;
+    let mut sum = 0.0;
+    for (route, cache, status, expected) in [
+        ("www.example.com", "miss", "2xx", 1.0),
+        ("www.example.com", "hit", "2xx", 1.0),
+        ("www.example.com", "stale", "2xx", 1.0),
+        ("www.example.com", "revalidated", "2xx", 1.0),
+        ("www.example.com", "pass", "1xx", 0.0),
+        ("www.example.com", "pass", "2xx", 1.0),
+        ("www.example.com", "pass", "3xx", 1.0),
+        ("www.example.com", "pass", "4xx", 1.0),
+        ("www.example.com", "pass", "5xx", 2.0),
+        ("www.example.com", "purged", "2xx", 1.0),
+        ("www.example.com", "none", "4xx", 1.0),
+        ("", "none", "4xx", 2.0),
+    ] {
+        let labels = format!("route=\"{route}\",cache=\"{cache}\"");
+        let series = format!("requests_total{{{labels},status=\"{status}\"}}");
+        assert_eq!(metrics.get(&series), Some(expected), "{series}");
+        sum += expected;
+    }
+    let is_of_requests = |series: &str| series.starts_with("forebay_requests_total");
+    let all = metrics.series(is_of_requests);
+    assert_eq!(
+        all.iter().map(|series| metrics.0[*series]).sum::<f64>(),
+        sum
+    );
+    let of = |name: &str, route, cache| {
+        metrics.get(&format!("{name}{{route=\"{route}\",cache=\"{cache}\"}}"))
+    };
+    let host = "www.example.com";
+    assert_eq!(
+        of("request_duration_seconds_count", host, "pass"),
+        Some(5.0)
+    );
+    assert_eq!(of("response_body_bytes_total", host, "hit"), Some(9.0));
+    assert_eq!(of("response_body_bytes_total", "", "none"), Some(59.0));
+    let version = format!("build_info{{version=\"{}\"}}", forebay::VERSION);
+    assert_eq!(metrics.get(&version), Some(1.0));
+}
+
+#[tokio::test]
+async fn the_time_of_a_request_ends_with_the_head_and_its_bytes_count_as_they_go() {
+    let mut origin = Origin::start().await;
+    let forebay = start(&with_metrics(&route_to(origin.address()))).await;
+    let response = send(&forebay, passed("/"));
+    let exchange = origin.request().await;
+    pause();
+    advance(Duration::from_secs(3)).await;
+    let mut body = exchange.answer_in_parts(Response::new(()));
+    let mut response = response.await.unwrap();
+    advance(Duration::from_secs(30)).await;
+    resume();
+    body.send_data("some ".into()).await.unwrap();
+    assert_eq!(part(&mut response).await, "some ");
+    check(
+        &forebay,
+        &[
+            (
+                r#"requests_total{route="*",cache="pass",status="2xx"}"#,
+                1.0,
+            ),
+            (r#"response_body_bytes_total{route="*",cache="pass"}"#, 5.0),
+            (
+                r#"request_duration_seconds_bucket{route="*",cache="pass",le="2.5"}"#,
+                0.0,
+            ),
+            (
+                r#"request_duration_seconds_bucket{route="*",cache="pass",le="5"}"#,
+                1.0,
+            ),
+        ],
+    )
+    .await;
+    body.send_data("text".into()).await.unwrap();
+    drop(body);
+    assert_eq!(status_and_text(response).await.1, "text");
+    let metrics = metrics(&forebay).await;
+    let bytes = metrics.get(r#"response_body_bytes_total{route="*",cache="pass"}"#);
+    assert_eq!(bytes, Some(9.0));
+    let sum = metrics.get(r#"request_duration_seconds_sum{route="*",cache="pass"}"#);
+    assert!((3.0..5.0).contains(&sum.unwrap()), "{sum:?}");
+}
+
+#[tokio::test]
+async fn a_request_whose_client_leaves_before_the_head_has_no_status() {
+    let mut origin = Origin::start().await;
+    let forebay = start(&with_metrics(&route_to(origin.address()))).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let _exchange = tokio::select! {
+        _ = client.send(passed("/")) => unreachable!("the origin has not answered"),
+        exchange = origin.request() => exchange,
+    };
+    client.leave().await;
+    let series = r#"requests_total{route="*",cache="pass",status="none"}"#;
+    is_told(&forebay, series, 1.0).await;
+    let durations = r#"request_duration_seconds_count{route="*",cache="pass"}"#;
+    check(&forebay, &[(durations, 0.0)]).await;
+}
+
+#[tokio::test]
+async fn nothing_that_a_client_sends_gives_a_series() {
+    let mut origin = Origin::start().await;
+    let route = format!(
+        "[[route]]\npath = \"/a\"\nupstream = \"{}\"\n",
+        origin.address()
+    );
+    let forebay = start(&with_metrics(&route)).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let mut before = None;
+    for (method, uri, host) in [
+        ("GET", "/a", "www.example.com"),
+        ("GET", "/a/made-up?made-up", "made-up.example.com:8080"),
+        ("MADE-UP", "/a%22made-up", "made-up"),
+    ] {
+        for uri in [uri.to_owned(), uri.replace("/a", "/made-up")] {
+            let mut request = passed(&uri);
+            *request.method_mut() = Method::from_bytes(method.as_bytes()).unwrap();
+            request.headers_mut().insert(HOST, host.parse().unwrap());
+            let extra = headers(&[("made-up", "made-up"), ("user-agent", "made-up")]);
+            request.headers_mut().extend(extra);
+            if uri.starts_with("/a") {
+                let answer = Response::new(whole(""));
+                let response = exchange(&mut client, &mut origin, request, answer).await;
+                status_and_text(response).await;
+            } else {
+                status_and_text(client.send(request).await).await;
+            }
+        }
+        let metrics = metrics(&forebay).await;
+        let series = metrics.series(|_| true);
+        let series: Vec<_> = series.into_iter().map(str::to_owned).collect();
+        assert_eq!(*before.get_or_insert_with(|| series.clone()), series);
+    }
+}
+
+#[tokio::test]
+async fn a_route_goes_on_counting_as_long_as_its_label_stays() {
+    // Nothing listens there, and each request is a 502.
+    let (_socket, refused) = crate::no_upstream();
+    let route = |path: &str, rest: &str| {
+        format!("[[route]]\npath = \"{path}\"\nupstream = \"{refused}\"\n{rest}\n")
+    };
+    let both = with_metrics(&(route("/stays", "") + &route("/goes", "")));
+    let forebay = start(&both).await;
+    let series =
+        |path: &str| format!("requests_total{{route=\"{path}\",cache=\"pass\",status=\"5xx\"}}");
+    let (stays, goes) = (series("/stays"), series("/goes"));
+    for path in ["/stays", "/goes", "/stays"] {
+        send(&forebay, passed(path)).await.unwrap();
+    }
+    check(&forebay, &[(&stays, 2.0), (&goes, 1.0)]).await;
+
+    forebay.reload(&with_metrics(
+        &(route("/new", "") + &route("/stays", "lifetime = \"1h\"")),
+    ));
+    send(&forebay, passed("/stays")).await.unwrap();
+    send(&forebay, passed("/goes")).await.unwrap();
+    let metrics = metrics(&forebay).await;
+    assert_eq!(metrics.get(&stays), Some(3.0));
+    assert_eq!(metrics.series(|series| series.contains("/goes")).len(), 0);
+    let unrouted = r#"requests_total{route="",cache="none",status="4xx"}"#;
+    assert_eq!(metrics.get(unrouted), Some(1.0));
+
+    forebay.reload(&both);
+    send(&forebay, passed("/goes")).await.unwrap();
+    check(&forebay, &[(&stays, 3.0), (&goes, 1.0)]).await;
+}
+
+#[tokio::test]
+async fn a_request_for_the_metrics_is_neither_logged_nor_counted() {
+    let forebay = start(&with_metrics(&route_to("192.0.2.10:80".parse().unwrap()))).await;
+    let logged = log::lines().len();
+    let before = metrics(&forebay).await.0;
+    let address = forebay.server.metrics_address().unwrap();
+    let response = Client::connect(address).await.send(get("/")).await;
+    let expected = (
+        StatusCode::NOT_FOUND,
+        "only a GET for /metrics is answered here\n".to_owned(),
+    );
+    assert_eq!(status_and_text(response).await, expected);
+    assert_eq!(metrics(&forebay).await.0, before);
+    assert_eq!(log::lines().len(), logged);
+}
+
+#[tokio::test]
+async fn a_request_whose_head_forebay_cannot_read_is_neither_logged_nor_counted() {
+    let (_socket, upstream) = no_upstream();
+    let forebay = start(&with_metrics(&route_to(upstream))).await;
+    let before = metrics(&forebay).await.0;
+    let logged = log::lines().len();
+    let large = format!("GET / HTTP/1.1\r\n{}\r\n", "a: b\r\n".repeat(101));
+    for (head, status) in [("GET\r\n\r\n", 400), (&large, 431)] {
+        let mut client = TcpStream::connect(forebay.address()).await.unwrap();
+        client.write_all(head.as_bytes()).await.unwrap();
+        let mut start = [0; 12];
+        in_time(client.read_exact(&mut start)).await.unwrap();
+        assert_eq!(start, format!("HTTP/1.1 {status}").as_bytes());
+    }
+    assert_eq!(metrics(&forebay).await.0, before);
+    assert_eq!(log::lines().len(), logged);
+}
+
+#[tokio::test]
+async fn the_metrics_have_a_listener_only_where_the_configuration_says_so() {
+    let (_socket, upstream) = no_upstream();
+    let route = route_to(upstream);
+    let forebay = start(&route).await;
+    assert_eq!(forebay.server.metrics_address(), None);
+    let response = send(&forebay, get("/metrics")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+
+    let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = taken.local_addr().unwrap();
+    let dir = TempDir::new().unwrap();
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let routes = format!("metrics = {{ listen = \"{address}\" }}\n{route}");
+    let started = try_start(listen, dir.path(), &TestClock::new(), &routes).await;
+    let error = started.err().expect("the start fails").to_string();
+    let expected = format!("cannot listen on {address}: ");
+    assert!(error.starts_with(&expected), "{error}");
+
+    // A connection that waits on the socket of systemd is there for the next start.
+    let socket = std::net::TcpListener::bind(listen).unwrap();
+    let on_socket = Some(socket.try_clone().unwrap());
+    let waiting = TcpStream::connect(socket.local_addr().unwrap()).await;
+    let _waiting = waiting.unwrap();
+    let started = try_start_on(on_socket, dir.path(), "", &routes).await;
+    let error = started.err().expect("the start fails").to_string();
+    assert!(error.starts_with(&expected), "{error}");
+    assert!(socket.accept().is_ok(), "the start took the connection");
+}
+
+#[tokio::test]
+async fn a_reload_with_other_metrics_is_refused_whole() {
+    let mut origin = Origin::start().await;
+    let route = route_to(origin.address());
+    let other = "[[route]]\npath = \"/other\"\nupstream = \"192.0.2.10:80\"\n";
+    let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let with = with_metrics("");
+    let elsewhere = with.replace("127.0.0.1", "127.0.0.2");
+    for (first, second) in [(&with[..], &elsewhere[..]), (&with, ""), ("", &with)] {
+        let forebay = start(&format!("{first}\n{route}")).await;
+        let text = config(
+            listen,
+            forebay.dir.path(),
+            "20MB",
+            &format!("{second}\n{other}"),
+        );
+        let error = forebay.reload_file(&text).unwrap_err().to_string();
+        let expected = "`[metrics]` is not that of the start, and only a restart changes it";
+        assert!(error.ends_with(expected), "{error}");
+        let mut client = Client::connect(forebay.address()).await;
+        let answer = Response::new(whole(""));
+        let response = exchange(&mut client, &mut origin, passed("/"), answer).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        forebay.reload(&format!("{first}\n{other}"));
+    }
+}
+
+#[tokio::test]
+async fn a_shutdown_stops_the_listener_of_the_metrics_at_once() {
+    let mut origin = Origin::start().await;
+    let forebay = start(&with_metrics(&route_to(origin.address()))).await;
+    let address = forebay.server.metrics_address().unwrap();
+    let mut idle = Client::connect(address).await;
+    let mut half = TcpStream::connect(address).await.unwrap();
+    half.write_all(b"GET /metr").await.unwrap();
+    status_and_text(idle.send(get("/metrics")).await).await;
+    let response = send(&forebay, passed("/"));
+    let exchange = origin.request().await;
+    let stopping = tokio::spawn(forebay.shutdown());
+    idle.closed().await;
+    // It may be reset, as forebay reads nothing more.
+    let _ = in_time(half.read_to_end(&mut Vec::new())).await;
+    in_time(async {
+        while TcpStream::connect(address).await.is_ok() {
+            yield_now().await;
+        }
+    })
+    .await;
+    assert!(!stopping.is_finished(), "a request is in progress");
+    exchange.answer(Response::new(whole("")));
+    status_and_text(response.await.unwrap()).await;
+    in_time(stopping).await.unwrap();
+}

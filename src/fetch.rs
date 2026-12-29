@@ -131,6 +131,12 @@ pub enum NoResponse {
     SwitchedProtocol,
     /// The response has a transfer coding other than chunked.
     UnknownCoding,
+    /// The client was gone before the whole body of the request had come.
+    ClientLeft,
+    /// The body that the client sent cannot be read.
+    UnreadableBody,
+    /// The client sent nothing of the body for as long as a head may take.
+    ClientStoodStill,
 }
 
 impl NoResponse {
@@ -981,16 +987,16 @@ impl Fetcher {
 
         let codings = policy::accepted_codings(request.headers());
         let sent = (self.clock)();
-        let (moved, last_move) = watch::channel(Instant::now());
+        let (progress, on_its_way) = watch::channel(Progress::new());
         let (untouched, mut given_back) = oneshot::channel();
         let request = request.map(|()| RequestBody {
             incoming: body.take(),
-            moved,
+            progress,
             untouched: Some(untouched),
         });
         let mut response = pin!(client.request(request));
         let mut response = loop {
-            let deadline = *last_move.borrow() + to.head_timeout;
+            let deadline = on_its_way.borrow().moved + to.head_timeout;
             match timeout_at(deadline, &mut response).await {
                 Ok(Ok(response)) => break response,
                 Ok(Err(error)) if error.is_connect() => {
@@ -1005,9 +1011,20 @@ impl Fetcher {
                 Ok(Err(error)) if is_unreadable_head(&error) => {
                     return Err(NoResponse::UnreadableHead);
                 }
-                Ok(Err(_)) => return Err(NoResponse::Broken),
-                Err(_) if *last_move.borrow() + to.head_timeout > deadline => {}
-                Err(_) => return Err(NoResponse::NotInTime),
+                Ok(Err(_)) => {
+                    return Err(match on_its_way.borrow().body {
+                        BodyState::Failed(why) => why,
+                        BodyState::Moves | BodyState::Awaited => NoResponse::Broken,
+                    });
+                }
+                Err(_) if on_its_way.borrow().moved + to.head_timeout > deadline => {}
+                Err(_) => {
+                    return Err(match on_its_way.borrow().body {
+                        BodyState::Failed(why) => why,
+                        BodyState::Awaited => NoResponse::ClientStoodStill,
+                        BodyState::Moves => NoResponse::NotInTime,
+                    });
+                }
             }
         };
         let arrived = (self.clock)();
@@ -1482,12 +1499,39 @@ impl Waiting {
     }
 }
 
-/// The body of a request on its way to the upstream. It tells when it last
-/// moved. Dropped before anything was read from it, it gives back what came
-/// from the client.
+/// How far the body of a request has come.
+struct Progress {
+    /// When it last moved, or when the request began.
+    moved: Instant,
+    body: BodyState,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self {
+            moved: Instant::now(),
+            body: BodyState::Moves,
+        }
+    }
+}
+
+/// What the client has to do with a body that does not move.
+#[derive(Clone, Copy)]
+enum BodyState {
+    /// Nothing: all that was asked of it has come.
+    Moves,
+    /// More was asked of it.
+    Awaited,
+    /// It ended the body before its time.
+    Failed(NoResponse),
+}
+
+/// The body of a request on its way to the upstream. It tells its progress.
+/// Dropped before anything was read from it, it gives back what came from the
+/// client.
 struct RequestBody {
     incoming: Option<Incoming>,
-    moved: watch::Sender<Instant>,
+    progress: watch::Sender<Progress>,
     /// `None` once something was to be read.
     untouched: Option<oneshot::Sender<Incoming>>,
 }
@@ -1512,8 +1556,18 @@ impl HttpBody for RequestBody {
         let Some(incoming) = &mut self.incoming else {
             return Poll::Ready(None);
         };
-        let frame = ready!(Pin::new(incoming).poll_frame(cx));
-        self.moved.send_replace(Instant::now());
+        let Poll::Ready(frame) = Pin::new(incoming).poll_frame(cx) else {
+            let wait = |progress: &mut Progress| progress.body = BodyState::Awaited;
+            self.progress.send_modify(wait);
+            return Poll::Pending;
+        };
+        self.progress.send_replace(Progress {
+            moved: Instant::now(),
+            body: match &frame {
+                Some(Err(error)) => BodyState::Failed(why_body_failed(error)),
+                _ => BodyState::Moves,
+            },
+        });
         Poll::Ready(frame)
     }
 
@@ -1526,6 +1580,17 @@ impl HttpBody for RequestBody {
             Some(incoming) => incoming.size_hint(),
             None => SizeHint::with_exact(0),
         }
+    }
+}
+
+/// Why the body of a request came to no end.
+fn why_body_failed(error: &hyper::Error) -> NoResponse {
+    let source = error.source().and_then(|source| source.downcast_ref());
+    match source.map(io::Error::kind) {
+        Some(io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput) => {
+            NoResponse::UnreadableBody
+        }
+        _ => NoResponse::ClientLeft,
     }
 }
 
@@ -1738,7 +1803,7 @@ mod tests {
             let (untouched, given_back) = oneshot::channel();
             let body = RequestBody {
                 incoming: Some(incoming),
-                moved: watch::channel(Instant::now()).0,
+                progress: watch::channel(Progress::new()).0,
                 untouched: Some(untouched),
             };
             (body, given_back)

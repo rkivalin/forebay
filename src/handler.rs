@@ -6,7 +6,7 @@ use std::{
     io,
     net::Ipv6Addr,
     pin::Pin,
-    sync::{PoisonError, RwLock},
+    sync::{Arc, PoisonError, RwLock, RwLockReadGuard},
     task::{Context, Poll, ready},
     time::SystemTime,
 };
@@ -22,13 +22,14 @@ use hyper::{
 use tokio::time::Instant;
 
 use crate::{
-    Clock,
+    Clock, VERSION,
     config::{Route, UpstreamHost},
     fetch::{
         Answer, Answering, Destination, Fetched, Fetcher, Joined, LONGEST, NoResponse, NotStored,
         Timeouts, UpstreamBody, add_date, ask_for, has_unknown_coding,
     },
     forms::Queue,
+    metrics::{CacheResult, RouteCounts, Routes, Text},
     policy::{
         self, AskedCodings, Coding, Key, LookedUpPass, Names, ObjectDecision, ObjectId,
         ObjectState, Part, PartDecision, PassReason, RequestDecision, RouteTimes, StaleReason,
@@ -118,17 +119,20 @@ pub struct Body {
     log: LogLine,
 }
 
-/// What the configuration says of a request.
+/// What the configuration says of a request. By default no route takes one.
+#[derive(Default)]
 struct Rules {
     routes: Vec<Route>,
     upstreams: Upstreams,
+    counts: Routes,
     /// Without it nothing can be purged.
     purge_token: Option<Token>,
 }
 
 impl Rules {
-    /// An address or a probe that `known` has too is that one.
-    fn new(routes: Vec<Route>, purge_token: Option<Token>, known: &Upstreams) -> Self {
+    /// An address, a probe or a label of a route that `known` has too goes on with
+    /// what is known of it.
+    fn new(routes: Vec<Route>, purge_token: Option<Token>, known: &Self) -> Self {
         let addresses = routes.iter().map(|route| RouteAddresses {
             upstream: &route.upstream,
             order: route.upstream_order,
@@ -136,15 +140,16 @@ impl Rules {
             probe: probe(route),
         });
         Self {
-            upstreams: Upstreams::new(addresses, known),
+            upstreams: Upstreams::new(addresses, &known.upstreams),
+            counts: Routes::new(routes.iter().map(route::label), &known.counts),
             routes,
             purge_token,
         }
     }
 
-    /// Where a request for `host` and `uri` goes, or `None` when no route takes
-    /// it.
-    fn destination(&self, host: &str, uri: &Uri) -> Option<Destination> {
+    /// Where a request for `host` and `uri` goes and what counts it, or `None` when
+    /// no route takes it.
+    fn destination(&self, host: &str, uri: &Uri) -> Option<(Destination, Arc<RouteCounts>)> {
         let at = route::find(&self.routes, host, uri)?;
         let route = &self.routes[at];
         let host_for_all = host_for_all(route, Some(host));
@@ -159,13 +164,14 @@ impl Rules {
             late_after: route.late_after,
         };
         let upstream = self.upstreams.of_route(at).clone();
-        Some(Destination::new(
+        let to = Destination::new(
             host_for_all,
             upstream,
             times,
             timeouts,
             route.eviction_order,
-        ))
+        );
+        Some((to, self.counts.counts(at).clone()))
     }
 
     /// Whether a request with these headers may purge.
@@ -195,7 +201,9 @@ fn probe(route: &Route) -> Option<RouteProbe<'_>> {
 
 /// Answers requests.
 pub struct Handler {
-    rules: RwLock<Rules>,
+    rules: RwLock<Arc<Rules>>,
+    /// Counts the requests that no route takes.
+    unrouted: Arc<RouteCounts>,
     store: Store,
     clock: Clock,
     forms: Queue,
@@ -213,7 +221,8 @@ impl Handler {
         forms: Queue,
     ) -> Self {
         Self {
-            rules: RwLock::new(Rules::new(routes, purge_token, &Upstreams::default())),
+            rules: RwLock::new(Arc::new(Rules::new(routes, purge_token, &Rules::default()))),
+            unrouted: Arc::default(),
             fetcher: Fetcher::new(store.clone(), clock.clone(), forms.clone()),
             forms,
             store,
@@ -225,11 +234,25 @@ impl Handler {
     /// Answers every request that comes from here on by these routes and this
     /// token. What is in progress ends by the route that it began with, and a
     /// request that joins a fetch from before gets the response of that. An
-    /// address or a probe that was there before keeps what is known of it, and a
-    /// probe that is no longer there ends.
+    /// address, a probe or a route that was there before, by what the metrics call
+    /// it, keeps what is known of it, and a probe that is no longer there ends.
     pub fn change(&self, routes: Vec<Route>, purge_token: Option<Token>) {
         let mut rules = self.rules.write().unwrap_or_else(PoisonError::into_inner);
-        *rules = Rules::new(routes, purge_token, &rules.upstreams);
+        *rules = Arc::new(Rules::new(routes, purge_token, &rules));
+    }
+
+    /// The metrics, as text.
+    pub fn metrics(&self) -> String {
+        // A clone, so that no request waits behind a reload that waits for this.
+        let rules = self.rules().clone();
+        Text::default()
+            .requests(&rules.counts, &self.unrouted)
+            .build_info(VERSION)
+            .end()
+    }
+
+    fn rules(&self) -> RwLockReadGuard<'_, Arc<Rules>> {
+        self.rules.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn running_fetches(&self) -> usize {
@@ -253,12 +276,14 @@ impl Handler {
             coding: None,
             bytes: 0,
             upstream: None,
+            is_client_gone: false,
+            counts: self.unrouted.clone(),
         };
         let response = self
             .answer(request, &mut log)
             .await
             .unwrap_or_else(|own| own_response(own, (self.clock)()));
-        log.status = Some(response.status().as_u16());
+        log.has_head(response.status());
         response.map(|content| Body { content, log })
     }
 
@@ -272,8 +297,9 @@ impl Handler {
         let host = host(&request)?.to_owned();
         let is_purge = request.method().as_str() == "PURGE";
         let to = {
-            let rules = self.rules.read().unwrap_or_else(PoisonError::into_inner);
-            let to = rules.destination(&host, request.uri()).ok_or(NO_ROUTE)?;
+            let rules = self.rules();
+            let (to, counts) = rules.destination(&host, request.uri()).ok_or(NO_ROUTE)?;
+            log.counts = counts;
             if is_purge {
                 rules.check_purge(request.headers())?;
             }
@@ -291,7 +317,7 @@ impl Handler {
         );
         let (response, member) = match decision {
             RequestDecision::Pass(reason) => {
-                log.cache = Some("pass");
+                log.cache = Some(CacheResult::Pass);
                 let client = upgrade::on(&mut request);
                 let mut response = self.pass(request, &to, log).await?.response;
                 if response.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -315,7 +341,7 @@ impl Handler {
     ) -> Result<Response<Content>, OwnResponse> {
         let key = Key::of_request(host, uri);
         self.fetcher.purge(&key).await.map_err(|_| NOT_PURGED)?;
-        log.cache = Some("purged");
+        log.cache = Some(CacheResult::Purged);
         let mut response = Response::new(Content::Own(Full::default()));
         *response.status_mut() = StatusCode::NO_CONTENT;
         add_date(response.headers_mut(), (self.clock)());
@@ -369,7 +395,7 @@ impl Handler {
                 };
                 let ttl = reader.head().times.ttl(now);
                 if let Some(object) = Answering::of(reader, &id, request.headers(), &self.forms) {
-                    log.cache = Some("hit");
+                    log.cache = Some(CacheResult::Hit);
                     let mut member = Member {
                         is_hit: true,
                         ttl: Some(ttl),
@@ -380,7 +406,7 @@ impl Handler {
                         needs_fetch,
                     } = decision
                     {
-                        log.cache = Some("stale");
+                        log.cache = Some(CacheResult::Stale);
                         member.detail = Some(reason.token());
                         if needs_fetch {
                             start_fetch();
@@ -393,13 +419,13 @@ impl Handler {
                         if needs_fetch {
                             start_fetch();
                         }
-                        log.cache = Some("miss");
+                        log.cache = Some(CacheResult::Miss);
                         return self.pass_unanswered(request, to, log).await;
                     }
                     UnansweredDecision::AsIfAbsent => has_no_form = true,
                 }
             }
-            log.cache = Some("miss");
+            log.cache = Some(CacheResult::Miss);
             let (id, object) = to_fetch();
             // An object that would be served and was not given, or has no form
             // for the request, counts as absent.
@@ -463,13 +489,13 @@ impl Handler {
                 (object, member)
             }
             Fetched::Refreshed { object, from } => {
-                log.cache = Some("revalidated");
+                log.cache = Some(CacheResult::Revalidated);
                 log.upstream = Some(from);
                 let status = StatusCode::NOT_MODIFIED;
                 (object, Member::stored(fwd, status, has_joined))
             }
             Fetched::Stale { object, failure } => {
-                log.cache = Some("stale");
+                log.cache = Some(CacheResult::Stale);
                 let fwd_status = failure.as_ref().map(|failure| failure.status);
                 log.upstream = failure.map(|failure| failure.from);
                 let member = Member {
@@ -580,7 +606,7 @@ impl Handler {
         recalled: &Recalled,
         log: &mut LogLine,
     ) -> Result<(Response<Content>, Member), OwnResponse> {
-        log.cache = Some("pass");
+        log.cache = Some(CacheResult::Pass);
         let answer = self.pass_looked_up(request, to, log).await?;
         let status = answer.response.status();
         if policy::ends_the_memory(status, &answer.decision) {
@@ -622,6 +648,7 @@ impl Handler {
             return Err(UNKNOWN_CODING);
         }
         let answer = self.fetcher.send(request, to).await;
+        log.is_client_gone = matches!(answer, Err(NoResponse::ClientLeft));
         let answer = answer.map_err(no_response)?;
         log.upstream = Some(answer.from.clone());
         Ok(answer)
@@ -787,7 +814,7 @@ impl HttpBody for Body {
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let frame = ready!(Pin::new(&mut self.content).poll_frame(cx));
         if let Some(Ok(frame)) = &frame {
-            self.log.bytes += frame.data_ref().map_or(0, Bytes::len);
+            self.log.sends(frame.data_ref().map_or(0, Bytes::len));
         }
         Poll::Ready(frame)
     }
@@ -801,8 +828,9 @@ impl HttpBody for Body {
     }
 }
 
-/// What the log says of a request. It is written when this is dropped: when
-/// the response has ended, or when the client has gone away before.
+/// What the log says of a request, which is counted too. The line is written when
+/// this is dropped: when the response has ended, or when the client has gone away
+/// before.
 struct LogLine {
     start: Instant,
     method: Method,
@@ -811,9 +839,8 @@ struct LogLine {
     path: String,
     /// `None` until the response has a head.
     status: Option<u16>,
-    /// What the cache did: hit, stale, revalidated, miss, pass or purged.
-    /// `None` when it had no part.
-    cache: Option<&'static str>,
+    /// `None` when the cache had no part.
+    cache: Option<CacheResult>,
     /// The content coding of the form of an object that was sent whole, or of
     /// which a HEAD got the headers. `None` for the identity form and for any
     /// other response.
@@ -822,16 +849,41 @@ struct LogLine {
     /// The address that gave the response that the request waited for. `None`
     /// when it waited for none, or none came.
     upstream: Option<Authority>,
+    /// Whether the client left while it sent its body. The response goes nowhere.
+    is_client_gone: bool,
+    /// Those of the route, or of no route as long as none is found.
+    counts: Arc<RouteCounts>,
+}
+
+impl LogLine {
+    /// Notes that the response has a head with this status.
+    fn has_head(&mut self, status: StatusCode) {
+        self.status = Some(status.as_u16());
+        if self.is_client_gone {
+            self.counts.count_without_head(self.cache);
+        } else {
+            self.counts.count(self.cache, status, self.start.elapsed());
+        }
+    }
+
+    /// Notes that so many bytes of the body go to the client.
+    fn sends(&mut self, bytes: usize) {
+        self.bytes += bytes;
+        self.counts.count_body(self.cache, bytes);
+    }
 }
 
 impl Drop for LogLine {
     fn drop(&mut self) {
+        if self.status.is_none() {
+            self.counts.count_without_head(self.cache);
+        }
         tracing::info!(
             method = self.method.as_str(),
             host = self.host,
             path = self.path,
             status = self.status,
-            cache = self.cache,
+            cache = self.cache.map(CacheResult::name),
             coding = self.coding,
             bytes = self.bytes,
             time = ?self.start.elapsed(),
@@ -1145,8 +1197,14 @@ fn visible(value: &str) -> HeaderValue {
 /// The response to a request that the upstream gave none to.
 fn no_response(why: NoResponse) -> OwnResponse {
     match why {
-        NoResponse::NotOpened | NoResponse::Broken | NoResponse::UnreadableHead => NO_RESPONSE,
-        NoResponse::NotOpenedInTime | NoResponse::NotInTime => NOT_IN_TIME,
+        NoResponse::NotOpened
+        | NoResponse::Broken
+        | NoResponse::UnreadableHead
+        | NoResponse::ClientLeft
+        | NoResponse::UnreadableBody => NO_RESPONSE,
+        NoResponse::NotOpenedInTime | NoResponse::NotInTime | NoResponse::ClientStoodStill => {
+            NOT_IN_TIME
+        }
         NoResponse::SwitchedProtocol => SWITCHED_PROTOCOL,
         NoResponse::UnknownCoding => UNKNOWN_UPSTREAM_CODING,
     }
@@ -1215,6 +1273,8 @@ mod tests {
             coding: None,
             bytes: 0,
             upstream: None,
+            is_client_gone: false,
+            counts: Arc::default(),
         }
     }
 

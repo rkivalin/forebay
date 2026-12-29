@@ -26,6 +26,8 @@ pub struct Config {
     pub cache: Cache,
     /// Without it nothing can be purged.
     pub purge: Option<Purge>,
+    /// Without it forebay tells no metrics.
+    pub metrics: Option<Metrics>,
     /// The routes in the order of the file. There is at least one.
     #[serde(rename = "route", deserialize_with = "routes")]
     pub routes: Vec<Route>,
@@ -49,6 +51,15 @@ pub struct Purge {
     /// The file that holds the token.
     #[serde(deserialize_with = "token_file")]
     pub token_file: PathBuf,
+}
+
+/// Where the metrics are told.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Metrics {
+    /// The address of their listener. It is another than that of the requests,
+    /// unless the port is 0.
+    pub listen: SocketAddr,
 }
 
 /// Which requests go to an upstream.
@@ -155,7 +166,17 @@ impl FromStr for Config {
     type Err = toml::de::Error;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        toml::from_str(text)
+        let config: Self = toml::from_str(text)?;
+        if let Some(Metrics { listen }) = config.metrics
+            && listen.port() != 0
+            && config.listen == Some(listen)
+        {
+            return Err(de::Error::custom(format!(
+                "`listen` of `[metrics]` is {listen}, which is `listen` of the requests \
+                 too: each needs an address of its own"
+            )));
+        }
+        Ok(config)
     }
 }
 
@@ -559,6 +580,9 @@ size = "5GB"
 [purge]
 token_file = "/etc/forebay/purge-token"
 
+[metrics]
+listen = "127.0.0.1:6082"
+
 [[route]]
 host = "www.example.com"
 upstream = ["192.0.2.10:8080", "192.0.2.20:8080"]
@@ -608,6 +632,9 @@ late_after = "8s"
                 },
                 purge: Some(Purge {
                     token_file: "/etc/forebay/purge-token".into(),
+                }),
+                metrics: Some(Metrics {
+                    listen: "127.0.0.1:6082".parse().unwrap(),
                 }),
                 routes: vec![
                     Route {
@@ -700,6 +727,7 @@ late_after = "8s"
         .unwrap();
         assert_eq!(config.listen, None);
         assert_eq!(config.purge, None);
+        assert_eq!(config.metrics, None);
         assert_eq!(config.routes[0].host, None);
         assert_eq!(config.routes[0].path, None);
         assert_eq!(config.routes[0].suffix, None);
@@ -715,6 +743,26 @@ late_after = "8s"
         assert_eq!(config.routes[0].body_timeout, None);
         assert_eq!(config.routes[0].late_after, None);
         assert_eq!(config.routes[0].eviction_order, 0);
+    }
+
+    #[test]
+    fn the_metrics_may_share_a_port_only_where_each_listener_gets_its_own() {
+        for (requests, metrics) in [
+            (r#"listen = "127.0.0.1:0""#, "127.0.0.1:0"),
+            (r#"listen = "127.0.0.1:6081""#, "192.0.2.1:6081"),
+            ("", "127.0.0.1:6081"),
+        ] {
+            let text = format!(
+                r#"
+                {requests}
+                cache = {{ dir = "/var/cache/forebay", size = "1GiB" }}
+                metrics = {{ listen = "{metrics}" }}
+                route = [{{ upstream = "origin.example.com:80" }}]
+                "#
+            );
+            let config: Config = text.parse().unwrap();
+            assert_eq!(config.metrics.unwrap().listen.to_string(), metrics);
+        }
     }
 
     #[test]
@@ -1146,6 +1194,23 @@ late_after = "8s"
             ("dir = ", "path = ", "unknown field `path`"),
             ("token_file = ", "token = ", "unknown field `token`"),
             ("path = ", "prefix = ", "unknown field `prefix`"),
+            ("listen = \"127.0.0.1:6082\"", "", "missing field `listen`"),
+            (
+                "listen = \"127.0.0.1:6082\"",
+                "listen = \"127.0.0.1:6082\"\ntoken = \"a\"",
+                "unknown field `token`",
+            ),
+            (
+                "127.0.0.1:6082",
+                "localhost:6082",
+                "listen = \"localhost:6082\"",
+            ),
+            (
+                "127.0.0.1:6082",
+                "127.0.0.1:6081",
+                "`listen` of `[metrics]` is 127.0.0.1:6081, which is `listen` of the \
+                 requests too",
+            ),
             ("size = \"5GB\"", "", "missing field `size`"),
             (
                 "upstream = \"192.0.2.11:8080\"",
