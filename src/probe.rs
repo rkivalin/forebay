@@ -161,7 +161,7 @@ impl Probe {
                 so_far.not_good = 0;
                 so_far.is_told_unsent = false;
                 self.pass(period);
-                if mem::take(&mut so_far.is_told) {
+                if mem::take(&mut so_far.told_in) == period {
                     tracing::info!("{address} is back by its probe for {}", self.what());
                 }
             }
@@ -170,7 +170,7 @@ impl Probe {
                 so_far.is_told_unsent = false;
                 if so_far.not_good >= IN_A_ROW || !self.is_passed_in(period) {
                     self.fail();
-                    if !mem::replace(&mut so_far.is_told, true) {
+                    if mem::replace(&mut so_far.told_in, period) != period {
                         tracing::warn!("{address} fails its probe for {}: {why}", self.what());
                     }
                 }
@@ -263,8 +263,9 @@ fn is_good(status: StatusCode) -> bool {
 struct SoFar {
     /// How many in a row were not good. Those that were not sent do not count.
     not_good: u32,
-    /// Whether the log says that the address fails the probe.
-    is_told: bool,
+    /// The period of the address in which the log says that it fails the probe. 0
+    /// is none.
+    told_in: u64,
     /// Whether it says that the last one was not sent.
     is_told_unsent: bool,
 }

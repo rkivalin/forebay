@@ -1102,10 +1102,11 @@ the address that gave the response where the request waited for the
 upstream. It logs a line when an address goes down and one when it is back.
 It does so too when an address fails a probe, with the `Host` and the path
 of the probe, without its query, and with the status that came or the reason
-why none did, and when the address is back by a good one. The good probe
-that an address needs after it was down gives no line, unless the address
-had failed the probe before. When forebay cannot send a probe it logs why,
-and nothing more of that until it has sent one.
+why none did, and when the address is back by a good one. After an address
+was down that begins anew: the good probe that it needs gives no line, and
+one that is not good gives the line of a failure, also where the address had
+failed the probe before. When forebay cannot send a probe it logs why, and
+nothing more of that until it has sent one.
 
 On SIGTERM forebay stops listening, lets the requests in progress finish
 and leaves. The job that makes a form is abandoned at once and does not

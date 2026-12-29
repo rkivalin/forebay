@@ -465,6 +465,39 @@ async fn an_address_that_goes_down_after_a_probe_does_not_fail_it() {
 }
 
 #[tokio::test]
+async fn an_address_that_failed_and_went_down_is_logged_anew() {
+    for is_good in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let _forebay = start(&route_with_probe(&[address])).await;
+        answer_on(&listener, BAD).await;
+        move_time(10).await;
+        answer_on(&listener, BAD).await;
+        drop(listener);
+        move_time(2).await;
+        let is_down = format!("{address} is down: Connection refused (os error 111)");
+        is_logged(&is_down).await;
+
+        let mut origin = RawOrigin::start_on(TcpListener::bind(address).await.unwrap());
+        is_back(address).await;
+        let status = if is_good { GOOD } else { BAD };
+        answer(probe(&mut origin).await, status).await;
+        let fails = format!("{address} fails its probe for www.example.com/health: {BAD}");
+        let mut expected = vec![fails.clone(), is_down, format!("{address} is back")];
+        if !is_good {
+            expected.push(fails);
+            assert_eq!(lines_of(&[address]), expected);
+            move_time(2).await;
+            answer(probe(&mut origin).await, GOOD).await;
+            expected.push(format!(
+                "{address} is back by its probe for www.example.com/health"
+            ));
+        }
+        assert_eq!(lines_of(&[address]), expected);
+    }
+}
+
+#[tokio::test]
 async fn a_reload_keeps_a_probe_and_what_it_found() {
     let mut first = RawOrigin::start().await;
     let mut second = RawOrigin::start().await;
