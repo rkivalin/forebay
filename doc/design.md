@@ -176,9 +176,9 @@ late_after = "8s"
   that are kept and reused. A name is resolved when a connection is made. A
   connection that carried a HEAD is not used again: an upstream that sends a
   body to a HEAD would have it taken for the next response.
-- A request goes to the first address of the list that is up, and §7 says
-  when it goes on to the next one and when an address is down. An empty
-  list is refused, and so is one that names an address twice.
+- A request is sent only to an address that is up. §7 says when an address
+  is down and when a request goes on to the next one. An empty list is
+  refused, and so is one that names an address twice.
 - `upstream_order` says at which address of the list a request begins. With
   `"list"`, the default, that is the first that is up. With `"turns"` the
   addresses that are up take turns (§7), and so share the requests. The
