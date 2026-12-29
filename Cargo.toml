@@ -14,11 +14,11 @@ flate2 = { version = "1.2.0", default-features = false, features = ["rust_backen
 http-body-util = "0.1.5"
 httpdate = "1.0.4"
 hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "server"] }
-hyper-util = { version = "0.1.22", default-features = false, features = ["client-legacy", "http1", "server-graceful", "tokio"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["client-legacy", "http1", "tokio"] }
 libc = { version = "0.2.192", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = { version = "0.11.3", default-features = false }
-tokio = { version = "1.55.0", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.55.0", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }
@@ -26,4 +26,4 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
 [dev-dependencies]
 http-body-util = { version = "0.1.5", features = ["channel"] }
 tempfile = "3.27.0"
-tokio = { version = "1.55.0", features = ["io-util", "test-util"] }
+tokio = { version = "1.55.0", features = ["test-util"] }

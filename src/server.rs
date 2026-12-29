@@ -8,6 +8,7 @@ use std::{
     net::{self, SocketAddr},
     os::fd::{FromRawFd, OwnedFd, RawFd},
     path::Path,
+    pin::pin,
     process,
     sync::{
         Arc,
@@ -17,10 +18,10 @@ use std::{
 };
 
 use hyper::{server::conn::http1, service::service_fn};
-use hyper_util::{rt::TokioIo, server::graceful::GracefulShutdown};
+use hyper_util::rt::TokioIo;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::oneshot,
+    sync::{oneshot, watch},
     task::{JoinHandle, spawn_blocking},
     time::sleep,
 };
@@ -288,9 +289,11 @@ impl Server {
     /// is over too, which [`running_fetches`](Self::running_fetches) does not
     /// show. It waits for no other fetch, and one that still runs stores
     /// nothing any more. A form that is made is abandoned at once, unless its
-    /// object is just stored with it.
+    /// object is just stored with it. A connection that carries a WebSocket is
+    /// closed at once.
     pub async fn shutdown(self) {
         self.forms.stop();
+        self.handler.close_websockets();
         let _ = self.stop.send(());
         let _ = self.task.await;
         self.store.close().await;
@@ -304,9 +307,10 @@ async fn serve(
     handler: Arc<Handler>,
     mut stopped: oneshot::Receiver<()>,
 ) {
-    let connections = GracefulShutdown::new();
+    // Each connection has a receiver until it is over.
+    let stopping = watch::Sender::new(());
     if let Some(stream) = first {
-        serve_connection(stream, handler.clone(), &connections);
+        serve_connection(stream, handler.clone(), stopping.subscribe());
     }
     loop {
         let accepted = tokio::select! {
@@ -314,7 +318,7 @@ async fn serve(
             _ = &mut stopped => break,
         };
         match accepted {
-            Ok((stream, _)) => serve_connection(stream, handler.clone(), &connections),
+            Ok((stream, _)) => serve_connection(stream, handler.clone(), stopping.subscribe()),
             Err(error) => {
                 tracing::error!("cannot accept a connection: {error}");
                 sleep(ACCEPT_PAUSE).await;
@@ -322,17 +326,29 @@ async fn serve(
         }
     }
     drop(listener);
-    connections.shutdown().await;
+    stopping.send_replace(());
+    stopping.closed().await;
 }
 
-fn serve_connection(stream: TcpStream, handler: Arc<Handler>, connections: &GracefulShutdown) {
+/// Serves a connection in the background until it is closed or carries a
+/// WebSocket. When `stopping` changes, the request in progress is the last.
+fn serve_connection(stream: TcpStream, handler: Arc<Handler>, mut stopping: watch::Receiver<()>) {
     let _ = stream.set_nodelay(true);
     let service = service_fn(move |request| {
         let handler = handler.clone();
         async move { Ok::<_, Infallible>(handler.handle(request).await) }
     });
     let connection = http1::Builder::new().serve_connection(TokioIo::new(stream), service);
-    tokio::spawn(connections.watch(connection));
+    tokio::spawn(async move {
+        let mut connection = pin!(connection.with_upgrades());
+        tokio::select! {
+            _ = connection.as_mut() => {}
+            _ = stopping.changed() => {
+                connection.as_mut().graceful_shutdown();
+                let _ = connection.await;
+            }
+        }
+    });
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use std::{
 };
 
 use hyper::{
-    HeaderMap, Method, StatusCode, Uri,
+    HeaderMap, Method, StatusCode, Uri, Version,
     header::{self, HeaderName, HeaderValue},
 };
 
@@ -689,6 +689,8 @@ pub enum PassReason {
     /// It was looked up and found no object for itself, and what is remembered
     /// says that its response is not stored.
     Remembered,
+    /// It asks for a WebSocket.
+    WebSocket,
 }
 
 /// Says whether a request is looked up or passed.
@@ -698,10 +700,14 @@ pub enum PassReason {
 /// the connection are removed.
 pub fn decide_request(
     method: &Method,
+    version: Version,
     host: &str,
     uri: &Uri,
     headers: &HeaderMap,
 ) -> RequestDecision {
+    if asks_for_websocket(method, version, headers) {
+        return RequestDecision::Pass(PassReason::WebSocket);
+    }
     if !is_get_or_head(method) {
         return RequestDecision::Pass(PassReason::Method);
     }
@@ -720,6 +726,26 @@ pub fn decide_request(
         return RequestDecision::Pass(PassReason::Precondition);
     }
     RequestDecision::LookUp(Key::of_request(host, uri))
+}
+
+/// Whether a request asks for a WebSocket: it is a GET over HTTP/1.1 without a
+/// body, whose `Connection` names `upgrade` and whose `Upgrade` is `websocket`.
+///
+/// `headers` are those that came from the client, before the headers of the
+/// connection are removed.
+pub fn asks_for_websocket(method: &Method, version: Version, headers: &HeaderMap) -> bool {
+    method == Method::GET
+        && version == Version::HTTP_11
+        && !has_body(headers)
+        && members(headers, header::CONNECTION).any(|name| name.eq_ignore_ascii_case(b"upgrade"))
+        && upgrades_to_websocket(headers)
+}
+
+/// Whether the `Upgrade` of a message is `websocket` and nothing else, in any
+/// case.
+pub fn upgrades_to_websocket(headers: &HeaderMap) -> bool {
+    only_line(headers, header::UPGRADE)
+        .is_some_and(|protocol| protocol.trim_ascii().eq_ignore_ascii_case(b"websocket"))
 }
 
 /// What a request that was looked up and is passed asks the upstream for.
@@ -2280,6 +2306,7 @@ mod tests {
         for &(method, uri, lines, key) in cases {
             let decision = decide_request(
                 &method.parse().unwrap(),
+                Version::HTTP_11,
                 "www.example.com",
                 &uri.parse().unwrap(),
                 &headers(lines),
@@ -2288,6 +2315,68 @@ mod tests {
                 panic!("{method} {uri} {lines:?} is {decision:?}");
             };
             assert_eq!(found.as_str(), key, "{method} {uri} {lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_get_whose_connection_is_to_be_upgraded_to_a_websocket_is_passed() {
+        let asking = ["connection: upgrade", "upgrade: websocket"];
+        let http_1_1 = Version::HTTP_11;
+        let cases: &[(&str, Version, &[&str], bool)] = &[
+            ("GET", http_1_1, &asking, true),
+            (
+                "GET",
+                http_1_1,
+                &["connection: keep-alive,UPGRADE ", "upgrade: WebSocket "],
+                true,
+            ),
+            (
+                "GET",
+                http_1_1,
+                &[
+                    "connection: keep-alive",
+                    "connection: Upgrade",
+                    "upgrade: websocket",
+                    "content-length: 0",
+                    "authorization: Basic YTpi",
+                ],
+                true,
+            ),
+            ("GET", Version::HTTP_10, &asking, false),
+            ("HEAD", http_1_1, &asking, false),
+            ("POST", http_1_1, &asking, false),
+            ("GET", http_1_1, &["upgrade: websocket"], false),
+            ("GET", http_1_1, &["connection: upgrade"], false),
+            (
+                "GET",
+                http_1_1,
+                &["connection: upgrades", "upgrade: websocket"],
+                false,
+            ),
+        ];
+        let ends_otherwise = [
+            &["upgrade: h2c"][..],
+            &["upgrade: websocket, h2c"],
+            &["upgrade: websocket", "upgrade: h2c"],
+            &["upgrade: websocket/13"],
+            &["upgrade:"],
+            &["upgrade: websocket", "content-length: 1"],
+            &["upgrade: websocket", "transfer-encoding: chunked"],
+        ]
+        .map(|lines| [&["connection: upgrade"], lines].concat());
+        let ends_otherwise = ends_otherwise
+            .iter()
+            .map(|lines| ("GET", http_1_1, &lines[..], false));
+        for (method, version, lines, expected) in cases.iter().copied().chain(ends_otherwise) {
+            let decision = decide_request(
+                &method.parse().unwrap(),
+                version,
+                "www.example.com",
+                &"/".parse().unwrap(),
+                &headers(lines),
+            );
+            let is_passed_so = decision == RequestDecision::Pass(PassReason::WebSocket);
+            assert_eq!(is_passed_so, expected, "{method} {version:?} {lines:?}");
         }
     }
 
@@ -2462,6 +2551,7 @@ mod tests {
         for &(method, lines, reason) in cases {
             let decision = decide_request(
                 &method.parse().unwrap(),
+                Version::HTTP_11,
                 "www.example.com",
                 &Uri::from_static("/"),
                 &headers(lines),

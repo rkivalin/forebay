@@ -97,6 +97,9 @@ from them, it says so, and the design holds.
   one at a time, the thread of the lowest priority, which decodes or
   compresses and does nothing else, and the memory of the bodies that gave no
   identity form.
+- `src/websocket.rs` has the connections that carry a WebSocket: it copies the
+  bytes of a client to an upstream and back until both have ended or one has
+  failed, sets keepalive on both, and closes them all when forebay stops.
 - `src/handler.rs` answers one request: from the object that its values for the
   names of the key give, fresh or stale, from a fetch, with a pass, also where
   no form of the object answers it or the response to one like it was not
@@ -185,8 +188,8 @@ Conventional commits: `type(scope): summary`, e.g.
   `build`, `ci`, `chore`.
 - `scope` is the module touched: `config`, `server`, `route`, `policy`,
   `store`, `index`, `upstream`, `probe`, `unstored`, `fetch`, `forms`,
-  `handler`, `token`. Reuse the scopes already in `git log`, and leave the scope
-  out when a change spans several.
+  `websocket`, `handler`, `token`. Reuse the scopes already in `git log`, and
+  leave the scope out when a change spans several.
 - The summary is imperative, starts in lower case, has no final period and
   keeps the whole line within 72 characters. It says what the commit does,
   not how.

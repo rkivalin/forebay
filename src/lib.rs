@@ -15,6 +15,7 @@ pub mod store;
 pub mod token;
 mod unstored;
 mod upstream;
+mod websocket;
 
 /// Gives the time of day. What depends on it asks this and nothing else.
 pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;

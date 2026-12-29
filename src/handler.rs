@@ -17,6 +17,7 @@ use hyper::{
     body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint},
     header::{self, HeaderValue},
     http::uri::Authority,
+    upgrade,
 };
 use tokio::time::Instant;
 
@@ -39,6 +40,7 @@ use crate::{
     token::Token,
     unstored::Recalled,
     upstream::{RouteAddresses, Upstreams},
+    websocket::WebSockets,
 };
 
 /// A response that forebay makes itself: its status and its text.
@@ -198,6 +200,7 @@ pub struct Handler {
     clock: Clock,
     forms: Queue,
     fetcher: Fetcher,
+    websockets: WebSockets,
 }
 
 impl Handler {
@@ -215,6 +218,7 @@ impl Handler {
             forms,
             store,
             clock,
+            websockets: WebSockets::new(),
         }
     }
 
@@ -230,6 +234,12 @@ impl Handler {
 
     pub fn running_fetches(&self) -> usize {
         self.fetcher.running()
+    }
+
+    /// Closes every connection that carries a WebSocket, and each that begins to
+    /// from here on.
+    pub fn close_websockets(&self) {
+        self.websockets.close();
     }
 
     pub async fn handle(&self, request: Request<Incoming>) -> Response<Body> {
@@ -256,7 +266,7 @@ impl Handler {
     /// forebay makes itself.
     async fn answer(
         &self,
-        request: Request<Incoming>,
+        mut request: Request<Incoming>,
         log: &mut LogLine,
     ) -> Result<Response<Content>, OwnResponse> {
         let host = host(&request)?.to_owned();
@@ -272,12 +282,21 @@ impl Handler {
         if is_purge {
             return self.purge(&host, request.uri(), log).await;
         }
-        let decision =
-            policy::decide_request(request.method(), &host, request.uri(), request.headers());
+        let decision = policy::decide_request(
+            request.method(),
+            request.version(),
+            &host,
+            request.uri(),
+            request.headers(),
+        );
         let (response, member) = match decision {
             RequestDecision::Pass(reason) => {
                 log.cache = Some("pass");
-                let response = self.pass(request, &to, log).await?.response;
+                let client = upgrade::on(&mut request);
+                let mut response = self.pass(request, &to, log).await?.response;
+                if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                    self.websockets.join(client, upgrade::on(&mut response));
+                }
                 let member = passed(reason, response.status());
                 (response.map(Content::Upstream), member)
             }
@@ -975,6 +994,7 @@ fn passed(reason: PassReason, status: StatusCode) -> Member {
         PassReason::Connection => "connection",
         PassReason::Precondition => "precondition",
         PassReason::Remembered => "remembered",
+        PassReason::WebSocket => "websocket",
     };
     Member {
         detail: Some(detail),

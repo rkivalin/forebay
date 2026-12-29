@@ -127,7 +127,7 @@ pub enum NoResponse {
     UnreadableHead,
     /// The head did not arrive in time.
     NotInTime,
-    /// The upstream switched to another protocol.
+    /// The upstream switched to a protocol that it was not asked for.
     SwitchedProtocol,
     /// The response has a transfer coding other than chunked.
     UnknownCoding,
@@ -143,8 +143,9 @@ impl NoResponse {
 
 /// What an upstream gave.
 pub struct Answer {
-    /// It is without the headers of the connection, and has the time when it
-    /// came as its `Date` where the upstream gave none.
+    /// It is without the headers of the connection, but for the two that a 101
+    /// has, and has the time when it came as its `Date` where the upstream gave
+    /// none.
     pub response: Response<UpstreamBody>,
     /// What it means to a fetch.
     pub decision: FetchDecision,
@@ -847,11 +848,11 @@ impl Fetcher {
         }
     }
 
-    /// The client for the first try of a request with this method. A connection
-    /// that carried a HEAD is not used again: a body that the upstream sends to
-    /// it would be taken for the next response.
-    fn client_for(&self, method: &Method) -> &Client<HttpConnector, RequestBody> {
-        if method == Method::HEAD {
+    /// The client for the first try of a request. A connection that carried a HEAD
+    /// is not used again: a body that the upstream sends to it would be taken for
+    /// the next response. Nor is one on which a WebSocket was asked for.
+    fn client_for(&self, request: &Request<()>) -> &Client<HttpConnector, RequestBody> {
+        if request.method() == Method::HEAD || asks_for_websocket(request) {
             &self.unpooled
         } else {
             &self.client
@@ -898,7 +899,7 @@ impl Fetcher {
         listed: &Listed,
         revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
-        let client = self.client_for(request.method());
+        let client = self.client_for(request);
         let send = async |client| {
             self.send_with(client, request, &mut None, to, listed, revalidated)
                 .await
@@ -915,6 +916,9 @@ impl Fetcher {
     /// before the head of a response has arrived, and goes on to the next
     /// address as a fetch does. Any other request goes on, with its body, only
     /// when the connection to an address does not open.
+    ///
+    /// A 101 answers only a request for a WebSocket, and has the upgrade of the
+    /// connection to the upstream.
     pub async fn send(
         &self,
         request: Request<Incoming>,
@@ -926,7 +930,7 @@ impl Fetcher {
         let (head, body) = request.into_parts();
         let request = Request::from_parts(head, ());
         let mut body = Some(body);
-        let client = self.client_for(request.method());
+        let client = self.client_for(&request);
         let mut given = Err(NoResponse::NotOpened);
         for listed in to.upstream.for_request() {
             given = self
@@ -956,6 +960,7 @@ impl Fetcher {
         }: &Listed,
         revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
+        let asks_for_websocket = asks_for_websocket(request);
         let mut request = request.clone();
         let host = to.host.as_ref().unwrap_or(own_host).clone();
         request.headers_mut().insert(header::HOST, host);
@@ -969,6 +974,9 @@ impl Fetcher {
                 header::TRANSFER_ENCODING,
                 HeaderValue::from_static("chunked"),
             );
+        }
+        if asks_for_websocket {
+            add_websocket(request.headers_mut());
         }
 
         let codings = policy::accepted_codings(request.headers());
@@ -1003,7 +1011,9 @@ impl Fetcher {
             }
         };
         let arrived = (self.clock)();
-        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let is_switched = response.status() == StatusCode::SWITCHING_PROTOCOLS;
+        if is_switched && !(asks_for_websocket && policy::upgrades_to_websocket(response.headers()))
+        {
             return Err(NoResponse::SwitchedProtocol);
         }
         if has_unknown_coding(response.headers()) {
@@ -1026,6 +1036,9 @@ impl Fetcher {
         let vary = Names::of_vary(headers);
         *response.version_mut() = Version::HTTP_11;
         remove_connection_headers(response.headers_mut());
+        if is_switched {
+            add_websocket(response.headers_mut());
+        }
         add_date(response.headers_mut(), arrived);
         let response = response.map(|incoming| UpstreamBody {
             incoming,
@@ -1649,6 +1662,17 @@ pub fn add_date(headers: &mut HeaderMap, now: SystemTime) {
     headers.entry(header::DATE).or_insert_with(|| {
         HeaderValue::from_str(&httpdate::fmt_http_date(now)).expect("a date is visible ASCII")
     });
+}
+
+fn asks_for_websocket(request: &Request<()>) -> bool {
+    policy::asks_for_websocket(request.method(), request.version(), request.headers())
+}
+
+/// Adds the headers of the connection with which a request asks for a WebSocket
+/// and a 101 agrees to it.
+fn add_websocket(headers: &mut HeaderMap) {
+    headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
 }
 
 fn remove_connection_headers(headers: &mut HeaderMap) {

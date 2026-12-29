@@ -35,6 +35,7 @@ mod turns;
 mod unstored;
 mod upstream_host;
 mod variants;
+mod websocket;
 
 use std::{
     convert::Infallible,
