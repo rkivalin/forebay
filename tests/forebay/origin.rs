@@ -162,7 +162,11 @@ pub struct RawExchange {
 
 impl RawOrigin {
     pub async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_on(TcpListener::bind("127.0.0.1:0").await.unwrap())
+    }
+
+    /// Starts one that takes the connections of `listener`.
+    pub fn start_on(listener: TcpListener) -> Self {
         let address = listener.local_addr().unwrap();
         let (sender, exchanges) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -189,6 +193,14 @@ impl RawOrigin {
 
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Fails the test when a request has come.
+    #[track_caller]
+    pub fn got_nothing(&mut self) {
+        if let Ok(exchange) = self.exchanges.try_recv() {
+            panic!("the origin got {:?}", exchange.line);
+        }
     }
 
     /// The next request, in the order in which they came. The test fails when

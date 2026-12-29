@@ -4,21 +4,23 @@
 use std::{
     collections::HashMap,
     error::Error,
-    io, iter,
-    sync::{
-        Arc, Mutex, PoisonError, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    io, iter, mem,
+    net::SocketAddr,
+    sync::{Arc, Mutex, PoisonError, Weak},
     time::Duration,
 };
 
 use hyper::{header::HeaderValue, http::uri::Authority};
 use tokio::{
     net::{TcpStream, lookup_host},
+    sync::watch,
     time::{sleep, timeout},
 };
 
-use crate::config::UpstreamOrder;
+use crate::{
+    config::UpstreamOrder,
+    probe::{Probe, ProbeId, Probing, RouteProbe},
+};
 
 /// How long a connection to an address has to open.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -26,6 +28,9 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long forebay waits before each connection of its own to an address that
 /// is down.
 const PAUSE: Duration = Duration::from_secs(2);
+
+/// Why there is always something that says whether an address is up.
+const HAS_SENDER: &str = "the address has the sender";
 
 /// What an address does when no connection to it opens. Every other kind of
 /// error may be a shortage of forebay's own.
@@ -53,12 +58,13 @@ struct Lists {
 }
 
 /// What a route says of its addresses.
-#[derive(Clone, Copy)]
 pub struct RouteAddresses<'a> {
     /// There is at least one.
     pub upstream: &'a [Authority],
     pub order: UpstreamOrder,
     pub backup: &'a [Authority],
+    /// What probes each address of the two lists, if anything does.
+    pub probe: Option<RouteProbe<'a>>,
 }
 
 /// An address as the list of a route has it.
@@ -67,52 +73,126 @@ pub struct Listed {
     /// What the address gets as `Host` where that is to be its own: its name as
     /// this list writes it, or its IP address, with the port unless that is 80.
     pub host: HeaderValue,
+    probe: Option<Arc<Probe>>,
 }
 
 impl Listed {
+    /// Whether the address is up for the route: it is not down, and does not fail
+    /// the probe of the route.
     fn is_up(&self) -> bool {
-        !self.address.is_down.load(Ordering::Acquire)
+        self.address.period().is_some_and(|period| {
+            let probe = self.probe.as_ref();
+            probe.is_none_or(|probe| probe.is_passed_in(period))
+        })
+    }
+}
+
+/// The upstreams of the routes, and the probes of their addresses, which go on
+/// until this is dropped.
+#[derive(Default)]
+pub struct Upstreams {
+    /// In the order of the routes.
+    of_routes: Vec<Upstream>,
+    probing: HashMap<ProbeId, Arc<Probing>>,
+}
+
+impl Upstreams {
+    /// An upstream for each of `routes`, whose turns begin at the first address.
+    /// An address is the same one in each route that names it, and the one that
+    /// `known` has, if that does. Any other is up. Likewise for a probe: one of
+    /// `known` goes on, also when that is dropped, and the first of any other goes
+    /// out at once. A probe has the shortest of the intervals that its routes give.
+    pub fn new<'a>(routes: impl IntoIterator<Item = RouteAddresses<'a>>, known: &Self) -> Self {
+        let mut named = Named::new(known);
+        let of_routes = routes.into_iter().map(|route| {
+            let last_turn = match route.order {
+                UpstreamOrder::List => None,
+                UpstreamOrder::Turns => Some(Mutex::new(route.upstream.len() - 1)),
+            };
+            let probe = route.probe.as_ref();
+            Upstream(Arc::new(Lists {
+                addresses: named.list(route.upstream, probe),
+                backups: named.list(route.backup, probe),
+                last_turn,
+            }))
+        });
+        let of_routes = of_routes.collect();
+        let probing = named.probes.into_iter().map(|(id, (probe, interval))| {
+            probe.set_interval(interval);
+            let known = known.probing.get(&id).cloned();
+            (id, known.unwrap_or_else(|| Arc::new(probe.start())))
+        });
+        Self {
+            of_routes,
+            probing: probing.collect(),
+        }
+    }
+
+    /// That of the route at this place.
+    pub fn of_route(&self, at: usize) -> &Upstream {
+        &self.of_routes[at]
+    }
+}
+
+/// The addresses and the probes that the routes name, each once.
+struct Named<'a> {
+    known: &'a Upstreams,
+    /// Those of `known` too.
+    addresses: HashMap<Authority, Arc<Address>>,
+    /// Each with the shortest interval so far.
+    probes: HashMap<ProbeId, (Arc<Probe>, Duration)>,
+}
+
+impl<'a> Named<'a> {
+    fn new(known: &'a Upstreams) -> Self {
+        let lists = known.of_routes.iter().map(|upstream| &*upstream.0);
+        let listed = lists.flat_map(|lists| lists.addresses.iter().chain(&lists.backups));
+        let addresses = listed.map(|listed| listed.address.clone());
+        Self {
+            known,
+            addresses: addresses
+                .map(|address| (address.authority.clone(), address))
+                .collect(),
+            probes: HashMap::new(),
+        }
+    }
+
+    fn list(&mut self, addresses: &[Authority], of_route: Option<&RouteProbe<'_>>) -> Vec<Listed> {
+        let listed = |authority: &Authority| {
+            let known = self.addresses.entry(authority.clone());
+            let address = known.or_insert_with(|| Arc::new(Address::new(authority.clone())));
+            let (address, host) = (address.clone(), own_host(authority));
+            let probe = of_route.map(|of_route| self.probe(&address, &host, of_route));
+            Listed {
+                address,
+                host,
+                probe,
+            }
+        };
+        addresses.iter().map(listed).collect()
+    }
+
+    fn probe(
+        &mut self,
+        address: &Arc<Address>,
+        own_host: &HeaderValue,
+        of_route: &RouteProbe<'_>,
+    ) -> Arc<Probe> {
+        let host = of_route.host.as_ref().unwrap_or(own_host);
+        let id = ProbeId::new(&address.authority, host, of_route.target);
+        let (probe, shortest) = self.probes.entry(id).or_insert_with_key(|id| {
+            let probe = match self.known.probing.get(id) {
+                Some(probing) => probing.probe().clone(),
+                None => Arc::new(Probe::new(address.clone(), host, of_route.target)),
+            };
+            (probe, of_route.interval)
+        });
+        *shortest = of_route.interval.min(*shortest);
+        probe.clone()
     }
 }
 
 impl Upstream {
-    /// An upstream for each of `routes`, whose turns begin at the first address.
-    /// An address is the same one in each route that names it, and the one that
-    /// `known` has, if one of those does. Any other is up.
-    pub fn for_each<'a>(
-        routes: impl IntoIterator<Item = RouteAddresses<'a>>,
-        known: &[Self],
-    ) -> Vec<Self> {
-        let mut known: HashMap<_, _> = known
-            .iter()
-            .flat_map(|upstream| upstream.0.addresses.iter().chain(&upstream.0.backups))
-            .map(|listed| (listed.address.authority.clone(), listed.address.clone()))
-            .collect();
-        let mut address = |authority: &Authority| {
-            let address = known
-                .entry(authority.clone())
-                .or_insert_with(|| Arc::new(Address::new(authority.clone())));
-            Listed {
-                address: address.clone(),
-                host: own_host(authority),
-            }
-        };
-        routes
-            .into_iter()
-            .map(|route| {
-                let last_turn = match route.order {
-                    UpstreamOrder::List => None,
-                    UpstreamOrder::Turns => Some(Mutex::new(route.upstream.len() - 1)),
-                };
-                Self(Arc::new(Lists {
-                    addresses: route.upstream.iter().map(&mut address).collect(),
-                    backups: route.backup.iter().map(&mut address).collect(),
-                    last_turn,
-                }))
-            })
-            .collect()
-    }
-
     /// The addresses that are up, in the order in which one request asks them.
     /// The backups come last. Each is looked at only when the request comes to it.
     /// Where the addresses have turns, each call takes one.
@@ -146,14 +226,27 @@ impl Upstream {
 /// One address of the upstreams.
 pub struct Address {
     authority: Authority,
-    is_down: AtomicBool,
+    reach: watch::Sender<Reach>,
+}
+
+/// Whether connections to an address open.
+#[derive(Clone, Copy)]
+struct Reach {
+    is_down: bool,
+    /// Which one it is of the periods from when the address is up until it is up
+    /// again. The first is 1.
+    period: u64,
 }
 
 impl Address {
     fn new(authority: Authority) -> Self {
+        let reach = Reach {
+            is_down: false,
+            period: 1,
+        };
         Self {
             authority,
-            is_down: AtomicBool::new(false),
+            reach: watch::Sender::new(reach),
         }
     }
 
@@ -162,15 +255,42 @@ impl Address {
         &self.authority
     }
 
+    /// The number of the period in which the address is up, or `None` while it is
+    /// down. It has another number each time that it is back, and none is 0.
+    pub fn period(&self) -> Option<u64> {
+        let reach = *self.reach.borrow();
+        (!reach.is_down).then_some(reach.period)
+    }
+
+    /// Returns when the address is up, with the number of the period.
+    pub async fn is_up(&self) -> u64 {
+        let mut reach = self.reach.subscribe();
+        let up = reach.wait_for(|reach| !reach.is_down).await;
+        up.expect(HAS_SENDER).period
+    }
+
+    /// Returns when the address has gone down since this period.
+    pub async fn is_down_since(&self, period: u64) {
+        let mut reach = self.reach.subscribe();
+        let down = reach.wait_for(|reach| reach.is_down || reach.period != period);
+        down.await.expect(HAS_SENDER);
+    }
+
     /// Takes note that a connection to it did not open. `error` is that of the
     /// client. When it tells what the address did, the address is down from here
     /// on, until a connection that forebay tries by itself opens. Any other
     /// error changes nothing.
     pub fn did_not_open(self: &Arc<Self>, error: &(dyn Error + 'static)) {
-        let Some(fault) = fault(error) else {
-            return;
-        };
-        if self.is_down.swap(true, Ordering::AcqRel) {
+        if let Some(fault) = fault(error) {
+            self.goes_down(fault);
+        }
+    }
+
+    fn goes_down(self: &Arc<Self>, fault: &io::Error) {
+        let has_gone_down = self
+            .reach
+            .send_if_modified(|reach| !mem::replace(&mut reach.is_down, true));
+        if !has_gone_down {
             return;
         }
         if fault.kind() == io::ErrorKind::TimedOut && fault.raw_os_error().is_none() {
@@ -182,20 +302,46 @@ impl Address {
         tokio::spawn(put_back(Arc::downgrade(self)));
     }
 
-    /// Whether a connection opens. It is closed at once. Where a name has
-    /// several IP addresses, they share the time that it has.
-    async fn opens(&self) -> bool {
-        let Ok(found) = lookup_host(self.authority.as_str()).await else {
-            return false;
-        };
-        let found: Vec<_> = found.collect();
-        for &address in &found {
+    fn comes_back(&self) {
+        self.reach.send_modify(|reach| {
+            *reach = Reach {
+                is_down: false,
+                period: reach.period + 1,
+            }
+        });
+    }
+
+    /// The IP addresses to connect to.
+    pub async fn look_up(&self) -> io::Result<Vec<SocketAddr>> {
+        Ok(lookup_host(self.authority.as_str()).await?.collect())
+    }
+
+    /// Opens a connection of forebay's own, to one of the IP addresses that
+    /// [`look_up`](Self::look_up) gave. They share the time that it has. When none
+    /// opens, the address is down from here on, if the last error tells what the
+    /// address did.
+    pub async fn connect(self: &Arc<Self>, found: &[SocketAddr]) -> io::Result<TcpStream> {
+        let mut last = io::Error::other("the name has no address");
+        for &address in found {
             let share = CONNECT_TIMEOUT / found.len() as u32;
-            if let Ok(Ok(_)) = timeout(share, TcpStream::connect(address)).await {
-                return true;
+            match timeout(share, TcpStream::connect(address)).await {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(error)) => last = error,
+                Err(late) => last = late.into(),
             }
         }
-        false
+        if FAULTS.contains(&last.kind()) {
+            self.goes_down(&last);
+        }
+        Err(last)
+    }
+
+    /// Whether a connection opens. It is closed at once.
+    async fn opens(self: &Arc<Self>) -> bool {
+        match self.look_up().await {
+            Ok(found) => self.connect(&found).await.is_ok(),
+            Err(_) => false,
+        }
     }
 }
 
@@ -228,7 +374,7 @@ async fn put_back(address: Weak<Address>) {
         };
         if address.opens().await {
             tracing::info!("{} is back", address.authority);
-            address.is_down.store(false, Ordering::Release);
+            address.comes_back();
             return;
         }
     }
@@ -241,6 +387,8 @@ mod tests {
         sync::Barrier,
         thread,
     };
+
+    use hyper::http::uri::PathAndQuery;
 
     use super::*;
 
@@ -295,9 +443,14 @@ mod tests {
                 upstream,
                 order: *order,
                 backup,
+                probe: None,
             });
-        let upstreams = Upstream::for_each(routes, known);
-        upstreams.try_into().ok().unwrap()
+        let known = Upstreams {
+            of_routes: known.to_vec(),
+            ..Upstreams::default()
+        };
+        let upstreams = Upstreams::new(routes, &known);
+        upstreams.of_routes.try_into().ok().unwrap()
     }
 
     /// What the next request asks if it goes on after each address.
@@ -312,7 +465,14 @@ mod tests {
         } = &*upstream.0;
         let mut listed = addresses.iter().chain(backups);
         let listed = listed.find(|listed| listed.host == host).unwrap();
-        listed.address.is_down.store(is_down, Ordering::Release);
+        if is_down {
+            listed
+                .address
+                .reach
+                .send_modify(|reach| reach.is_down = true);
+        } else {
+            listed.address.comes_back();
+        }
     }
 
     const THREE: &[&str] = &["a:80", "b:80", "c:80"];
@@ -440,6 +600,150 @@ mod tests {
             assert_eq!(asked.next().unwrap().host, "c");
             assert!(asked.next().is_none());
         }
+    }
+
+    /// What a route with this probe says of the addresses `a` and `b`, and of the
+    /// backup `c`.
+    fn with_probe<'a>(
+        lists: &'a [Vec<Authority>; 2],
+        order: UpstreamOrder,
+        target: &'a PathAndQuery,
+        host: Option<&'static str>,
+        seconds: u64,
+    ) -> RouteAddresses<'a> {
+        RouteAddresses {
+            upstream: &lists[0],
+            order,
+            backup: &lists[1],
+            probe: Some(RouteProbe {
+                target,
+                host: host.map(HeaderValue::from_static),
+                interval: Duration::from_secs(seconds),
+            }),
+        }
+    }
+
+    fn lists() -> [Vec<Authority>; 2] {
+        [&["a:80", "b:80"][..], &["c:80"]].map(|names| {
+            let names = names.iter().map(|&name| Authority::from_static(name));
+            names.collect()
+        })
+    }
+
+    /// The probe that the route has for its address with this host.
+    fn probe_of<'a>(upstream: &'a Upstream, host: &str) -> &'a Arc<Probe> {
+        let mut listed = upstream.0.addresses.iter().chain(&upstream.0.backups);
+        let listed = listed.find(|listed| listed.host == host).unwrap();
+        listed.probe.as_ref().unwrap()
+    }
+
+    // None of the probes below is sent, as the test never waits.
+
+    #[tokio::test]
+    async fn an_address_that_fails_the_probe_of_a_route_is_not_up_for_it() {
+        let lists = lists();
+        let (health, other) = (
+            PathAndQuery::from_static("/health"),
+            PathAndQuery::from_static("/other"),
+        );
+        let host = Some("www.example.com");
+        for order in [UpstreamOrder::List, UpstreamOrder::Turns] {
+            let of_other = with_probe(&lists, order, &other, host, 10);
+            let without = RouteAddresses {
+                probe: None,
+                ..with_probe(&lists, order, &other, host, 10)
+            };
+            let routes = [
+                with_probe(&lists, order, &health, host, 10),
+                of_other,
+                without,
+            ];
+            let upstreams = Upstreams::new(routes, &Upstreams::default());
+            let [upstream, others @ ..] = &upstreams.of_routes[..] else {
+                unreachable!()
+            };
+            assert_eq!(next(upstream), ["a", "b", "c"]);
+            probe_of(upstream, "a").fail();
+            assert_eq!(next(upstream), ["b", "c"]);
+            assert_eq!(next(upstream), ["b", "c"]);
+            for other in others {
+                assert_eq!(next(other), ["a", "b", "c"]);
+            }
+            probe_of(upstream, "b").fail();
+            assert_eq!(next(upstream), ["c"]);
+            probe_of(upstream, "c").fail();
+            assert_eq!(next(upstream), [""; 0]);
+            probe_of(upstream, "b").pass(1);
+            assert_eq!(next(upstream), ["b"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_that_was_down_needs_a_good_probe_of_that_time() {
+        let lists = lists();
+        let health = PathAndQuery::from_static("/health");
+        let route = || with_probe(&lists, UpstreamOrder::List, &health, None, 10);
+        let upstreams = Upstreams::new([route()], &Upstreams::default());
+        let upstream = upstreams.of_route(0);
+        let [before, probe] = ["b", "a"].map(|host| probe_of(upstream, host));
+        assert!(before.is_passed_in(1));
+        set_down(upstream, "a", true);
+        probe.pass(1);
+        assert_eq!(next(upstream), ["b", "c"]);
+        set_down(upstream, "a", false);
+        assert_eq!(next(upstream), ["b", "c"]);
+        probe.pass(1);
+        assert_eq!(next(upstream), ["b", "c"], "the probe is of before");
+        probe.pass(2);
+        assert_eq!(next(upstream), ["a", "b", "c"]);
+
+        // A probe that is new while the address is down needs a good one too.
+        set_down(upstream, "b", true);
+        let other = PathAndQuery::from_static("/other");
+        let of_other = with_probe(&lists, UpstreamOrder::List, &other, None, 10);
+        let upstreams = Upstreams::new([of_other], &upstreams);
+        let upstream = upstreams.of_route(0);
+        assert_eq!(next(upstream), ["a", "c"]);
+        set_down(upstream, "b", false);
+        assert_eq!(next(upstream), ["a", "c"]);
+    }
+
+    #[tokio::test]
+    async fn routes_share_a_probe_with_the_same_address_host_and_path() {
+        let lists = lists();
+        let health = PathAndQuery::from_static("/health");
+        let with_query = PathAndQuery::from_static("/health?all");
+        let order = UpstreamOrder::List;
+        let host = Some("www.example.com");
+        let routes = [
+            with_probe(&lists, order, &health, host, 30),
+            with_probe(&lists, order, &health, Some("WWW.example.com"), 20),
+            with_probe(&lists, order, &health, host, 40),
+            with_probe(&lists, order, &health, Some("files.example.com"), 10),
+            with_probe(&lists, order, &with_query, host, 10),
+            with_probe(&lists, order, &health, None, 10),
+        ];
+        let known = Upstreams::new(routes, &Upstreams::default());
+        assert_eq!(known.probing.len(), 4 * 3);
+        let probe = |upstreams: &Upstreams, at| probe_of(upstreams.of_route(at), "a").clone();
+        let first = probe(&known, 0);
+        assert_eq!(first.interval(), Duration::from_secs(20));
+        for (at, is_same) in [(1, true), (2, true), (3, false), (4, false), (5, false)] {
+            assert_eq!(Arc::ptr_eq(&probe(&known, at), &first), is_same, "{at}");
+        }
+
+        // The next configuration keeps it, and what it found.
+        first.fail();
+        let routes = [
+            with_probe(&lists, order, &with_query, Some("files.example.com"), 10),
+            with_probe(&lists, order, &health, host, 60),
+        ];
+        let upstreams = Upstreams::new(routes, &known);
+        assert_eq!(upstreams.probing.len(), 2 * 3);
+        assert!(Arc::ptr_eq(&probe(&upstreams, 1), &first));
+        assert_eq!(first.interval(), Duration::from_secs(60));
+        assert_eq!(next(upstreams.of_route(0)), ["a", "b", "c"]);
+        assert_eq!(next(upstreams.of_route(1)), ["b", "c"]);
     }
 
     #[test]

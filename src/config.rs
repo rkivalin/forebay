@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use hyper::http::uri::Authority;
+use hyper::http::uri::{Authority, PathAndQuery};
 use serde::{
     Deserialize, Deserializer,
     de::{self, SeqAccess, Visitor},
@@ -78,6 +78,15 @@ pub struct Route {
     pub upstream_backup: Vec<Authority>,
     #[serde(default, deserialize_with = "upstream_host")]
     pub upstream_host: UpstreamHost,
+    /// What forebay asks each address for by itself, to learn whether it is well.
+    /// `None` has it ask nothing. A route with one has a `host` too, unless each
+    /// address gets its own as `Host`.
+    #[serde(default, deserialize_with = "probe")]
+    pub probe: Option<PathAndQuery>,
+    /// How often it does so, if not as often as by default. It is above zero, and
+    /// there only with a `probe`.
+    #[serde(default, deserialize_with = "probe_interval")]
+    pub probe_interval: Option<Duration>,
     /// How long a 200 is fresh that does not say so itself. `None` leaves such
     /// a response out of the cache.
     #[serde(default, deserialize_with = "lifetime")]
@@ -189,6 +198,20 @@ fn routes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Route>, D::E
             return Err(de::Error::custom(format!(
                 "`upstream_backup` of route {} names \"{address}\", which its \
                  `upstream` names too: an address may be there once",
+                at + 1
+            )));
+        }
+        if route.probe.is_none() && route.probe_interval.is_some() {
+            return Err(de::Error::custom(format!(
+                "route {} has a `probe_interval` and no `probe`",
+                at + 1
+            )));
+        }
+        let has_host = route.host.is_some() || route.upstream_host == UpstreamHost::Address;
+        if route.probe.is_some() && !has_host {
+            return Err(de::Error::custom(format!(
+                "route {} has a `probe` and no `host` to send with it: it needs one, \
+                 or `upstream_host = \"address\"`",
                 at + 1
             )));
         }
@@ -424,6 +447,30 @@ fn upstream_host<'de, D: Deserializer<'de>>(deserializer: D) -> Result<UpstreamH
     }
 }
 
+fn probe<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<PathAndQuery>, D::Error> {
+    let probe = String::deserialize(deserializer)?;
+    let parsed = parse_target(&probe).ok_or_else(|| {
+        de::Error::custom(format!(
+            "`probe` is {probe:?}: it must be a path that begins with \"/\", with a \
+             query if it needs one, and have no \"#\", no white space and nothing \
+             that has to be percent-encoded"
+        ))
+    })?;
+    Ok(Some(parsed))
+}
+
+fn parse_target(target: &str) -> Option<PathAndQuery> {
+    let is_sent_as_written =
+        target.starts_with('/') && target.bytes().all(|b| b.is_ascii_graphic() && b != b'#');
+    is_sent_as_written.then(|| target.parse().ok())?
+}
+
+fn probe_interval<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Duration>, D::Error> {
+    duration_above_zero("probe_interval", deserializer)
+}
+
 fn eviction_order<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
     deserializer.deserialize_any(EvictionOrder)
 }
@@ -517,6 +564,8 @@ host = "www.example.com"
 upstream = ["192.0.2.10:8080", "192.0.2.20:8080"]
 upstream_order = "turns"
 upstream_backup = "192.0.2.30:8080"
+probe = "/health"
+probe_interval = "5s"
 
 [[route]]
 host = "files.example.com"
@@ -572,6 +621,8 @@ late_after = "8s"
                         upstream_order: UpstreamOrder::Turns,
                         upstream_backup: vec![Authority::from_static("192.0.2.30:8080")],
                         upstream_host: UpstreamHost::Request,
+                        probe: Some(PathAndQuery::from_static("/health")),
+                        probe_interval: Some(Duration::from_secs(5)),
                         lifetime: None,
                         stale_while_revalidate: None,
                         stale_if_error: None,
@@ -588,6 +639,8 @@ late_after = "8s"
                         upstream_order: UpstreamOrder::List,
                         upstream_backup: Vec::new(),
                         upstream_host: UpstreamHost::Request,
+                        probe: None,
+                        probe_interval: None,
                         lifetime: None,
                         stale_while_revalidate: None,
                         stale_if_error: None,
@@ -604,6 +657,8 @@ late_after = "8s"
                         upstream_order: UpstreamOrder::List,
                         upstream_backup: Vec::new(),
                         upstream_host: UpstreamHost::Address,
+                        probe: None,
+                        probe_interval: None,
                         lifetime: Some(Duration::from_secs(31_536_000)),
                         stale_while_revalidate: None,
                         stale_if_error: None,
@@ -620,6 +675,8 @@ late_after = "8s"
                         upstream_order: UpstreamOrder::List,
                         upstream_backup: Vec::new(),
                         upstream_host: UpstreamHost::Address,
+                        probe: None,
+                        probe_interval: None,
                         lifetime: Some(Duration::ZERO),
                         stale_while_revalidate: None,
                         stale_if_error: Some(Duration::from_secs(86_400)),
@@ -649,6 +706,8 @@ late_after = "8s"
         assert_eq!(config.routes[0].upstream_order, UpstreamOrder::List);
         assert_eq!(config.routes[0].upstream_backup, [""; 0]);
         assert_eq!(config.routes[0].upstream_host, UpstreamHost::Request);
+        assert_eq!(config.routes[0].probe, None);
+        assert_eq!(config.routes[0].probe_interval, None);
         assert_eq!(config.routes[0].lifetime, None);
         assert_eq!(config.routes[0].stale_while_revalidate, None);
         assert_eq!(config.routes[0].stale_if_error, None);
@@ -848,6 +907,80 @@ late_after = "8s"
         ] {
             let error = with_key(&format!("upstream_host = {value}"));
             let error = error.unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected:?} is not in: {error}");
+        }
+    }
+
+    #[test]
+    fn a_probe_is_a_path_with_a_query_if_it_needs_one() {
+        for probe in ["/", "/health", "/health?of=all&b", "//a/%20/b"] {
+            let config = with_key(&format!("probe = {probe:?}")).unwrap();
+            let route = &config.routes[1];
+            assert_eq!(route.probe.as_ref().unwrap().as_str(), probe);
+            assert_eq!(route.probe_interval, None);
+        }
+        for probe in [
+            "",
+            "health",
+            "?a",
+            "*",
+            "http://192.0.2.10/",
+            "/a#b",
+            "/a b",
+            "/a\t",
+            "/ä",
+            "/a<b",
+        ] {
+            let error = with_key(&format!("probe = {probe:?}")).unwrap_err();
+            let error = error.to_string();
+            let expected = format!("`probe` is {probe:?}: it must be a path that begins with");
+            assert!(error.contains(&expected), "{expected:?} is not in: {error}");
+        }
+        let error = with_key("probe = 5").unwrap_err().to_string();
+        let expected = "invalid type: integer `5`, expected a string";
+        assert!(error.contains(expected), "{expected:?} is not in: {error}");
+    }
+
+    #[test]
+    fn a_probe_has_an_interval_of_a_second_or_more() {
+        for (interval, seconds) in [("1s", 1), ("2m", 120), ("18446744073709551615s", u64::MAX)] {
+            let keys = format!("probe = \"/\"\nprobe_interval = {interval:?}");
+            let config = with_key(&keys).unwrap();
+            let expected = Some(Duration::from_secs(seconds));
+            assert_eq!(config.routes[1].probe_interval, expected);
+        }
+        for (keys, expected) in [
+            (
+                "probe = \"/\"\nprobe_interval = \"0s\"",
+                "`probe_interval` is zero: it must be at least one second",
+            ),
+            (
+                "probe = \"/\"\nprobe_interval = \"10\"",
+                "`probe_interval` is \"10\": it must be a whole number with a unit",
+            ),
+            (
+                "probe_interval = \"10s\"",
+                "route 2 has a `probe_interval` and no `probe`",
+            ),
+        ] {
+            let error = with_key(keys).unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected:?} is not in: {error}");
+        }
+    }
+
+    #[test]
+    fn a_probe_needs_a_host_to_send() {
+        let with_probe = |keys: &str| {
+            let route = format!("{{ upstream = \"192.0.2.10:8080\", probe = \"/\"{keys} }}");
+            let text = format!("cache = {{ dir = \"/a\", size = \"1GB\" }}\nroute = [{route}]");
+            text.parse::<Config>()
+        };
+        with_probe(", host = \"www.example.com\"").unwrap();
+        with_probe(", upstream_host = \"address\"").unwrap();
+        for keys in ["", ", upstream_host = \"request\"", ", path = \"/a\""] {
+            let error = with_probe(keys).unwrap_err().to_string();
+            let expected = "route 1 has a `probe` and no `host` to send with it: it needs one, \
+                            or `upstream_host = \"address\"`";
             assert!(error.contains(expected), "{expected:?} is not in: {error}");
         }
     }

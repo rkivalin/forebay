@@ -19,6 +19,7 @@ mod limit;
 mod log;
 mod origin;
 mod pass;
+mod probes;
 mod purge;
 mod range;
 mod reload;

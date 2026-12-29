@@ -8,6 +8,7 @@ mod forms;
 mod handler;
 pub mod index;
 pub mod policy;
+mod probe;
 pub mod route;
 pub mod server;
 pub mod store;

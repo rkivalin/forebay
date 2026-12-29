@@ -24,7 +24,7 @@ use crate::{
     Clock,
     config::{Route, UpstreamHost},
     fetch::{
-        Answer, Answering, Destination, Fetched, Fetcher, NoResponse, NotStored, Timeouts,
+        Answer, Answering, Destination, Fetched, Fetcher, LONGEST, NoResponse, NotStored, Timeouts,
         UpstreamBody, add_date, ask_for, has_unknown_coding,
     },
     forms::Queue,
@@ -33,10 +33,11 @@ use crate::{
         ObjectState, Part, PartDecision, PassReason, RequestDecision, RouteTimes, StaleReason,
         UnansweredDecision,
     },
+    probe::{self, RouteProbe},
     route,
     store::{Reader, Store},
     token::Token,
-    upstream::{RouteAddresses, Upstream},
+    upstream::{RouteAddresses, Upstreams},
 };
 
 /// A response that forebay makes itself: its status and its text.
@@ -117,22 +118,22 @@ pub struct Body {
 /// What the configuration says of a request.
 struct Rules {
     routes: Vec<Route>,
-    /// That of each route, in the order of the routes.
-    upstreams: Vec<Upstream>,
+    upstreams: Upstreams,
     /// Without it nothing can be purged.
     purge_token: Option<Token>,
 }
 
 impl Rules {
-    /// An address that `known` has too is that one.
-    fn new(routes: Vec<Route>, purge_token: Option<Token>, known: &[Upstream]) -> Self {
+    /// An address or a probe that `known` has too is that one.
+    fn new(routes: Vec<Route>, purge_token: Option<Token>, known: &Upstreams) -> Self {
         let addresses = routes.iter().map(|route| RouteAddresses {
             upstream: &route.upstream,
             order: route.upstream_order,
             backup: &route.upstream_backup,
+            probe: probe(route),
         });
         Self {
-            upstreams: Upstream::for_each(addresses, known),
+            upstreams: Upstreams::new(addresses, known),
             routes,
             purge_token,
         }
@@ -143,10 +144,7 @@ impl Rules {
     fn destination(&self, host: &str, uri: &Uri) -> Option<Destination> {
         let at = route::find(&self.routes, host, uri)?;
         let route = &self.routes[at];
-        let host_for_all = match route.upstream_host {
-            UpstreamHost::Request => Some(host),
-            UpstreamHost::Address => None,
-        };
+        let host_for_all = host_for_all(route, Some(host));
         let times = RouteTimes {
             lifetime: route.lifetime,
             stale_while_revalidate: route.stale_while_revalidate,
@@ -157,7 +155,7 @@ impl Rules {
             body: route.body_timeout,
             late_after: route.late_after,
         };
-        let upstream = self.upstreams[at].clone();
+        let upstream = self.upstreams.of_route(at).clone();
         Some(Destination::new(
             host_for_all,
             upstream,
@@ -172,6 +170,24 @@ impl Rules {
         let token = self.purge_token.as_ref().ok_or(NO_PURGE)?;
         token.is_in(headers).then_some(()).ok_or(WRONG_TOKEN)
     }
+}
+
+/// What a route sends as `Host` to every address for a request with this host, or
+/// `None` where each gets its own.
+fn host_for_all<'a>(route: &Route, of_request: Option<&'a str>) -> Option<&'a str> {
+    match route.upstream_host {
+        UpstreamHost::Request => of_request,
+        UpstreamHost::Address => None,
+    }
+}
+
+fn probe(route: &Route) -> Option<RouteProbe<'_>> {
+    let host = host_for_all(route, route.host.as_deref());
+    Some(RouteProbe {
+        target: route.probe.as_ref()?,
+        host: host.map(|host| HeaderValue::from_str(host).expect("a host is visible ASCII")),
+        interval: route.probe_interval.unwrap_or(probe::INTERVAL).min(LONGEST),
+    })
 }
 
 /// Answers requests.
@@ -193,7 +209,7 @@ impl Handler {
         forms: Queue,
     ) -> Self {
         Self {
-            rules: RwLock::new(Rules::new(routes, purge_token, &[])),
+            rules: RwLock::new(Rules::new(routes, purge_token, &Upstreams::default())),
             fetcher: Fetcher::new(store.clone(), clock.clone(), forms.clone()),
             forms,
             store,
@@ -204,7 +220,8 @@ impl Handler {
     /// Answers every request that comes from here on by these routes and this
     /// token. What is in progress ends by the route that it began with, and a
     /// request that joins a fetch from before gets the response of that. An
-    /// address that was there before keeps what is known of it.
+    /// address or a probe that was there before keeps what is known of it, and a
+    /// probe that is no longer there ends.
     pub fn change(&self, routes: Vec<Route>, purge_token: Option<Token>) {
         let mut rules = self.rules.write().unwrap_or_else(PoisonError::into_inner);
         *rules = Rules::new(routes, purge_token, &rules.upstreams);

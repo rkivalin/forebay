@@ -61,6 +61,8 @@ mod tests {
             upstream_order: UpstreamOrder::List,
             upstream_backup: Vec::new(),
             upstream_host: UpstreamHost::Request,
+            probe: None,
+            probe_interval: None,
             lifetime: None,
             stale_while_revalidate: None,
             stale_if_error: None,

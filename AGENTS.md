@@ -69,8 +69,12 @@ from them, it says so, and the design holds.
   names, those that must go when another is stored, and the order in which
   objects are evicted. It knows nothing of forms.
 - `src/upstream.rs` has the addresses of the upstreams. It says in which order a
-  request asks those of its route, by the list or in turn and then the backups.
-  It keeps which of them are down, and tries to connect to those until it can.
+  request asks those of its route, by the list or in turn and then the backups,
+  without those that fail the probe of the route. It keeps which of them are
+  down, and tries to connect to those until it can. It says which routes share a
+  probe, and what a reload keeps of the addresses and the probes.
+- `src/probe.rs` has the probes: it sends them, says which are good, keeps
+  whether an address fails one, and logs when that changes.
 - `src/fetch.rs` sends the requests to the upstreams, and has the fetch: one
   that the requests for an object share, next to those for other objects of the
   key. It asks for the codings that the request accepts and revalidates the
@@ -173,9 +177,9 @@ Conventional commits: `type(scope): summary`, e.g.
 - `type` is one of `feat`, `fix`, `docs`, `refactor`, `perf`, `test`,
   `build`, `ci`, `chore`.
 - `scope` is the module touched: `config`, `server`, `route`, `policy`,
-  `store`, `index`, `upstream`, `fetch`, `forms`, `handler`, `token`. Reuse the
-  scopes already in `git log`, and leave the scope out when a change spans
-  several.
+  `store`, `index`, `upstream`, `probe`, `fetch`, `forms`, `handler`, `token`.
+  Reuse the scopes already in `git log`, and leave the scope out when a change
+  spans several.
 - The summary is imperative, starts in lower case, has no final period and
   keeps the whole line within 72 characters. It says what the commit does,
   not how.

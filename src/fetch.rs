@@ -56,7 +56,7 @@ const LATE_AFTER: Duration = Duration::from_secs(15);
 
 /// The longest time that a route may give. A longer one counts as this one: a
 /// deadline that is too far away cannot be told.
-const LONGEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+pub const LONGEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// What a route says of how long its requests may take. By default it says
 /// nothing.
@@ -858,6 +858,7 @@ impl Fetcher {
         Listed {
             address,
             host: own_host,
+            ..
         }: &Listed,
         revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
@@ -1556,7 +1557,11 @@ mod tests {
         task::{self, spawn_blocking},
     };
 
-    use crate::{config::UpstreamOrder, store::Addition, upstream::RouteAddresses};
+    use crate::{
+        config::UpstreamOrder,
+        store::Addition,
+        upstream::{RouteAddresses, Upstreams},
+    };
 
     use super::*;
 
@@ -2267,11 +2272,12 @@ mod tests {
             upstream: &[address],
             order: UpstreamOrder::List,
             backup: &[],
+            probe: None,
         };
-        let upstream = Upstream::for_each([addresses], &[]).remove(0);
+        let upstreams = Upstreams::new([addresses], &Upstreams::default());
         Destination::new(
             None,
-            upstream,
+            upstreams.of_route(0).clone(),
             RouteTimes::default(),
             Timeouts::default(),
             eviction_order,
