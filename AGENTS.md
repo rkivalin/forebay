@@ -97,8 +97,8 @@ from them, it says so, and the design holds.
 - `src/forms.rs` makes the forms that the origin did not send: the queue of the
   objects, with those that lack their identity form first, the job that takes
   one at a time, the thread of the lowest priority, which decodes or
-  compresses and does nothing else, and the memory of the bodies that gave no
-  identity form.
+  compresses and does nothing else, the memory of the bodies that gave no
+  identity form, and the count of the forms.
 - `src/websocket.rs` has the connections that carry a WebSocket: it copies the
   bytes of a client to an upstream and back until both have ended or one has
   failed, sets keepalive on both, and closes them all when forebay stops.
@@ -113,11 +113,10 @@ from them, it says so, and the design holds.
   token. It holds the routes and the token, which a reload replaces, and puts the
   metrics together.
 - `src/metrics.rs` has the types of what forebay counts, a counter and a
-  histogram, what is counted of the requests to an address and by the store, and
-  what is counted of the requests of a route, which a reload keeps for a label
-  that stays. It writes
-  all metrics as the text of Prometheus, and answers the requests on their
-  listener.
+  histogram, what is counted of the requests to an address, by the store and of
+  the forms, and what is counted of the requests of a route, which a reload keeps
+  for a label that stays. It writes all metrics as the text of Prometheus, and
+  answers the requests on their listener.
 - `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is
   the origin that a test scripts, `client.rs` one connection of a client,
   and `main.rs` starts forebay between the two, with a clock that the test

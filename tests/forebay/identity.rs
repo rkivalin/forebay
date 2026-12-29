@@ -47,7 +47,7 @@ fn brotli(body: &str) -> Vec<u8> {
     encoder.into_inner()
 }
 
-fn response(status: u16, lines: &Lines, body: &[u8]) -> Response<Body> {
+pub fn response(status: u16, lines: &Lines, body: &[u8]) -> Response<Body> {
     let mut response = Response::new(Full::from(body.to_vec()).boxed());
     *response.status_mut() = StatusCode::from_u16(status).unwrap();
     response.headers_mut().extend(headers(lines));

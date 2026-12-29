@@ -249,6 +249,8 @@ impl Handler {
             .requests(&rules.counts, &self.unrouted)
             .addresses(&rules.upstreams, &rules.counts)
             .store(&self.store)
+            .in_work(&self.fetcher, &self.websockets)
+            .forms(&self.forms)
             .build_info(VERSION)
             .end()
     }

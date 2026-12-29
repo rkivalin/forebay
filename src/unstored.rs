@@ -93,6 +93,11 @@ impl Unstored {
         })
     }
 
+    /// How many responses are remembered.
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
+
     /// Remembers that a response for this variant of `key` was not stored at
     /// `now`.
     pub fn remember(&mut self, key: &Key, variant: &Variant, now: SystemTime) {

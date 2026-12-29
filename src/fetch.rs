@@ -302,6 +302,11 @@ impl Fetcher {
         self.running.lock().of_keys.values().map(of_a_key).sum()
     }
 
+    /// How many responses are remembered that were not stored.
+    pub fn remembered(&self) -> usize {
+        self.running.lock().unstored.count()
+    }
+
     /// Whether a fetch runs for an object and has told of a file to read: the one
     /// that it writes, or that of an object that is served as it failed or is
     /// late, where a form of that answers a request with these headers. A fetch

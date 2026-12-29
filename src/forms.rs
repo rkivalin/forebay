@@ -25,6 +25,7 @@ use tokio::{
 
 use crate::{
     Clock,
+    metrics::FormCounts,
     policy::{self, Coding, Form, ObjectId},
     store::{Addition, FormWriter, Head, Reader, Store},
 };
@@ -68,6 +69,7 @@ struct Shared {
     added: Notify,
     /// Told when no object waits and no form is made.
     done: Notify,
+    counts: FormCounts,
     #[cfg(test)]
     hold: Mutex<Option<tests::Hold>>,
 }
@@ -218,6 +220,16 @@ impl Queue {
         self.0.added.notify_one();
     }
 
+    /// How many objects wait. One that gets a form now is not among them.
+    pub fn count(&self) -> usize {
+        self.lock().objects.len()
+    }
+
+    /// What the job has counted.
+    pub fn counts(&self) -> &FormCounts {
+        &self.0.counts
+    }
+
     /// Returns when no object waits for a form and none gets one.
     pub async fn is_done(&self) {
         loop {
@@ -358,15 +370,23 @@ impl Job {
             match self.make_form(&id, place).await {
                 Ok(false) => {}
                 Ok(true) => {
+                    let counts = self.queue.counts();
+                    match place.group {
+                        Group::Identity => counts.identity.add(1),
+                        Group::Brotli => counts.brotli.add(1),
+                    }
                     if let Some(made) = &mut made {
                         *made.entry(place.group).or_default() += 1;
                     }
                 }
-                Err(error) => tracing::warn!(
-                    "cannot make the {} form of {}: {error}",
-                    place.group,
-                    id.key.without_query()
-                ),
+                Err(error) => {
+                    self.queue.counts().failed.add(1);
+                    tracing::warn!(
+                        "cannot make the {} form of {}: {error}",
+                        place.group,
+                        id.key.without_query()
+                    );
+                }
             }
             if self.queue.lock().objects.is_empty() {
                 for (group, objects) in made.take().into_iter().flatten() {

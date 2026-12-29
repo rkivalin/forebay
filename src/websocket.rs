@@ -60,6 +60,12 @@ impl WebSockets {
         });
     }
 
+    /// How many are joined, with those whose 101 is still on its way.
+    pub fn count(&self) -> usize {
+        // Each has a receiver until it is over.
+        self.are_closed.receiver_count()
+    }
+
     /// Closes all of them, whatever is on its way, and each that is joined from
     /// here on.
     pub fn close(&self) {

@@ -20,18 +20,23 @@ use tokio::{
 use crate::{
     Forebay, TestClock,
     addresses::{route_to_all, send},
-    client::{Client, part, status_and_text},
+    client::{self, Client, part, status_and_text},
+    codings::{GZIP, asks},
     config, exchange,
     forms::TEXT,
-    fresh, get, headers, in_time, log, no_upstream, object_files,
+    fresh, get, headers,
+    identity::{gzip, response},
+    in_time, log, no_upstream, object_files,
     origin::{Origin, RawOrigin},
     passed,
     purge::{purge_with, with_token},
-    route_to,
+    route_to, send_all,
     socket::try_start_on,
     start, store,
     timeouts::{bounded, move_time},
-    try_start, try_start_with_size, whole,
+    try_start, try_start_with_size,
+    websocket::{joined, listen},
+    whole,
 };
 
 /// What a text in the format of Prometheus says: the value of each series, by the
@@ -822,4 +827,85 @@ async fn a_file_that_cannot_be_written_or_read_is_an_error_of_the_store() {
     forebay.no_fetch_runs().await;
     // The request looks for the object, and so does the fetch that it starts.
     check(&forebay, &[(read, 2.0), (write, 2.0)]).await;
+}
+
+#[tokio::test]
+async fn a_fetch_is_told_while_it_runs_and_then_that_its_response_was_not_stored() {
+    let mut origin = Origin::start().await;
+    let routes = with_metrics(&route_to(origin.address()));
+    let (_token, config) = with_token("made-up", &routes);
+    let forebay = start(&config).await;
+    let idle = [("fetches", 0.0), ("unstored_entries", 0.0)];
+    check(&forebay, &idle).await;
+    let [a, b] = ["/a", "/b"].map(|uri| send_all(&forebay, [get(uri)]));
+    let waiting = [a.await.remove(0), b.await.remove(0)];
+    let exchanges = [origin.request().await, origin.request().await];
+    check(&forebay, &[("fetches", 2.0), ("unstored_entries", 0.0)]).await;
+    for exchange in exchanges {
+        exchange.answer(response(200, &[("cache-control", "no-store")], b"text"));
+    }
+    for waiting in waiting {
+        let got = status_and_text(waiting.await.unwrap()).await;
+        assert_eq!(got.1, "text");
+    }
+    forebay.no_fetch_runs().await;
+    check(&forebay, &[("fetches", 0.0), ("unstored_entries", 2.0)]).await;
+    for uri in ["/a", "/b"] {
+        let purge = purge_with(uri, &["Bearer made-up"]);
+        let purged = Client::connect(forebay.address()).await.send(purge).await;
+        assert_eq!(purged.status(), StatusCode::NO_CONTENT);
+    }
+    check(&forebay, &idle).await;
+}
+
+#[tokio::test]
+async fn a_websocket_is_told_until_it_is_closed() {
+    let (listener, address) = listen().await;
+    let forebay = start(&with_metrics(&route_to(address))).await;
+    check(&forebay, &[("websockets", 0.0)]).await;
+    let (client, origin) = joined(&forebay, &listener).await;
+    check(&forebay, &[("websockets", 1.0)]).await;
+    let _others = joined(&forebay, &listener).await;
+    check(&forebay, &[("websockets", 2.0)]).await;
+    drop(client);
+    origin.closed().await;
+    is_told(&forebay, "websockets", 1.0).await;
+}
+
+#[tokio::test]
+async fn the_forms_that_are_made_and_those_that_cannot_be_are_told() {
+    let mut origin = Origin::start().await;
+    let forebay = start(&with_metrics(&route_to(origin.address()))).await;
+    let identity = r#"forms_made_total{coding="identity"}"#;
+    let brotli = r#"forms_made_total{coding="br"}"#;
+    let nothing = [(identity, 0.0), (brotli, 0.0), ("forms_failed_total", 0.0)];
+    check(&forebay, &nothing).await;
+    let gzipped = [
+        ("cache-control", "max-age=60"),
+        ("content-type", "text/html"),
+        ("content-encoding", "gzip"),
+    ];
+    let other = gzip(&TEXT.repeat(2));
+    for (lines, body, expected) in [
+        (&gzipped[..], gzip(&TEXT), [1.0, 1.0, 0.0]),
+        (&gzipped[..2], TEXT.as_bytes().to_vec(), [1.0, 2.0, 0.0]),
+        (&gzipped, b"no gzip".to_vec(), [1.0, 2.0, 1.0]),
+        (&gzipped, other, [2.0, 3.0, 1.0]),
+    ] {
+        forebay.clock.advance(60);
+        let mut client = Client::connect(forebay.address()).await;
+        let answer = response(200, lines, &body);
+        let stored = exchange(&mut client, &mut origin, asks(&[GZIP]), answer).await;
+        assert_eq!(client::body(stored).await.unwrap(), body);
+        forebay.no_fetch_runs().await;
+        in_time(forebay.server.forms_are_made()).await;
+        let [made, compressed, failed] = expected;
+        let expected = [
+            (identity, made),
+            (brotli, compressed),
+            ("forms_failed_total", failed),
+            ("forms_queued", 0.0),
+        ];
+        check(&forebay, &expected).await;
+    }
 }

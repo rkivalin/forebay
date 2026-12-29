@@ -43,7 +43,7 @@ const AGREES: &str = "HTTP/1.1 101 Switching Protocols\r\n\
 
 /// One end of a connection: a client of forebay, or an origin that got a
 /// connection from it.
-struct Peer {
+pub struct Peer {
     stream: BufReader<TcpStream>,
 }
 
@@ -94,7 +94,7 @@ impl Peer {
     }
 
     /// Checks that forebay closes the connection and sends nothing more.
-    async fn closed(mut self) {
+    pub async fn closed(mut self) {
         let mut rest = Vec::new();
         // It may also be reset, where forebay had not read everything.
         let _ = in_time(self.stream.read_to_end(&mut rest)).await;
@@ -118,14 +118,14 @@ fn sorted(head: &str) -> Vec<&str> {
     lines
 }
 
-async fn listen() -> (TcpListener, SocketAddr) {
+pub async fn listen() -> (TcpListener, SocketAddr) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     (listener, address)
 }
 
 /// A client and an origin that have agreed on a WebSocket.
-async fn joined(forebay: &Forebay, listener: &TcpListener) -> (Peer, Peer) {
+pub async fn joined(forebay: &Forebay, listener: &TcpListener) -> (Peer, Peer) {
     let mut client = Peer::client(forebay, ASKS).await;
     let mut origin = Peer::origin(listener).await;
     origin.head().await;

@@ -17,7 +17,13 @@ use hyper::{
     header::{self, HeaderValue},
 };
 
-use crate::{fetch::NoResponse, store::Store, upstream::Upstreams};
+use crate::{
+    fetch::{Fetcher, NoResponse},
+    forms::Queue,
+    store::Store,
+    upstream::Upstreams,
+    websocket::WebSockets,
+};
 
 /// The path where the metrics are.
 const PATH: &str = "/metrics";
@@ -247,6 +253,17 @@ pub struct StoreCounts {
     pub not_written: Counter,
 }
 
+/// What the job that makes forms has counted.
+#[derive(Default)]
+pub struct FormCounts {
+    /// The identity forms that it made.
+    pub identity: Counter,
+    /// The Brotli forms that it made.
+    pub brotli: Counter,
+    /// The forms that could not be made.
+    pub failed: Counter,
+}
+
 /// The metrics as text. Each method adds some of them.
 #[derive(Default)]
 pub struct Text(String);
@@ -393,6 +410,51 @@ impl Text {
         self
     }
 
+    /// What runs beside the requests, and what is remembered of the responses.
+    pub fn in_work(mut self, fetcher: &Fetcher, websockets: &WebSockets) -> Self {
+        for (name, help, value) in [
+            ("forebay_fetches", "Fetches that run.", fetcher.running()),
+            (
+                "forebay_websockets",
+                "Connections of clients that carry a WebSocket.",
+                websockets.count(),
+            ),
+            (
+                "forebay_unstored_entries",
+                "Responses that were not stored and are remembered.",
+                fetcher.remembered(),
+            ),
+        ] {
+            self.single(name, "gauge", help, value as u64);
+        }
+        self
+    }
+
+    /// The forms that forebay makes itself.
+    pub fn forms(mut self, queue: &Queue) -> Self {
+        let counts = queue.counts();
+        self.single(
+            "forebay_forms_queued",
+            "gauge",
+            "Objects that wait for a form.",
+            queue.count() as u64,
+        );
+        let mut family = self.family(
+            "forebay_forms_made_total",
+            "counter",
+            "Forms that forebay made for the objects.",
+        );
+        family.sample(&[("coding", "identity")], counts.identity.get());
+        family.sample(&[("coding", "br")], counts.brotli.get());
+        self.single(
+            "forebay_forms_failed_total",
+            "counter",
+            "Forms that could not be made.",
+            counts.failed.get(),
+        );
+        self
+    }
+
     /// The version of forebay.
     pub fn build_info(mut self, version: &str) -> Self {
         let name = "forebay_build_info";
@@ -487,6 +549,17 @@ pub fn respond<B>(request: &Request<B>, metrics: impl FnOnce() -> String) -> Res
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
+    use hyper::HeaderMap;
+    use tempfile::TempDir;
+
+    use crate::{
+        forms::next_form,
+        policy::{Coding, Key, ObjectId, Times},
+        store::Head,
+    };
+
     use super::*;
 
     fn routes(labels: &[&str], known: &Routes) -> Routes {
@@ -658,5 +731,47 @@ forebay_build_info{version="0.143"} 1
         assert_eq!(results.collect::<Vec<_>>(), expected);
         let with_time = counts.durations.buckets.iter().map(Counter::get);
         assert_eq!(with_time.sum::<u64>(), 3, "only a response has a time");
+    }
+
+    #[tokio::test]
+    async fn the_objects_that_wait_for_a_form_are_told_while_they_do() {
+        let dir = TempDir::new().unwrap();
+        let (now, coding) = (SystemTime::now(), |_: &Head| Some(Coding::Identity));
+        let opened = Store::open(dir.path(), u64::MAX, now, |_| None, coding, next_form);
+        let (store, _) = opened.unwrap();
+        // No job takes them from here.
+        let queue = Queue::default();
+        let html = (header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        let later = now + Duration::from_secs(60);
+        for path in ["/a", "/b"] {
+            let head = Head {
+                times: Times {
+                    born: now,
+                    fresh: later,
+                    while_revalidate: later,
+                    if_error: later,
+                    keep: later,
+                },
+                status: StatusCode::OK,
+                headers: HeaderMap::from_iter([html.clone()]),
+            };
+            let id = ObjectId::without_names(Key::new("www.example.com", path));
+            let mut writer = store.write(&id, head, Coding::Identity).await.unwrap();
+            writer.write(vec![b'a'; 1000].into()).await.unwrap();
+            writer.end(now, || 0).await.unwrap();
+            queue.add(&id, &store.read(&id).await.unwrap().unwrap());
+        }
+        let expected = r#"# HELP forebay_forms_queued Objects that wait for a form.
+# TYPE forebay_forms_queued gauge
+forebay_forms_queued 2
+# HELP forebay_forms_made_total Forms that forebay made for the objects.
+# TYPE forebay_forms_made_total counter
+forebay_forms_made_total{coding="identity"} 0
+forebay_forms_made_total{coding="br"} 0
+# HELP forebay_forms_failed_total Forms that could not be made.
+# TYPE forebay_forms_failed_total counter
+forebay_forms_failed_total 0
+"#;
+        assert_eq!(Text::default().forms(&queue).end(), expected);
     }
 }
