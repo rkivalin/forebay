@@ -77,7 +77,7 @@ token     the token of a purge: its file, and whether a request has it
 policy    the rules of RFC 9111 as functions: no I/O, the time is an argument
 store     the object files
 index     what is stored, in memory: times, sizes, variants, eviction
-upstream  the addresses of the upstreams, and which of them are down
+upstream  the addresses of the upstreams, their order, which of them are down
 fetch     requests to the upstream, shared by the requests for an object
 forms     the forms that the origin did not send: the queue and the job (§8)
 handler   one request, from the route to the response
@@ -130,6 +130,8 @@ token_file = "/etc/forebay/purge-token"
 [[route]]
 host = "www.example.com"
 upstream = ["192.0.2.10:8080", "192.0.2.20:8080"]
+upstream_order = "turns"
+upstream_backup = "192.0.2.30:8080"
 
 [[route]]
 host = "files.example.com"
@@ -177,6 +179,16 @@ late_after = "8s"
 - A request goes to the first address of the list that is up, and §7 says
   when it goes on to the next one and when an address is down. An empty
   list is refused, and so is one that names an address twice.
+- `upstream_order` says at which address of the list a request begins. With
+  `"list"`, the default, that is the first that is up. With `"turns"` the
+  addresses that are up take turns (§7), and so share the requests. The
+  requests of one client reach every address then, so a route whose servers
+  keep a session in their own memory keeps `"list"`.
+- `upstream_backup` is one address or a list of them, written as those of
+  `upstream`. They are asked only after those, in their own order, whatever
+  `upstream_order` says (§7). An empty list is refused, and so is one that
+  names an address twice or one that `upstream` has too. A backup is an
+  address like any other in everything else.
 - The upstream gets the host of the request as `Host`. With
   `upstream_host = "address"` each address gets its own instead: its name
   as the route writes it, or its IP address, with the port unless that is
@@ -715,12 +727,31 @@ A fetch goes on to the next address of its upstream that is up in two
 cases: the connection to an address did not open, or the address answered
 with a 502, 503 or 504, which says that this server cannot answer now and
 nothing about the others. Each address is asked once at most, in the order
-of the list. What the fetch gives is the last response that came, and it
-is without a response only when no address gave one. Nothing else moves a
-fetch on: not a head that does not come in its time, not a connection that
-broke twice, and not a 500. A pass that is a GET or a HEAD without a body
-goes on in the same way. Any other pass goes to the first address that is
-up and to no other.
+of the list, and after the list the backups of the route in theirs (§4).
+So a backup is asked when no address of the list is up, or when every one
+that was asked sent the fetch on. What the fetch gives is the last response
+that came, and it is without a response only when no address gave one.
+Nothing else moves a fetch on: not a head that does not come in its time,
+not a connection that broke twice, and not a 500. A pass that is a GET or a
+HEAD without a body goes on in the same way.
+
+Any other pass goes on only when the connection to an address did not open,
+in the same order and with its body, if it has one: nothing of it was
+written then. forebay takes nothing of the body from the client before a
+connection is open, and a client that waits for a `100 Continue` gets none
+before. After a response, whatever its status, and after a connection that
+broke, such a pass goes nowhere else: the server may have acted on it.
+
+With `upstream_order = "turns"` (§4) a request to the upstream begins at the
+address after the one where the last request of the route began, of those of
+the list that are up, and goes on from there around the list. The first one
+begins at the first address. The turns count the requests to the upstream
+and not those of clients: a fetch that many requests wait for takes one
+turn, a request that is sent once more to the same address or goes on to
+another takes no further one, and a request that finds no address of the
+list up takes none. They are of the route, also where another route names
+the same addresses, and begin anew when the configuration is read again
+(§10).
 
 An address is **down** from the moment a connection to it does not open,
 for whatever request, and no request is sent to it while it is. What
@@ -734,11 +765,12 @@ not open, and the address stays up.
 forebay tries by itself to open a connection to an address that is down,
 2 seconds after the last one failed, and the first one that opens puts
 the address back. An address is the same one in every route that names
-it: when a request of one route finds it down, it is down for all. When
-every address of an upstream is down, a request is answered at once, as
-one whose connection did not open: a fetch has failed, and a pass gets a
-502. An address that opens connections and answers with errors is not
-down, and each request that may go on finds that out for itself.
+it, as a backup or not: when a request of one route finds it down, it is
+down for all. When every address of a route is down, its backups among
+them, a request is answered at once, as one whose connection did not open:
+a fetch has failed, and a pass gets a 502. An address that opens
+connections and answers with errors is not down, and each request that may
+go on finds that out for itself.
 
 Apart from a fetch that is late, the upstream's timeouts are the only
 limit on how long a request waits for a fetch. The 5 seconds to open and
@@ -1044,11 +1076,12 @@ that they began with, and a request that joins such a fetch gets its
 response. An address that the new file names too keeps what is known of
 it: that it is down, the tries to reach it and the connections that are
 kept (§7). One that it names no more is forgotten when the requests of
-before have ended, and a new one counts as up. An object stays as it was
-stored, and gets the `eviction_order` of its route with the next request
-for it (§8). A file that a start would refuse, or one that has another
-`listen` or `[cache]`, changes nothing: forebay logs why and goes on as it
-was. It logs that it took a file over, too.
+before have ended, and a new one counts as up. The turns of a route (§7)
+begin anew. An object stays as it was stored, and gets the
+`eviction_order` of its route with the next request for it (§8). A file
+that a start would refuse, or one that has another `listen` or `[cache]`,
+changes nothing: forebay logs why and goes on as it was. It logs that it
+took a file over, too.
 
 `forebay --check` reads the configuration and the token as a start does,
 opens nothing, and says by its exit status whether forebay can use them.
@@ -1110,6 +1143,9 @@ the next start refuses it.
     `Accept-Encoding`, stored for the values that a request has for them,
     with a fetch for each variant, a bound on how many a key has, and a
     purge that takes them all.
+12. **Addresses, further.** The addresses of an upstream in turn, backups
+    that are asked after them, and a pass of any method that goes on to the
+    next address when no connection opened.
 
 After the third the prototype is tried in front of a real origin and
 measured against an established cache. The fourth is what that trial asks
@@ -1126,6 +1162,8 @@ response that is not stored, as most of an application are, reaches the
 client compressed, and one that is stored does so before forebay has made a
 form. The eleventh is for responses that an application makes by a request
 header, such as the `Origin` of a page that asks or the language of a reader.
+The twelfth is for an application on several servers, which share the
+requests, and one of which may restart while a user sends a form.
 
 ## 13. Later
 
@@ -1134,10 +1172,10 @@ Each says where it would meet the code that the prototype has.
 
 - **The addresses of an upstream otherwise.** Probes with a path and a
   status, which find an address that answers with errors before a request
-  does; the addresses in turn, or by weight; a pass with a body that goes
-  on to the next address when nothing of it was written; a `Host` that is
-  written out for each address. `fetch` asks an upstream for an address,
-  and all of this is behind that call.
+  does; turns by weight; the address with the fewest requests in work; the
+  requests of one client kept at one address; a `Host` that is written out
+  for each address. `fetch` asks an upstream for an address, and all of
+  this is behind that call.
 - **The upstream otherwise**: TLS, a `Host` of its own, the time to open
   a connection as a setting, more tries of a fetch.
 - **More of forms.** Zstandard forms; a gzip form of forebay's own; a
