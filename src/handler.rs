@@ -248,6 +248,7 @@ impl Handler {
         Text::default()
             .requests(&rules.counts, &self.unrouted)
             .addresses(&rules.upstreams, &rules.counts)
+            .store(&self.store)
             .build_info(VERSION)
             .end()
     }

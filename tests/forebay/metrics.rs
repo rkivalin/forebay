@@ -2,7 +2,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::{self, File, Permissions},
     net::SocketAddr,
+    os::unix::fs::PermissionsExt,
     time::Duration,
 };
 
@@ -19,7 +21,9 @@ use crate::{
     Forebay, TestClock,
     addresses::{route_to_all, send},
     client::{Client, part, status_and_text},
-    config, exchange, fresh, get, headers, in_time, log, no_upstream,
+    config, exchange,
+    forms::TEXT,
+    fresh, get, headers, in_time, log, no_upstream, object_files,
     origin::{Origin, RawOrigin},
     passed,
     purge::{purge_with, with_token},
@@ -27,7 +31,7 @@ use crate::{
     socket::try_start_on,
     start, store,
     timeouts::{bounded, move_time},
-    try_start, whole,
+    try_start, try_start_with_size, whole,
 };
 
 /// What a text in the format of Prometheus says: the value of each series, by the
@@ -725,4 +729,97 @@ async fn a_probe_is_told_for_each_address_and_route_and_is_no_request() {
         .iter()
         .filter(|(series, _)| requests(&series.as_str()));
     assert_eq!(of_requests.map(|(_, value)| value).sum::<f64>(), 0.0);
+}
+
+#[tokio::test]
+async fn the_store_says_what_it_has_and_what_it_removed_for_room() {
+    let mut origin = Origin::start().await;
+    let forebay = start(&with_metrics(&route_to(origin.address()))).await;
+    check(
+        &forebay,
+        &[
+            ("store_objects", 0.0),
+            ("store_bytes", 0.0),
+            ("store_size_bytes", 20_000_000.0),
+            ("store_evicted_objects_total", 0.0),
+            (r#"store_errors_total{kind="read"}"#, 0.0),
+            (r#"store_errors_total{kind="write"}"#, 0.0),
+        ],
+    )
+    .await;
+    store(&forebay, &mut origin, fresh(&TEXT)).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let other = exchange(&mut client, &mut origin, get("/other"), fresh(&TEXT)).await;
+    status_and_text(other).await;
+    forebay.no_fetch_runs().await;
+    let files = object_files(forebay.dir.path());
+    let sizes = files.iter().map(|file| file.metadata().unwrap().len());
+    let size = sizes.sum::<u64>() as f64;
+    check(&forebay, &[("store_objects", 2.0), ("store_bytes", size)]).await;
+
+    // The next start has no room for either.
+    let Forebay { server, clock, dir } = forebay;
+    server.shutdown().await;
+    let routes = with_metrics(&route_to(origin.address()));
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let started = try_start_with_size(listen, dir.path(), &clock, "1kB", &routes).await;
+    let server = started.unwrap();
+    let forebay = Forebay { server, clock, dir };
+    check(
+        &forebay,
+        &[
+            ("store_objects", 0.0),
+            ("store_bytes", 0.0),
+            ("store_size_bytes", 1000.0),
+            ("store_evicted_objects_total", 2.0),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_object_that_a_start_cannot_read_is_an_error_of_the_store() {
+    let mut origin = Origin::start().await;
+    let routes = with_metrics(&route_to(origin.address()));
+    let forebay = start(&routes).await;
+    store(&forebay, &mut origin, fresh("stored")).await;
+    let file = object_files(forebay.dir.path()).remove(0);
+    fs::set_permissions(&file, Permissions::from_mode(0o000)).unwrap();
+    if File::open(&file).is_ok() {
+        eprintln!("nothing is checked: this user may read every file");
+        return;
+    }
+    let forebay = forebay.restart(&routes).await;
+    let expected = [
+        ("store_objects", 0.0),
+        (r#"store_errors_total{kind="read"}"#, 1.0),
+        (r#"store_errors_total{kind="write"}"#, 0.0),
+    ];
+    check(&forebay, &expected).await;
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_written_or_read_is_an_error_of_the_store() {
+    let mut origin = Origin::start().await;
+    let forebay = start(&with_metrics(&route_to(origin.address()))).await;
+    store(&forebay, &mut origin, fresh("stored")).await;
+    let read = r#"store_errors_total{kind="read"}"#;
+    let write = r#"store_errors_total{kind="write"}"#;
+    let tmp = forebay.dir.path().join("tmp");
+    fs::remove_dir(&tmp).unwrap();
+    let mut client = Client::connect(forebay.address()).await;
+    let sent = exchange(&mut client, &mut origin, get("/other"), fresh("other")).await;
+    assert_eq!(status_and_text(sent).await.1, "other");
+    check(&forebay, &[(read, 0.0), (write, 1.0)]).await;
+
+    fs::create_dir(tmp).unwrap();
+    // A directory in the place of a file can be neither read nor replaced.
+    let file = object_files(forebay.dir.path()).remove(0);
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    let sent = exchange(&mut client, &mut origin, get("/"), fresh("new")).await;
+    assert_eq!(status_and_text(sent).await.1, "new");
+    forebay.no_fetch_runs().await;
+    // The request looks for the object, and so does the fetch that it starts.
+    check(&forebay, &[(read, 2.0), (write, 2.0)]).await;
 }

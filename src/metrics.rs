@@ -17,7 +17,7 @@ use hyper::{
     header::{self, HeaderValue},
 };
 
-use crate::{fetch::NoResponse, upstream::Upstreams};
+use crate::{fetch::NoResponse, store::Store, upstream::Upstreams};
 
 /// The path where the metrics are.
 const PATH: &str = "/metrics";
@@ -73,14 +73,14 @@ impl CacheResult {
 
 /// A number that only grows. Any number of threads can add to it at once.
 #[derive(Default)]
-struct Counter(AtomicU64);
+pub struct Counter(AtomicU64);
 
 impl Counter {
-    fn add(&self, number: u64) {
+    pub fn add(&self, number: u64) {
         self.0.fetch_add(number, Ordering::Relaxed);
     }
 
-    fn get(&self) -> u64 {
+    pub fn get(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
 }
@@ -235,6 +235,18 @@ impl AddressCounts {
     }
 }
 
+/// What a store has counted since it was opened.
+#[derive(Default)]
+pub struct StoreCounts {
+    /// The objects that were removed to make room.
+    pub evicted: Counter,
+    /// The times that an object could not be read.
+    pub not_read: Counter,
+    /// The times that a file could not be written or get its name, or an object
+    /// could not be removed.
+    pub not_written: Counter,
+}
+
 /// The metrics as text. Each method adds some of them.
 #[derive(Default)]
 pub struct Text(String);
@@ -342,12 +354,56 @@ impl Text {
         self
     }
 
+    /// What the store has, and what it has counted.
+    pub fn store(mut self, store: &Store) -> Self {
+        let counts = store.counts();
+        let (objects, bytes) = store.count_and_size();
+        for (name, help, value) in [
+            (
+                "forebay_store_objects",
+                "Objects in the store.",
+                objects as u64,
+            ),
+            (
+                "forebay_store_bytes",
+                "Bytes of the files of these objects.",
+                bytes,
+            ),
+            (
+                "forebay_store_size_bytes",
+                "Bytes that these files may have before room is made.",
+                store.size(),
+            ),
+        ] {
+            self.single(name, "gauge", help, value);
+        }
+        self.single(
+            "forebay_store_evicted_objects_total",
+            "counter",
+            "Objects that were removed to make room.",
+            counts.evicted.get(),
+        );
+        let mut family = self.family(
+            "forebay_store_errors_total",
+            "counter",
+            "Failures to read an object, and to write a file or remove an object.",
+        );
+        family.sample(&[("kind", "read")], counts.not_read.get());
+        family.sample(&[("kind", "write")], counts.not_written.get());
+        self
+    }
+
     /// The version of forebay.
     pub fn build_info(mut self, version: &str) -> Self {
         let name = "forebay_build_info";
         let mut family = self.family(name, "gauge", "The version of forebay. Always 1.");
         family.sample(&[("version", version)], 1);
         self
+    }
+
+    /// A metric without labels.
+    fn single(&mut self, name: &'static str, kind: &str, help: &str, value: u64) {
+        self.family(name, kind, help).sample(&[], value);
     }
 
     fn family(&mut self, name: &'static str, kind: &str, help: &str) -> Family<'_> {

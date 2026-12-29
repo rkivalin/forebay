@@ -28,6 +28,7 @@ use tokio::{
 
 use crate::{
     index::{Index, Object, Place, Version},
+    metrics::{Counter, StoreCounts},
     policy::{
         self, Coding, Form, Key, MAX_VARIANTS, Names, ObjectId, ObjectState, Part, Times, Variant,
     },
@@ -176,6 +177,7 @@ impl Store {
             before_added_name: Mutex::default(),
             names: sync::Mutex::default(),
             eviction: Mutex::default(),
+            counts: Arc::default(),
             changes: Mutex::new(Some(changes)),
             lock: Mutex::new(Some((lock, changed))),
         };
@@ -231,6 +233,19 @@ impl Store {
     /// The size in bytes that the objects together may have.
     pub fn size(&self) -> u64 {
         self.files.size
+    }
+
+    /// How many objects are there, and the sizes of their files together.
+    pub fn count_and_size(&self) -> (usize, u64) {
+        self.files.index.count_and_size()
+    }
+
+    /// What has been counted since the store was opened. A failure is counted where
+    /// the system did not do what the store asked of it, and not where a response
+    /// did not come to its end. Files that no object has, such as one that was not
+    /// completed, do not count where they cannot be removed.
+    pub(crate) fn counts(&self) -> &StoreCounts {
+        &self.files.counts
     }
 
     /// The list of names by which a key has its variants, which is empty where it
@@ -296,10 +311,10 @@ impl Store {
             if let Some(work) = files.before_opening.lock().unwrap().take() {
                 work();
             }
-            let object = files.open(id)?;
+            let object = noted(files.open(id), &files.counts.not_read)?;
             Ok(object
                 .filter(|object| object.is(&wanted))
-                .map(|object| object.reader(version)))
+                .map(|object| object.reader(version, &files.counts)))
         })
         .await
     }
@@ -361,11 +376,11 @@ impl Store {
         let files = self.files.clone();
         blocking(move || {
             let _change = files.begin_change()?;
-            let (path, file) = files.create_tmp()?;
+            let (path, file) = noted(files.create_tmp(), &files.counts.not_written)?;
             Ok(FormWriter {
                 coding,
                 path: Some(path),
-                file: OpenFile::new(file),
+                file: OpenFile::new(file, &files.counts),
                 length: 0,
                 is_broken: false,
             })
@@ -547,7 +562,7 @@ impl Writer {
             let written = self.file.progress.borrow().written;
             let position = self.file.source.body_start + written;
             let length = part.len() as u64;
-            blocking(move || file.write_all_at(&part, position)).await?;
+            blocking(move || file.write_part(&part, position)).await?;
             self.show(length);
             Ok(())
         }
@@ -661,7 +676,7 @@ impl Writer {
         let files = self.file.files.clone();
         let (ended, is_ended) = oneshot::channel();
         spawn_blocking(move || {
-            let result = finish(self.file);
+            let result = noted(finish(self.file), &files.counts.not_written);
             let is_finished = result.is_ok();
             let _ = ended.send(result);
             if is_finished {
@@ -741,7 +756,7 @@ impl FormWriter {
             checked?;
             let (file, position) = (self.file.clone(), self.length);
             let length = part.len() as u64;
-            blocking(move || file.write_all_at(&part, position)).await?;
+            blocking(move || file.write_part(&part, position)).await?;
             self.length += length;
             self.is_broken = false;
             Ok(())
@@ -851,14 +866,27 @@ struct OpenFile {
     /// Held by the one who copies from the file, which moves its offset.
     /// Everyone else reads and writes by position.
     offset: Mutex<()>,
+    /// Those of the store, for what fails here.
+    counts: Arc<StoreCounts>,
 }
 
 impl OpenFile {
-    fn new(file: File) -> Arc<Self> {
+    fn new(file: File, counts: &Arc<StoreCounts>) -> Arc<Self> {
         Arc::new(Self {
             file: Some(file),
             offset: Mutex::default(),
+            counts: counts.clone(),
         })
+    }
+
+    /// Fills `part` from this position on.
+    fn read_part(&self, part: &mut [u8], position: u64) -> io::Result<()> {
+        noted(self.read_exact_at(part, position), &self.counts.not_read)
+    }
+
+    /// Writes all of `part` from this position on.
+    fn write_part(&self, part: &[u8], position: u64) -> io::Result<()> {
+        noted(self.write_all_at(part, position), &self.counts.not_written)
     }
 }
 
@@ -994,7 +1022,7 @@ impl Reader {
         let start = self.file_position();
         let part = blocking(move || {
             let mut part = vec![0; length as usize];
-            file.read_exact_at(&mut part, start)?;
+            file.read_part(&mut part, start)?;
             Ok(Bytes::from(part))
         })
         .await?;
@@ -1085,8 +1113,11 @@ fn copy(
 ) -> Result<(), CopyError> {
     copy_range(source, start, target, position, length).map_err(|error| {
         let mut part = vec![0; length as usize];
-        match source.read_exact_at(&mut part, start) {
-            Ok(()) => CopyError::NotWritten(error),
+        match source.read_part(&mut part, start) {
+            Ok(()) => {
+                target.counts.not_written.add(1);
+                CopyError::NotWritten(error)
+            }
             Err(error) => CopyError::NotRead(error),
         }
     })
@@ -1135,6 +1166,7 @@ struct Files {
     /// that they wait for one object while many are removed to make room.
     names: sync::Mutex<()>,
     eviction: Mutex<Eviction>,
+    counts: Arc<StoreCounts>,
     /// Gives each change its clone, and is `None` once the store is closed.
     changes: Mutex<Option<mpsc::Sender<()>>>,
     /// The lock on the directory, and what tells that every change is over.
@@ -1227,7 +1259,7 @@ impl Files {
                     continue;
                 }
                 let read = if file_type.is_file() {
-                    ObjectFile::open(&path)
+                    noted(ObjectFile::open(&path), &self.counts.not_read)
                 } else {
                     Ok(None)
                 };
@@ -1397,7 +1429,9 @@ impl Files {
     /// change.
     fn take_name(&self, id: u128) -> io::Result<()> {
         match fs::remove_file(self.path(id)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                noted(Err(error), &self.counts.not_written)
+            }
             _ => {
                 self.index.remove(id);
                 Ok(())
@@ -1456,6 +1490,7 @@ impl Files {
             }
         }
         if objects > 0 {
+            self.counts.evicted.add(objects);
             let left = self.index.size();
             tracing::info!(objects, bytes, left, "made room in the store");
         }
@@ -1487,7 +1522,8 @@ impl UnfinishedFile {
         meta: &[u8],
     ) -> io::Result<Self> {
         let _change = files.begin_change()?;
-        let (tmp_path, file) = files.create_tmp()?;
+        let (tmp_path, file) = noted(files.create_tmp(), &files.counts.not_written)?;
+        let file = OpenFile::new(file, &files.counts);
         let (progress, receiver) = watch::channel(Progress {
             written: 0,
             is_complete: false,
@@ -1499,7 +1535,7 @@ impl UnfinishedFile {
             tmp_path,
             is_in_tmp: true,
             source: Source {
-                file: OpenFile::new(file),
+                file,
                 head: Arc::new(head),
                 body_start: start.len() as u64,
                 forms: forms.into(),
@@ -1509,7 +1545,7 @@ impl UnfinishedFile {
             copied,
             progress,
         };
-        unfinished.source.file.write_all_at(&start, 0)?;
+        unfinished.source.file.write_part(&start, 0)?;
         Ok(unfinished)
     }
 
@@ -1664,13 +1700,13 @@ impl ObjectFile {
     }
 
     /// `version` is that of the object before this was opened.
-    fn reader(self, version: Version) -> Reader {
+    fn reader(self, version: Version, counts: &Arc<StoreCounts>) -> Reader {
         let (_, progress) = watch::channel(Progress {
             written: self.size - self.body_start,
             is_complete: true,
         });
         Source {
-            file: OpenFile::new(self.file),
+            file: OpenFile::new(self.file, counts),
             head: Arc::new(self.head),
             body_start: self.body_start,
             forms: self.forms.into(),
@@ -1929,6 +1965,14 @@ fn about(action: &str, path: &Path, error: io::Error) -> io::Error {
         error.kind(),
         format!("cannot {action} {}: {error}", path.display()),
     )
+}
+
+/// What `result` is. `failures` counts it where it is an error.
+fn noted<T>(result: io::Result<T>, failures: &Counter) -> io::Result<T> {
+    if result.is_err() {
+        failures.add(1);
+    }
+    result
 }
 
 /// Says whether a file was removed, and logs why it was not. One that was
@@ -2783,7 +2827,7 @@ mod tests {
             .await
             .unwrap();
         let full = File::options().write(true).open("/dev/full").unwrap();
-        writer.file.source.file = OpenFile::new(full);
+        writer.file.source.file = OpenFile::new(full, &store.files.counts);
         let Err(CopyError::NotWritten(error)) = writer.copy(&mut old).await else {
             panic!("the copy cannot be written");
         };
@@ -2820,7 +2864,7 @@ mod tests {
         writer.write("new".into()).await.unwrap();
         let source = writer.source();
         let full = File::options().write(true).open("/dev/full").unwrap();
-        writer.file.source.file = OpenFile::new(full);
+        writer.file.source.file = OpenFile::new(full, &store.files.counts);
         let error = writer.write("more".into()).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         writer.file.source.file = source.file.clone();
@@ -2873,6 +2917,70 @@ mod tests {
         drop(writer.write("text".into()));
         assert!(writer.end_without_storing().is_err());
         assert!(rest(&mut source.reader()).await.1.is_err());
+    }
+
+    /// How often an object was not read, and how often a file was not written.
+    fn failures(store: &Store) -> (u64, u64) {
+        let counts = store.counts();
+        (counts.not_read.get(), counts.not_written.get())
+    }
+
+    #[tokio::test]
+    async fn what_the_system_refuses_is_counted_once() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let id = key("/");
+        put(&store, &id, head(), &[b"some text"]).await;
+        let object = store.read(&id).await.unwrap().unwrap();
+        let first = File::options().write(true).open("/dev/full").unwrap();
+        let mut writer = store.write(&id, head(), Coding::Identity).await.unwrap();
+        writer.file.source.file = OpenFile::new(first, &store.files.counts);
+        writer.write("more".into()).await.unwrap_err();
+        // It is not the system that refuses these.
+        writer.write("more".into()).await.unwrap_err();
+        writer.end(*NOW, || 0).await.unwrap_err();
+        let unfinished = store.write(&id, head(), Coding::Identity).await.unwrap();
+        let mut follower = unfinished.source().reader();
+        drop(unfinished);
+        follower.part().await.unwrap_err();
+        assert_eq!(failures(&store), (0, 1), "a full disk");
+
+        // A copy that finds out which side it was.
+        let full = File::options().write(true).open("/dev/full").unwrap();
+        let written = store.write_again(&id, head(), &object, &[Coding::Identity]);
+        let (mut writer, mut bodies) = written.await.unwrap();
+        writer.file.source.file = OpenFile::new(full, &store.files.counts);
+        writer.copy(&mut bodies).await.unwrap_err();
+        assert_eq!(failures(&store), (0, 2), "a copy to a full disk");
+        let written = store.write_again(&id, head(), &object, &[Coding::Identity]);
+        let (mut writer, mut bodies) = written.await.unwrap();
+        File::options()
+            .write(true)
+            .open(path(&store, &id))
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        writer.copy(&mut bodies).await.unwrap_err();
+        assert_eq!(failures(&store), (1, 2), "a copy of a file that is cut");
+        object.source().reader().part().await.unwrap_err();
+        assert_eq!(failures(&store), (2, 2), "a file that is cut");
+
+        // A directory in the place of the file can be neither read nor removed.
+        fs::remove_file(path(&store, &id)).unwrap();
+        fs::create_dir(path(&store, &id)).unwrap();
+        assert!(store.read(&id).await.is_err());
+        assert_eq!(failures(&store), (3, 2), "an object that cannot be read");
+        store.remove(&id).await.unwrap_err();
+        assert_eq!(failures(&store), (3, 3), "one that cannot be removed");
+        let mut writer = store.write(&id, head(), Coding::Identity).await.unwrap();
+        writer.write("new".into()).await.unwrap();
+        writer.end(*NOW, || 0).await.unwrap_err();
+        assert_eq!(failures(&store), (3, 4), "one that does not get its name");
+
+        fs::remove_dir_all(&store.files.tmp).unwrap();
+        assert!(store.write(&id, head(), Coding::Identity).await.is_err());
+        assert!(store.write_form(Coding::Brotli).await.is_err());
+        assert_eq!(failures(&store), (3, 6), "files that cannot be made");
     }
 
     /// A runtime that does one piece of work on files at a time.
@@ -3548,7 +3656,7 @@ mod tests {
         assert!(cut.write("more".into()).await.is_err());
         let mut full = brotli_form(&store, b"brotli").await;
         let device = File::options().write(true).open("/dev/full").unwrap();
-        full.file = OpenFile::new(device);
+        full.file = OpenFile::new(device, &store.files.counts);
         let error = full.write("more".into()).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         for form in [cut, full] {

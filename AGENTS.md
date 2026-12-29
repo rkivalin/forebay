@@ -62,7 +62,8 @@ from them, it says so, and the design holds.
   a form and its addition to an object, those who read a form or a part of it,
   the removal of one object and of all that a key has, what a start finds and
   removes, also of variants that do not go together, which of the objects it
-  gives that a function chooses, and the eviction.
+  gives that a function chooses, the eviction, and the count of the objects that
+  it removed and of what the system refused.
 - `src/index.rs` keeps in memory what is stored: the size of each object,
   its times, its `eviction_order`, when it was last used, when a fetch for
   it last failed and the numbers of its file and of its body, which tell
@@ -112,8 +113,9 @@ from them, it says so, and the design holds.
   token. It holds the routes and the token, which a reload replaces, and puts the
   metrics together.
 - `src/metrics.rs` has the types of what forebay counts, a counter and a
-  histogram, what is counted of the requests to an address, and what is counted
-  of those of a route, which a reload keeps for a label that stays. It writes
+  histogram, what is counted of the requests to an address and by the store, and
+  what is counted of the requests of a route, which a reload keeps for a label
+  that stays. It writes
   all metrics as the text of Prometheus, and answers the requests on their
   listener.
 - `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is

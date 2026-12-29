@@ -320,6 +320,12 @@ impl Index {
         }
     }
 
+    /// How many objects there are, and the sum of their sizes.
+    pub fn count_and_size(&self) -> (usize, u64) {
+        let objects = self.read();
+        (objects.entries.len(), objects.size)
+    }
+
     /// The sum of the sizes of all objects.
     pub fn size(&self) -> u64 {
         self.read().size
