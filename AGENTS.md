@@ -26,8 +26,9 @@ from them, it says so, and the design holds.
 - The code is one crate, with the modules of §3 of the design. Each gets a
   line here when it exists, and so does every file that a change adds
   outside them.
-- `src/main.rs` is the command line, and `src/lib.rs` the library, which
-  holds everything else, and the type of the clock and the version.
+- `src/main.rs` is the command line, which also bounds the freed memory that
+  glibc keeps, and `src/lib.rs` the library, which holds everything else, and the
+  type of the clock and the version.
 - `src/config.rs` reads the configuration file.
 - `src/server.rs` has the listener, on an address or on a socket that systemd
   hands over, that of the metrics, the connections of clients and the

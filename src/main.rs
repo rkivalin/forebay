@@ -29,8 +29,26 @@ struct Options {
     check: bool,
 }
 
+/// The size from which on glibc has a block of memory mapped on its own, and
+/// unmapped when it is freed.
+///
+/// It is above the size of the buffers that hyper reads a body into, which today
+/// grow to some 400 KiB. Below it a body that is passed would have each of them
+/// mapped and unmapped, which costs much time of the kernel.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const MAPPED_BLOCK_SIZE: libc::c_int = 512 << 10;
+
+/// How much freed memory glibc may keep at the end of each of its arenas, so
+/// that the bound for all of them grows with their number.
+///
+/// With less, a large body costs more time of the kernel, one that is passed as
+/// well as one that is sent from its file.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const MAX_KEPT_IN_ARENA: libc::c_int = 4 << 20;
+
 fn main() -> ExitCode {
     let options = Options::parse();
+    limit_unused_memory();
     tracing_subscriber::fmt()
         .with_writer(io::stderr)
         // Otherwise a failed write is told with `eprintln!`, which panics in
@@ -53,6 +71,20 @@ fn main() -> ExitCode {
             let _ = writeln!(io::stderr(), "forebay: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Has glibc give the memory of a form back to the system. When neither size is
+/// set, it raises both as larger blocks are freed, up to 32 MiB and 64 MiB, and
+/// keeps that much. This replaces what `MALLOC_MMAP_THRESHOLD_` and
+/// `MALLOC_TRIM_THRESHOLD_` of the environment set.
+fn limit_unused_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: the calls take two numbers each and no pointer, and no other thread
+    // allocates yet.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, MAPPED_BLOCK_SIZE);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, MAX_KEPT_IN_ARENA);
     }
 }
 
@@ -79,5 +111,34 @@ fn reload(server: &Server, path: &Path) {
     match server.reload(path) {
         Ok(()) => tracing::info!("took over {}", path.display()),
         Err(error) => tracing::error!("the configuration stays as it was: {error}"),
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+mod tests {
+    use super::*;
+
+    /// How many more blocks are mapped on their own once one of `size` is
+    /// allocated. It is freed again.
+    fn mapped_for(size: usize) -> usize {
+        // SAFETY: the block is freed once and is not used, and `mallinfo2` only
+        // reads what the allocator knows.
+        unsafe {
+            let before = libc::mallinfo2().hblks;
+            let block = libc::malloc(size);
+            assert!(!block.is_null());
+            let after = libc::mallinfo2().hblks;
+            libc::free(block);
+            after - before
+        }
+    }
+
+    /// It is the one test of this binary, so none that allocates runs beside it.
+    #[test]
+    fn a_large_block_is_still_mapped_on_its_own_after_one_is_freed() {
+        limit_unused_memory();
+        assert_eq!(mapped_for(1 << 20), 1, "the first block");
+        let second = mapped_for(1 << 20);
+        assert_eq!(second, 1, "glibc has raised its threshold and keeps memory");
     }
 }
