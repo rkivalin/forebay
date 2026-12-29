@@ -234,17 +234,18 @@ async fn a_probe_that_gets_no_status_is_not_good() {
 }
 
 #[tokio::test]
-async fn a_probe_that_forebay_cannot_send_is_not_good_and_takes_no_address_down() {
+async fn a_probe_that_forebay_cannot_send_says_nothing_about_the_address() {
     // The system refuses to connect to a link-local address without a zone, and
     // sends nothing.
     let unusable = "[fe80::1]:80".parse().unwrap();
     let mut second = RawOrigin::start().await;
     let forebay = start(&route_with_probe(&[unusable, second.address()])).await;
     answer(probe(&mut second).await, GOOD).await;
-    answer(next_probe(&mut second).await, GOOD).await;
-    let expected = "[fe80::1]:80 fails its probe for www.example.com/health: cannot connect: \
+    for _ in 0..3 {
+        answer(next_probe(&mut second).await, GOOD).await;
+    }
+    let expected = "[fe80::1]:80 gets no probe for www.example.com/health: cannot connect: \
                     Invalid argument (os error 22)";
-    is_logged(expected).await;
     assert_eq!(lines_of(&[unusable]), [expected]);
     check_goes_to(&forebay, "/", &mut second).await;
 }

@@ -3,7 +3,8 @@
 
 use std::{
     future::pending,
-    mem,
+    io, mem,
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -21,6 +22,7 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use tokio::{
+    net::TcpStream,
     sync::watch,
     task::JoinHandle,
     time::{Instant, sleep_until, timeout_at},
@@ -126,41 +128,53 @@ impl Probe {
 
     /// Sends one after the other while the address is up.
     async fn go_on(&self) {
-        let address = self.address.authority();
-        let mut not_good = 0;
-        let mut is_told = false;
+        let mut so_far = SoFar::default();
         loop {
             let period = self.address.is_up().await;
             let begin = Instant::now();
             let result = tokio::select! {
-                result = self.send() => result,
+                result = self.send(self.address.look_up()) => result,
                 () = self.address.is_down_since(period) => continue,
             };
             // It may have taken the address down itself.
             if self.address.period() != Some(period) {
                 continue;
             }
-            match result {
-                Ok(()) => {
-                    not_good = 0;
-                    self.pass(period);
-                    if mem::take(&mut is_told) {
-                        tracing::info!("{address} is back by its probe for {}", self.what());
-                    }
-                }
-                Err(why) => {
-                    not_good += 1;
-                    if not_good >= IN_A_ROW || !self.is_passed_in(period) {
-                        self.fail();
-                        if !mem::replace(&mut is_told, true) {
-                            tracing::warn!("{address} fails its probe for {}: {why}", self.what());
-                        }
-                    }
-                }
-            }
+            self.judge(result, period, &mut so_far);
             tokio::select! {
                 () = self.is_due(begin) => {}
                 () = self.address.is_down_since(period) => {}
+            }
+        }
+    }
+
+    /// Takes note of what became of one that was sent in this period, and logs what
+    /// is new in that.
+    fn judge(&self, sent: Sent, period: u64, so_far: &mut SoFar) {
+        let address = self.address.authority();
+        match sent {
+            Sent::Good => {
+                so_far.not_good = 0;
+                so_far.is_told_unsent = false;
+                self.pass(period);
+                if mem::take(&mut so_far.is_told) {
+                    tracing::info!("{address} is back by its probe for {}", self.what());
+                }
+            }
+            Sent::NotGood(why) => {
+                so_far.not_good += 1;
+                so_far.is_told_unsent = false;
+                if so_far.not_good >= IN_A_ROW || !self.is_passed_in(period) {
+                    self.fail();
+                    if !mem::replace(&mut so_far.is_told, true) {
+                        tracing::warn!("{address} fails its probe for {}: {why}", self.what());
+                    }
+                }
+            }
+            Sent::Not(why) => {
+                if !mem::replace(&mut so_far.is_told_unsent, true) {
+                    tracing::warn!("{address} gets no probe for {}: {why}", self.what());
+                }
             }
         }
     }
@@ -177,38 +191,39 @@ impl Probe {
         }
     }
 
-    /// Sends one. Gives why it is not good.
-    async fn send(&self) -> Result<(), String> {
+    /// Sends one to an address that `look_up` gives.
+    async fn send(&self, look_up: impl Future<Output = io::Result<Vec<SocketAddr>>>) -> Sent {
         let deadline = Instant::now() + TIMEOUT;
-        let found = timeout_at(deadline, self.address.look_up())
-            .await
-            .map_err(|_| format!("its name was not looked up in {TIMEOUT:?}"))?
-            .map_err(|error| format!("cannot look up its name: {error}"))?;
+        let found = match timeout_at(deadline, look_up).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(error)) => return Sent::Not(format!("cannot look up its name: {error}")),
+            Err(_) => return Sent::Not(format!("its name was not looked up in {TIMEOUT:?}")),
+        };
         // A connection that does not open is to have all of its own time, or the
         // address would not go down.
-        let connected = self.address.connect(&found).await;
-        let stream = connected.map_err(|error| format!("cannot connect: {error}"))?;
-        let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|error| error.to_string())?;
+        let stream = match self.address.connect(&found).await {
+            Ok(stream) => stream,
+            Err(error) => return Sent::Not(format!("cannot connect: {error}")),
+        };
+        match timeout_at(deadline, self.status(stream)).await {
+            Ok(Ok(status)) if is_good(status) => Sent::Good,
+            Ok(Ok(status)) => Sent::NotGood(status.to_string()),
+            Ok(Err(error)) => Sent::NotGood(error.to_string()),
+            Err(_) => Sent::NotGood(format!("no response came in {TIMEOUT:?}")),
+        }
+    }
+
+    /// Asks for the path on this connection, and gives the status of the response.
+    async fn status(&self, stream: TcpStream) -> hyper::Result<StatusCode> {
+        let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
         let connection = async {
             let _ = connection.await;
             // What became of the response is told where that is waited for.
             pending().await
         };
-        let response = timeout_at(deadline, sender.send_request(self.request()));
-        let response = tokio::select! {
-            response = response => response,
+        tokio::select! {
+            response = sender.send_request(self.request()) => Ok(response?.status()),
             never = connection => never,
-        };
-        let status = response
-            .map_err(|_| format!("no response came in {TIMEOUT:?}"))?
-            .map_err(|error| error.to_string())?
-            .status();
-        if is_good(status) {
-            Ok(())
-        } else {
-            Err(status.to_string())
         }
     }
 
@@ -233,6 +248,26 @@ fn is_good(status: StatusCode) -> bool {
     status.is_success() || status.is_redirection()
 }
 
+/// What the probes of an address gave so far.
+#[derive(Default)]
+struct SoFar {
+    /// How many in a row were not good. Those that were not sent do not count.
+    not_good: u32,
+    /// Whether the log says that the address fails the probe.
+    is_told: bool,
+    /// Whether it says that the last one was not sent.
+    is_told_unsent: bool,
+}
+
+/// What became of one probe.
+enum Sent {
+    Good,
+    /// Why it was not good.
+    NotGood(String),
+    /// Why it was not sent. That says nothing of how the server answers.
+    Not(String),
+}
+
 /// Has a probe sent until it is dropped.
 pub struct Probing {
     probe: Arc<Probe>,
@@ -253,7 +288,51 @@ impl Drop for Probing {
 
 #[cfg(test)]
 mod tests {
+    use crate::{
+        config::UpstreamOrder,
+        upstream::{RouteAddresses, Upstreams},
+    };
+
     use super::*;
+
+    /// A probe of this address, which nothing sends.
+    fn probe_of(address: &'static str) -> Probe {
+        let address = [Authority::from_static(address)];
+        let route = RouteAddresses {
+            upstream: &address,
+            order: UpstreamOrder::List,
+            backup: &[],
+            probe: None,
+        };
+        let upstreams = Upstreams::new([route], &Upstreams::default());
+        let listed = upstreams.of_route(0).for_request().next();
+        let address = listed.unwrap().address.clone();
+        let target = PathAndQuery::from_static("/health");
+        Probe::new(address, &HeaderValue::from_static("a"), &target)
+    }
+
+    #[test]
+    fn one_that_was_not_sent_counts_neither_way() {
+        let good = || Sent::Good;
+        let bad = || Sent::NotGood(String::new());
+        let not = || Sent::Not(String::new());
+        for (all, passes) in [
+            (vec![not(), not(), not()], true),
+            (vec![bad(), not(), not()], true),
+            (vec![bad(), not(), bad()], false),
+            (vec![bad(), bad(), not()], false),
+            (vec![bad(), bad(), not(), good()], true),
+            (vec![bad(), good(), not(), bad()], true),
+        ] {
+            let count = all.len();
+            let probe = probe_of("192.0.2.10:80");
+            let mut so_far = SoFar::default();
+            for sent in all {
+                probe.judge(sent, 1, &mut so_far);
+            }
+            assert_eq!(probe.is_passed_in(1), passes, "{count} probes");
+        }
+    }
 
     #[test]
     fn a_status_from_200_to_399_is_good() {

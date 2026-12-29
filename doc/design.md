@@ -791,13 +791,16 @@ own, which is closed after the head of the response. Its headers are the
 the requests of clients, and `Connection: close`. It is good when the head
 of a response with a status from 200 to 399 comes within 5 seconds, counted
 from when forebay begins to connect, which begins with the lookup of a name.
-A redirect is not followed. Any other probe is not good, also one that
-forebay could not send for a reason of its own.
+A redirect is not followed. Any other probe that was sent is not good. One
+that forebay could not send for a reason of its own, which a name that was
+not looked up in the 5 seconds is too, says nothing about the address, as
+for one that is down. It counts neither way.
 
-An address **fails** a probe when two in a row were not good, and is back
-with the first good one. That number and the 5 seconds are fixed. Until its
-probes say so it does not fail: not after a start, and not when the address
-or the probe is new after the configuration was read again (§10). The first
+An address **fails** a probe when two in a row were not good, not counting
+those that could not be sent, and is back with the first good one. That
+number and the 5 seconds are fixed. Until its probes say so it does not
+fail: not after a start, and not when the address or the probe is new after
+the configuration was read again (§10). The first
 probe goes out at once. The next one begins `probe_interval` after the last
 one began, or when that one is over where it took longer. Routes that have
 the same address, `Host` and path share one probe and what it finds, and
@@ -1097,7 +1100,8 @@ It does so too when an address fails a probe, with the `Host` and the path
 of the probe, without its query, and with the status that came or the reason
 why none did, and when the address is back by a good one. The good probe
 that an address needs after it was down gives no line, unless the address
-had failed the probe before.
+had failed the probe before. When forebay cannot send a probe it logs why,
+and nothing more of that until it has sent one.
 
 On SIGTERM forebay stops listening, lets the requests in progress finish
 and leaves. The job that makes a form is abandoned at once and does not
