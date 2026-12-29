@@ -36,7 +36,7 @@ use crate::{
     route,
     store::{Reader, Store},
     token::Token,
-    upstream::Upstream,
+    upstream::{RouteAddresses, Upstream},
 };
 
 /// A response that forebay makes itself: its status and its text.
@@ -126,9 +126,12 @@ struct Rules {
 impl Rules {
     /// An address that `known` has too is that one.
     fn new(routes: Vec<Route>, purge_token: Option<Token>, known: &[Upstream]) -> Self {
-        let lists = routes.iter().map(|route| &route.upstream[..]);
+        let addresses = routes.iter().map(|route| RouteAddresses {
+            upstream: &route.upstream,
+            order: route.upstream_order,
+        });
         Self {
-            upstreams: Upstream::for_each(lists, known),
+            upstreams: Upstream::for_each(addresses, known),
             routes,
             purge_token,
         }

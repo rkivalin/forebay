@@ -66,10 +66,12 @@ pub struct Route {
     /// least one. `None` takes every path.
     #[serde(default, deserialize_with = "suffix")]
     pub suffix: Option<Vec<String>>,
-    /// The addresses of the origin, each a host and a port, in the order in
-    /// which they are asked. There is at least one, and none is there twice.
+    /// The addresses of the origin, each a host and a port. There is at least
+    /// one, and none is there twice.
     #[serde(deserialize_with = "upstream")]
     pub upstream: Vec<Authority>,
+    #[serde(default, deserialize_with = "upstream_order")]
+    pub upstream_order: UpstreamOrder,
     #[serde(default, deserialize_with = "upstream_host")]
     pub upstream_host: UpstreamHost,
     /// How long a 200 is fresh that does not say so itself. `None` leaves such
@@ -100,6 +102,17 @@ pub struct Route {
     /// lowest number.
     #[serde(default, deserialize_with = "eviction_order")]
     pub eviction_order: i32,
+}
+
+/// At which address of its upstream a request begins. It goes on by the list
+/// from there.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum UpstreamOrder {
+    /// At the first one that is up.
+    #[default]
+    List,
+    /// At each one that is up in turn.
+    Turns,
 }
 
 /// What the upstream gets as `Host`.
@@ -359,6 +372,17 @@ fn upstream<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Authority>
     Ok(addresses)
 }
 
+fn upstream_order<'de, D: Deserializer<'de>>(deserializer: D) -> Result<UpstreamOrder, D::Error> {
+    let order = String::deserialize(deserializer)?;
+    match order.as_str() {
+        "list" => Ok(UpstreamOrder::List),
+        "turns" => Ok(UpstreamOrder::Turns),
+        _ => Err(de::Error::custom(format!(
+            "`upstream_order` is {order:?}: it must be \"list\" or \"turns\""
+        ))),
+    }
+}
+
 fn upstream_host<'de, D: Deserializer<'de>>(deserializer: D) -> Result<UpstreamHost, D::Error> {
     let host = String::deserialize(deserializer)?;
     match host.as_str() {
@@ -470,6 +494,7 @@ token_file = "/etc/forebay/purge-token"
 [[route]]
 host = "www.example.com"
 upstream = ["192.0.2.10:8080", "192.0.2.20:8080"]
+upstream_order = "turns"
 
 [[route]]
 host = "files.example.com"
@@ -522,6 +547,7 @@ late_after = "8s"
                             Authority::from_static("192.0.2.10:8080"),
                             Authority::from_static("192.0.2.20:8080"),
                         ],
+                        upstream_order: UpstreamOrder::Turns,
                         upstream_host: UpstreamHost::Request,
                         lifetime: None,
                         stale_while_revalidate: None,
@@ -536,6 +562,7 @@ late_after = "8s"
                         path: Some("/pub/".to_owned()),
                         suffix: None,
                         upstream: vec![Authority::from_static("192.0.2.11:8080")],
+                        upstream_order: UpstreamOrder::List,
                         upstream_host: UpstreamHost::Request,
                         lifetime: None,
                         stale_while_revalidate: None,
@@ -550,6 +577,7 @@ late_after = "8s"
                         path: None,
                         suffix: Some(vec![".tar.zst".to_owned(), ".tar.zst.sig".to_owned()]),
                         upstream: mirrors(),
+                        upstream_order: UpstreamOrder::List,
                         upstream_host: UpstreamHost::Address,
                         lifetime: Some(Duration::from_secs(31_536_000)),
                         stale_while_revalidate: None,
@@ -564,6 +592,7 @@ late_after = "8s"
                         path: None,
                         suffix: None,
                         upstream: mirrors(),
+                        upstream_order: UpstreamOrder::List,
                         upstream_host: UpstreamHost::Address,
                         lifetime: Some(Duration::ZERO),
                         stale_while_revalidate: None,
@@ -591,6 +620,7 @@ late_after = "8s"
         assert_eq!(config.routes[0].host, None);
         assert_eq!(config.routes[0].path, None);
         assert_eq!(config.routes[0].suffix, None);
+        assert_eq!(config.routes[0].upstream_order, UpstreamOrder::List);
         assert_eq!(config.routes[0].upstream_host, UpstreamHost::Request);
         assert_eq!(config.routes[0].lifetime, None);
         assert_eq!(config.routes[0].stale_while_revalidate, None);
@@ -744,6 +774,30 @@ late_after = "8s"
             let expected = format!("{expected} {range}");
             assert!(error.contains(&expected), "{expected:?} is not in: {error}");
             assert!(error.contains("eviction_order"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_upstream_order_is_the_list_or_turns() {
+        for (value, expected) in [
+            ("list", UpstreamOrder::List),
+            ("turns", UpstreamOrder::Turns),
+        ] {
+            let config = with_key(&format!("upstream_order = {value:?}")).unwrap();
+            assert_eq!(config.routes[1].upstream_order, expected);
+        }
+        for (value, expected) in [
+            (
+                r#""Turns""#,
+                "`upstream_order` is \"Turns\": it must be \"list\" or \"turns\"",
+            ),
+            (r#""""#, "`upstream_order` is \"\": it must be"),
+            ("true", "invalid type: boolean `true`, expected a string"),
+            (r#"["turns"]"#, "invalid type: sequence, expected a string"),
+        ] {
+            let error = with_key(&format!("upstream_order = {value}"));
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected:?} is not in: {error}");
         }
     }
 

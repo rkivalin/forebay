@@ -68,7 +68,8 @@ from them, it says so, and the design holds.
   whether it has changed, which objects are the variants of a key and by which
   names, those that must go when another is stored, and the order in which
   objects are evicted. It knows nothing of forms.
-- `src/upstream.rs` has the addresses of the upstreams. It keeps which of them
+- `src/upstream.rs` has the addresses of the upstreams. It says in which order a
+  request asks those of its route, by the list or in turn. It keeps which of them
   are down, and tries to connect to those until it can.
 - `src/fetch.rs` sends the requests to the upstreams, and has the fetch: one
   that the requests for an object share, next to those for other objects of the

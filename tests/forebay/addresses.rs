@@ -94,7 +94,7 @@ fn single() -> [Request<Body>; 3] {
 }
 
 /// One request of each kind.
-fn every_kind() -> impl Iterator<Item = Request<Body>> {
+pub fn every_kind() -> impl Iterator<Item = Request<Body>> {
     repeatable().into_iter().chain(single())
 }
 

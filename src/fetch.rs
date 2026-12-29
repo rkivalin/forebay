@@ -764,8 +764,8 @@ impl Fetcher {
         }
     }
 
-    /// Sends a request that may reach the upstream twice to the first address
-    /// that is up, and to the next one that is as long as a connection does not
+    /// Sends a request that may reach the upstream twice to the address where it
+    /// begins, and to the next one that is up as long as a connection does not
     /// open or a response says that the server is unavailable. Gives the last
     /// response that came, or why the last address gave none when no address
     /// gave one. When none is up, that is the reason of a connection that did
@@ -778,7 +778,7 @@ impl Fetcher {
         revalidated: Option<Revalidated<'_>>,
     ) -> Result<Answer, NoResponse> {
         let mut given = Err(NoResponse::NotOpened);
-        for listed in to.upstream.up() {
+        for listed in to.upstream.for_request() {
             let answer = self.send_to_one(&request, to, listed, revalidated).await;
             let goes_on = match &answer {
                 Ok(answer) => policy::is_unavailable(answer.response.status()),
@@ -834,7 +834,7 @@ impl Fetcher {
         let mut body = Some(body);
         let client = self.client_for(request.method());
         let mut given = Err(NoResponse::NotOpened);
-        for listed in to.upstream.up() {
+        for listed in to.upstream.for_request() {
             given = self
                 .send_with(client, &request, &mut body, to, listed, None)
                 .await;
@@ -1556,7 +1556,7 @@ mod tests {
         task::{self, spawn_blocking},
     };
 
-    use crate::store::Addition;
+    use crate::{config::UpstreamOrder, store::Addition, upstream::RouteAddresses};
 
     use super::*;
 
@@ -2263,7 +2263,11 @@ mod tests {
     /// Where a request goes whose route has this `eviction_order`.
     fn to_with(eviction_order: i32) -> Destination {
         let address = Authority::from_static("127.0.0.1:1");
-        let upstream = Upstream::for_each([&[address][..]], &[]).remove(0);
+        let addresses = RouteAddresses {
+            upstream: &[address],
+            order: UpstreamOrder::List,
+        };
+        let upstream = Upstream::for_each([addresses], &[]).remove(0);
         Destination::new(
             None,
             upstream,
