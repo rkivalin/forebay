@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt,
     io::{self, BufRead, Read},
+    panic::{self, AssertUnwindSafe},
     pin::pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
@@ -310,6 +311,7 @@ impl Forms {
             queue: queue.clone(),
             store,
             clock,
+            thread: FormsThread::default(),
         };
         Self {
             queue,
@@ -342,6 +344,7 @@ struct Job {
     queue: Queue,
     store: Store,
     clock: Clock,
+    thread: FormsThread,
 }
 
 /// Why a form was not made.
@@ -363,7 +366,7 @@ impl From<io::Error> for Failure {
 impl Job {
     /// `missing` has the groups of the objects that a start has found, each with
     /// a zero.
-    async fn run(self, missing: BTreeMap<Group, u64>) {
+    async fn run(mut self, missing: BTreeMap<Group, u64>) {
         let mut made = (!missing.is_empty()).then_some(missing);
         loop {
             let (place, id) = self.queue.next().await;
@@ -399,7 +402,7 @@ impl Job {
     /// Adds the form of the group of `place` to an object, which was taken from
     /// there, and says whether the object got it. One that needs another form by
     /// now, or one more, goes back into the queue.
-    async fn make_form(&self, id: &ObjectId, place: Place) -> io::Result<bool> {
+    async fn make_form(&mut self, id: &ObjectId, place: Place) -> io::Result<bool> {
         let Some(object) = self.store.read(id).await? else {
             return Ok(false);
         };
@@ -448,7 +451,7 @@ impl Job {
 
     /// Writes the form with this coding: the identity form from the origin's, and
     /// a Brotli form from the identity form.
-    async fn write_form(&self, object: &Reader, coding: Coding) -> Result<FormWriter, Failure> {
+    async fn write_form(&mut self, object: &Reader, coding: Coding) -> Result<FormWriter, Failure> {
         let is_identity = coding == Coding::Identity;
         let from = match object.forms().first() {
             Some(first) if is_identity => first.coding,
@@ -464,7 +467,7 @@ impl Job {
         let largest_body = policy::largest_body(self.store.size());
         let most = policy::longest_made_identity(largest_body);
         let work = if is_identity { "decodes" } else { "compresses" };
-        let mut maker = Maker::start(work, move |body, form| {
+        let mut maker = self.thread.start(work, move |body, form| {
             if is_identity {
                 decode(from, most, body, form)
             } else {
@@ -491,14 +494,79 @@ impl Job {
     }
 }
 
-/// Makes one form, on a thread of its own that has the lowest priority.
+/// The thread that makes the forms, one after the other. It does nothing else,
+/// and has the lowest priority.
 ///
-/// The thread does nothing else. The work on files is left to the runtime,
-/// which starts a thread for it from the one that asks, and that would have the
-/// low priority too. Dropped before the end, this has the thread end with the
-/// next part or piece. A panic there is an error of the next reply.
+/// The work on files is left to the runtime, which starts a thread for it from
+/// the one that asks, and that would have the low priority too. The thread
+/// starts with the first form. It goes on after a panic, and ends once this is
+/// dropped.
+///
+/// With one thread for all of them, what glibc keeps of the memory that they
+/// free is in one of its arenas and not in many, and a form that is abandoned
+/// ends before the next one begins.
+#[derive(Default)]
+struct FormsThread {
+    /// Where it takes the next form from, or `None` before it is started.
+    forms: Option<mpsc::Sender<Work>>,
+}
+
+/// All that a [`FormsThread`] does for one form.
+type Work = Box<dyn FnOnce() + Send>;
+
+impl FormsThread {
+    /// Has the thread make a form, once it is through with the one before.
+    /// `make` reads the body and hands on the pieces of the form. `work` is what
+    /// it does, for the error of a panic.
+    fn start(
+        &mut self,
+        work: &'static str,
+        make: impl FnOnce(Body, &Pieces) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Maker> {
+        let forms = match &self.forms {
+            Some(forms) => forms,
+            None => self.forms.insert(Self::spawn()?),
+        };
+        let (parts, given) = mpsc::sync_channel(1);
+        let (sender, replies) = replies::channel(1);
+        // The thread is there as long as `forms` is.
+        let _ = forms.send(Box::new(move || {
+            let pieces = Pieces(sender.clone());
+            let body = Body {
+                asks: sender.clone(),
+                given,
+                part: Bytes::new(),
+                is_ended: false,
+            };
+            let ended = make(body, &pieces).map(|()| Reply::End);
+            let _ = sender.blocking_send(ended);
+        }));
+        Ok(Maker {
+            work,
+            parts,
+            replies,
+        })
+    }
+
+    fn spawn() -> io::Result<mpsc::Sender<Work>> {
+        let (forms, given) = mpsc::channel::<Work>();
+        let thread = thread::Builder::new().name("forebay-forms".to_owned());
+        thread.spawn(move || {
+            lower_priority();
+            for make in given {
+                // The end of the replies tells of a panic.
+                let _ = panic::catch_unwind(AssertUnwindSafe(make));
+            }
+        })?;
+        Ok(forms)
+    }
+}
+
+/// One form that a [`FormsThread`] makes. Dropped before the end, this has the
+/// thread give up the form with the next part or piece. A panic there is an
+/// error of the next reply.
 struct Maker {
-    /// What the thread does, for the error that says that it is gone.
+    /// What the thread does, for the error that says that it panicked.
     work: &'static str,
     /// The parts of the body that the form is made from, and `None` after the
     /// last. Each is the answer to an [`Ask`](Reply::Ask), so there is never more
@@ -519,49 +587,22 @@ enum Reply {
 }
 
 impl Maker {
-    /// `make` reads the body and hands on the pieces of the form.
-    fn start(
-        work: &'static str,
-        make: impl FnOnce(Body, &Pieces) -> io::Result<()> + Send + 'static,
-    ) -> io::Result<Self> {
-        let (parts, given) = mpsc::sync_channel(1);
-        let (sender, replies) = replies::channel(1);
-        let thread = thread::Builder::new().name("forebay-forms".to_owned());
-        thread.spawn(move || {
-            lower_priority();
-            let pieces = Pieces(sender.clone());
-            let body = Body {
-                asks: sender.clone(),
-                given,
-                part: Bytes::new(),
-                is_ended: false,
-            };
-            let ended = make(body, &pieces).map(|()| Reply::End);
-            let _ = sender.blocking_send(ended);
-        })?;
-        Ok(Self {
-            work,
-            parts,
-            replies,
-        })
-    }
-
     /// The next thing that the thread says, or why it makes no form.
     async fn reply(&mut self) -> io::Result<Reply> {
         self.replies.recv().await.unwrap_or_else(|| {
-            let why = format!("the thread that {} is gone", self.work);
+            let why = format!("the thread that {} panicked", self.work);
             Err(io::Error::other(why))
         })
     }
 
     /// Gives the next part of the body, or `None` at its end.
     fn give(&self, part: Option<Bytes>) {
-        // When the thread is gone, it does not reply either.
+        // When the thread has given the form up, it does not reply either.
         let _ = self.parts.send(part);
     }
 }
 
-/// The error of a thread that no one waits for any more.
+/// The error of a form that no one waits for any more.
 fn is_dropped() -> io::Error {
     io::Error::other("the form is abandoned")
 }
@@ -799,6 +840,7 @@ mod tests {
         os::unix::fs::MetadataExt,
         path::{Path, PathBuf},
         sync::atomic::{AtomicUsize, Ordering},
+        thread::ThreadId,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
@@ -1371,7 +1413,7 @@ mod tests {
                 "made the Brotli forms that were missing objects=0",
                 "made the Brotli forms that were missing objects=2",
                 "cannot make the Brotli form of www.example.com/panic: the thread that \
-                 compresses is gone",
+                 compresses panicked",
             ]
         );
     }
@@ -1830,10 +1872,11 @@ mod tests {
     /// Has the thread decode a body and gives the lengths of the pieces that it
     /// hands on, and why it ends.
     async fn pieces(coding: Coding, most: u64, body: &[u8]) -> (Vec<usize>, io::Result<()>) {
-        let mut maker = Maker::start("decodes", move |body, form| {
-            decode(coding, most, body, form)
-        })
-        .unwrap();
+        let mut maker = FormsThread::default()
+            .start("decodes", move |body, form| {
+                decode(coding, most, body, form)
+            })
+            .unwrap();
         let mut parts = body.chunks(64 << 10);
         let mut lengths = Vec::new();
         loop {
@@ -1881,18 +1924,69 @@ mod tests {
         }
     }
 
+    /// The thread that makes a form then.
+    async fn thread_of(forms: &mut FormsThread) -> ThreadId {
+        let (sender, id) = oneshot::channel();
+        let started = forms.start("says which it is", |_, _| {
+            sender.send(thread::current().id()).unwrap();
+            Ok(())
+        });
+        assert!(matches!(
+            in_time(started.unwrap().reply()).await,
+            Ok(Reply::End)
+        ));
+        id.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn one_thread_makes_all_forms_also_after_a_panic_and_one_that_is_abandoned() {
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        let mut job = Job {
+            queue: Queue::default(),
+            store: store.clone(),
+            clock: Arc::new(|| NOW),
+            thread: FormsThread::default(),
+        };
+        let place = Place {
+            group: Group::Brotli,
+            side: Side::Brought,
+            number: 0,
+        };
+        let first = thread_of(&mut job.thread).await;
+        for path in ["/a", "/b"] {
+            put(&store, &id(path), head(), text(1000, 0)).await;
+            assert!(in_time(job.make_form(&id(path), place)).await.unwrap());
+            assert_eq!(thread_of(&mut job.thread).await, first, "after {path}");
+        }
+
+        let mut maker = job.thread.start("panics", |_, _| panic!()).unwrap();
+        let error = in_time(maker.reply()).await.err().unwrap();
+        assert_eq!(error.to_string(), "the thread that panics panicked");
+        assert_eq!(thread_of(&mut job.thread).await, first, "after a panic");
+
+        let endless = |_, form: &Pieces| loop {
+            form.give(vec![0])?;
+        };
+        let mut maker = job.thread.start("goes on", endless).unwrap();
+        assert!(matches!(in_time(maker.reply()).await, Ok(Reply::Piece(_))));
+        drop(maker);
+        assert_eq!(thread_of(&mut job.thread).await, first, "after a drop");
+    }
+
     #[tokio::test]
     async fn the_thread_waits_until_its_pieces_are_taken() {
         let given = Arc::new(AtomicUsize::new(0));
         let count = given.clone();
-        let mut maker = Maker::start("counts", move |_, form| {
-            for _ in 0..100 {
-                form.give(vec![0])?;
-                count.fetch_add(1, Ordering::SeqCst);
-            }
-            Ok(())
-        })
-        .unwrap();
+        let mut maker = FormsThread::default()
+            .start("counts", move |_, form| {
+                for _ in 0..100 {
+                    form.give(vec![0])?;
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            })
+            .unwrap();
         for taken in 1..=100 {
             assert!(matches!(in_time(maker.reply()).await, Ok(Reply::Piece(_))));
             let given = given.load(Ordering::SeqCst);
@@ -2380,7 +2474,7 @@ mod tests {
                 add(&forms.queue(), &store, &id(path)).await;
                 in_time(forms.queue().is_done()).await;
             }
-            let why = "the thread that decodes is gone";
+            let why = "the thread that decodes panicked";
             assert_eq!(log.lines()[before..], [cannot_make(path, why)]);
             assert_eq!(codings(&read(&store, &id(path)).await), [coding]);
             tmp_is_empty(&dir).await;
