@@ -204,9 +204,9 @@ late_after = "8s"
 - `probe` is a path, with a query where it needs one. forebay sends a probe
   for it to each address of the route, the backups too, and the route asks
   no address that fails it (§7). `probe_interval` is how often: every 10
-  seconds unless the route says otherwise. It is written as `lifetime` is,
-  and zero is refused, as is the key without `probe`. More than a year
-  counts as a year.
+  seconds unless the route says otherwise, and at least every 2 seconds
+  while the address fails it. It is written as `lifetime` is, and zero is
+  refused, as is the key without `probe`. More than a year counts as a year.
 - A probe gets the `Host` that a request of the route would get: the `host`
   of the route as the route writes it, or with `upstream_host = "address"`
   that of the address. So a route without `host` has a `probe` only with
@@ -800,12 +800,16 @@ An address **fails** a probe when two in a row were not good, not counting
 those that could not be sent, and is back with the first good one. That
 number and the 5 seconds are fixed. Until its probes say so it does not
 fail: not after a start, and not when the address or the probe is new after
-the configuration was read again (§10). The first
-probe goes out at once. The next one begins `probe_interval` after the last
-one began, or when that one is over where it took longer. Routes that have
-the same address, `Host` and path share one probe and what it finds, and
-the shortest of their intervals holds. forebay does not spread the probes
-in time: after a start all begin together.
+the configuration was read again (§10).
+
+The first probe goes out at once. The next one begins `probe_interval` after
+the last one began, or when that one is over where it took longer. While the
+address fails the probe, or needs a good one after it was down (below), the
+next one begins after 2 seconds where the interval is longer: a server that
+is well again does not wait for a long interval. Routes that have the same
+address, `Host` and path share one probe and what it finds, and the shortest
+of their intervals holds. forebay does not spread the probes in time: after
+a start all begin together.
 
 An address is **up** for a route when it is not down and does not fail the
 probe of the route. A route that names the same address without a `probe`,

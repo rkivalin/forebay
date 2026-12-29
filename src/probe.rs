@@ -33,6 +33,10 @@ use crate::upstream::Address;
 /// How often a probe is sent where the route does not say.
 pub const INTERVAL: Duration = Duration::from_secs(10);
 
+/// How often a probe is sent while the address fails it, where the interval is not
+/// shorter.
+const INTERVAL_WHILE_FAILING: Duration = Duration::from_secs(2);
+
 /// How long the head of a response has to arrive, from when forebay begins to
 /// connect.
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -142,7 +146,7 @@ impl Probe {
             }
             self.judge(result, period, &mut so_far);
             tokio::select! {
-                () = self.is_due(begin) => {}
+                () = self.is_due(begin, period) => {}
                 () = self.address.is_down_since(period) => {}
             }
         }
@@ -179,11 +183,17 @@ impl Probe {
         }
     }
 
-    /// Returns when the next one is to be sent after the one that began then.
-    async fn is_due(&self, begin: Instant) {
+    /// Returns when the next one is to be sent after the one that began then, in
+    /// this period.
+    async fn is_due(&self, begin: Instant, period: u64) {
+        let longest = if self.is_passed_in(period) {
+            Duration::MAX
+        } else {
+            INTERVAL_WHILE_FAILING
+        };
         let mut interval = self.interval.subscribe();
         loop {
-            let next = begin + *interval.borrow_and_update();
+            let next = begin + longest.min(*interval.borrow_and_update());
             tokio::select! {
                 () = sleep_until(next) => return,
                 _ = interval.changed() => {}

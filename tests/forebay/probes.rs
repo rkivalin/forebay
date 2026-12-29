@@ -473,33 +473,58 @@ async fn a_reload_keeps_a_probe_and_what_it_found() {
     for origin in [&mut first, &mut second] {
         answer(probe(origin).await, GOOD).await;
     }
-    answer(next_probe(&mut first).await, BAD).await;
+
+    // The next one goes by the new interval.
+    let slower = route(&addresses, &format!("{PROBE}probe_interval = \"30s\""));
+    forebay.reload(&slower);
+    move_time(20).await;
+    check_goes_to(&forebay, "/", &mut first).await;
+    first.got_nothing();
+    second.got_nothing();
+    forebay.reload(&route_with_probe(&addresses));
+    answer(probe(&mut first).await, BAD).await;
     answer(probe(&mut second).await, GOOD).await;
 
     // One that was not good counts, and one that is in progress goes on.
     move_time(10).await;
     let exchange = probe(&mut first).await;
     answer(probe(&mut second).await, GOOD).await;
-    let slower = route(
-        &addresses,
-        &format!("{PROBE}lifetime = \"1h\"\nprobe_interval = \"30s\""),
-    );
     forebay.reload(&slower);
     answer(exchange, BAD).await;
     for _ in 0..2 {
         forebay.reload(&slower);
         check_goes_to(&forebay, "/", &mut second).await;
     }
-
-    // The next one goes by the new interval.
-    move_time(20).await;
-    check_goes_to(&forebay, "/", &mut second).await;
-    first.got_nothing();
-    second.got_nothing();
-    forebay.reload(&route_with_probe(&addresses));
-    answer(probe(&mut first).await, GOOD).await;
-    answer(probe(&mut second).await, GOOD).await;
+    answer(next_probe(&mut first).await, GOOD).await;
     check_goes_to(&forebay, "/", &mut first).await;
+}
+
+#[tokio::test]
+async fn an_address_gets_a_probe_every_2_seconds_while_it_fails() {
+    // The interval, and how long the next one takes while the address fails.
+    for (interval, next) in [(20, 2), (2, 2), (1, 1)] {
+        let mut origin = RawOrigin::start().await;
+        let keys = format!("{PROBE}probe_interval = \"{interval}s\"");
+        let _forebay = start(&route(&[origin.address()], &keys)).await;
+        pause();
+        let mut last = Instant::now();
+        answer(probe(&mut origin).await, BAD).await;
+        for (status, seconds) in [
+            (BAD, interval),
+            (BAD, next),
+            (GOOD, next),
+            (BAD, interval),
+            (GOOD, interval),
+        ] {
+            sleep(Duration::from_millis(seconds * 1000 - 100)).await;
+            origin.got_nothing();
+            let exchange = probe(&mut origin).await;
+            assert!(last.elapsed() < Duration::from_millis(seconds * 1000 + 100));
+            last = Instant::now();
+            answer(exchange, status).await;
+        }
+        resume();
+    }
 }
 
 #[tokio::test]

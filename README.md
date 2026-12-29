@@ -182,7 +182,8 @@ A server may take connections and no longer answer them well. With a `probe`
 forebay sends a GET for that path to every address of the route, every 10
 seconds or as often as `probe_interval` says. After two in a row without a
 status from 200 to 399 within 5 seconds the route stops asking the address, and
-the first good one puts it back. The log says both. When no address is left, a
+the first good one puts it back. Until then it gets one every 2 seconds, or
+sooner by a shorter `probe_interval`. The log says both. When no address is left, a
 request that needs one gets a 502 or a stale object. The probe has the `host` of
 the route as its `Host`, so a route without one needs
 `upstream_host = "address"`. §7 of the design has the rest.
