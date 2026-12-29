@@ -72,6 +72,10 @@ pub struct Route {
     pub upstream: Vec<Authority>,
     #[serde(default, deserialize_with = "upstream_order")]
     pub upstream_order: UpstreamOrder,
+    /// The addresses that are asked after those of `upstream`, in their order,
+    /// if there are any. None is there twice or in `upstream` too.
+    #[serde(default, deserialize_with = "upstream_backup")]
+    pub upstream_backup: Vec<Authority>,
     #[serde(default, deserialize_with = "upstream_host")]
     pub upstream_host: UpstreamHost,
     /// How long a 200 is fresh that does not say so itself. `None` leaves such
@@ -173,11 +177,21 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 fn routes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Route>, D::Error> {
-    let routes = Vec::deserialize(deserializer)?;
+    let routes: Vec<Route> = Vec::deserialize(deserializer)?;
     if routes.is_empty() {
         return Err(de::Error::custom(
             "`route` is empty: at least one is needed",
         ));
+    }
+    for (at, route) in routes.iter().enumerate() {
+        let mut backups = route.upstream_backup.iter();
+        if let Some(address) = backups.find(|address| route.upstream.contains(address)) {
+            return Err(de::Error::custom(format!(
+                "`upstream_backup` of route {} names \"{address}\", which its \
+                 `upstream` names too: an address may be there once",
+                at + 1
+            )));
+        }
     }
     Ok(routes)
 }
@@ -353,18 +367,34 @@ fn is_in_no_path(c: char) -> bool {
 }
 
 fn upstream<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Authority>, D::Error> {
+    addresses("upstream", deserializer)
+}
+
+fn upstream_backup<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Authority>, D::Error> {
+    addresses("upstream_backup", deserializer)
+}
+
+fn addresses<'de, D: Deserializer<'de>>(
+    key: &str,
+    deserializer: D,
+) -> Result<Vec<Authority>, D::Error> {
     let list = deserializer.deserialize_any(OneOrList("an address or a list of addresses"))?;
     if list.is_empty() {
-        return Err(de::Error::custom(
-            "`upstream` is empty: at least one address is needed",
-        ));
+        return Err(de::Error::custom(format!(
+            "`{key}` is empty: at least one address is needed"
+        )));
     }
     let mut addresses = Vec::new();
     for text in list {
-        let address = upstream_address(&text)?;
+        let address = parse_address(&text).ok_or_else(|| {
+            de::Error::custom(format!(
+                "`{key}` is {text:?}: it must be a name or an address with a \
+                 port, as in \"192.0.2.10:8080\""
+            ))
+        })?;
         if addresses.contains(&address) {
             return Err(de::Error::custom(format!(
-                "`upstream` names {text:?} twice: an address may be there once"
+                "`{key}` names {text:?} twice: an address may be there once"
             )));
         }
         addresses.push(address);
@@ -442,15 +472,6 @@ impl<'de> Visitor<'de> for OneOrList {
     }
 }
 
-fn upstream_address<E: de::Error>(address: &str) -> Result<Authority, E> {
-    parse_address(address).ok_or_else(|| {
-        E::custom(format!(
-            "`upstream` is {address:?}: it must be a name or an address with a \
-             port, as in \"192.0.2.10:8080\""
-        ))
-    })
-}
-
 /// The same address gives the same value, however its port and an IPv6
 /// address are written. An `Authority` has no regard to case.
 fn parse_address(address: &str) -> Option<Authority> {
@@ -495,6 +516,7 @@ token_file = "/etc/forebay/purge-token"
 host = "www.example.com"
 upstream = ["192.0.2.10:8080", "192.0.2.20:8080"]
 upstream_order = "turns"
+upstream_backup = "192.0.2.30:8080"
 
 [[route]]
 host = "files.example.com"
@@ -548,6 +570,7 @@ late_after = "8s"
                             Authority::from_static("192.0.2.20:8080"),
                         ],
                         upstream_order: UpstreamOrder::Turns,
+                        upstream_backup: vec![Authority::from_static("192.0.2.30:8080")],
                         upstream_host: UpstreamHost::Request,
                         lifetime: None,
                         stale_while_revalidate: None,
@@ -563,6 +586,7 @@ late_after = "8s"
                         suffix: None,
                         upstream: vec![Authority::from_static("192.0.2.11:8080")],
                         upstream_order: UpstreamOrder::List,
+                        upstream_backup: Vec::new(),
                         upstream_host: UpstreamHost::Request,
                         lifetime: None,
                         stale_while_revalidate: None,
@@ -578,6 +602,7 @@ late_after = "8s"
                         suffix: Some(vec![".tar.zst".to_owned(), ".tar.zst.sig".to_owned()]),
                         upstream: mirrors(),
                         upstream_order: UpstreamOrder::List,
+                        upstream_backup: Vec::new(),
                         upstream_host: UpstreamHost::Address,
                         lifetime: Some(Duration::from_secs(31_536_000)),
                         stale_while_revalidate: None,
@@ -593,6 +618,7 @@ late_after = "8s"
                         suffix: None,
                         upstream: mirrors(),
                         upstream_order: UpstreamOrder::List,
+                        upstream_backup: Vec::new(),
                         upstream_host: UpstreamHost::Address,
                         lifetime: Some(Duration::ZERO),
                         stale_while_revalidate: None,
@@ -621,6 +647,7 @@ late_after = "8s"
         assert_eq!(config.routes[0].path, None);
         assert_eq!(config.routes[0].suffix, None);
         assert_eq!(config.routes[0].upstream_order, UpstreamOrder::List);
+        assert_eq!(config.routes[0].upstream_backup, [""; 0]);
         assert_eq!(config.routes[0].upstream_host, UpstreamHost::Request);
         assert_eq!(config.routes[0].lifetime, None);
         assert_eq!(config.routes[0].stale_while_revalidate, None);
@@ -895,6 +922,44 @@ late_after = "8s"
             ("8080", "expected an address or a list of addresses"),
         ] {
             let error = with_upstream(upstream).unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected:?} is not in: {error}");
+        }
+    }
+
+    #[test]
+    fn a_backup_is_an_address_or_a_list_of_them_that_the_upstream_has_not() {
+        for (backup, expected) in [
+            (r#""192.0.2.10:8080""#, &["192.0.2.10:8080"][..]),
+            (
+                r#"["b.example.com:80", "a.example.com:80", "192.0.2.11:80"]"#,
+                &["b.example.com:80", "a.example.com:80", "192.0.2.11:80"],
+            ),
+        ] {
+            let config = with_key(&format!("upstream_backup = {backup}")).unwrap();
+            assert_eq!(config.routes[1].upstream_backup, expected, "{backup}");
+        }
+        for (backup, expected) in [
+            (
+                "[]",
+                "`upstream_backup` is empty: at least one address is needed",
+            ),
+            (
+                r#"["origin.example.com:80", "Origin.Example.com:080"]"#,
+                "`upstream_backup` names \"Origin.Example.com:080\" twice",
+            ),
+            (
+                r#""192.0.2.10""#,
+                "`upstream_backup` is \"192.0.2.10\": it must be a name or an address",
+            ),
+            (
+                r#"["192.0.2.10:8080", "192.0.2.11:08080"]"#,
+                "`upstream_backup` of route 2 names \"192.0.2.11:8080\", which its \
+                 `upstream` names too",
+            ),
+            ("8080", "expected an address or a list of addresses"),
+        ] {
+            let error = with_key(&format!("upstream_backup = {backup}"));
+            let error = error.unwrap_err().to_string();
             assert!(error.contains(expected), "{expected:?} is not in: {error}");
         }
     }

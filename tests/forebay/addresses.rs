@@ -70,14 +70,14 @@ async fn store_stale(forebay: &Forebay, first: &mut Origin) {
 
 /// A GET that starts a fetch, and a GET and a HEAD that are passed. None has a
 /// body.
-fn repeatable() -> [Request<Body>; 3] {
+pub fn repeatable() -> [Request<Body>; 3] {
     let mut head = passed("/");
     *head.method_mut() = Method::HEAD;
     [get("/"), passed("/"), head]
 }
 
 /// Requests that are sent on only when a connection does not open.
-fn single() -> [Request<Body>; 3] {
+pub fn single() -> [Request<Body>; 3] {
     let with_method = |method, text: &'static str| {
         let mut request = get("/");
         *request.method_mut() = method;
@@ -99,7 +99,7 @@ pub fn every_kind() -> impl Iterator<Item = Request<Body>> {
 }
 
 /// Checks the status of a response and its body, which a HEAD does not get.
-async fn check(response: Response<Incoming>, method: &Method, status: u16, text: &str) {
+pub async fn check(response: Response<Incoming>, method: &Method, status: u16, text: &str) {
     let text = if method == Method::HEAD { "" } else { text };
     let expected = (StatusCode::from_u16(status).unwrap(), text.to_owned());
     assert_eq!(status_and_text(response).await, expected, "{method}");
@@ -475,7 +475,7 @@ pub async fn is_back(address: SocketAddr) {
 }
 
 /// Checks that `origin` gets a request of each kind, and no other does.
-async fn check_goes_to(forebay: &Forebay, origin: &mut Origin, others: &mut [&mut Origin]) {
+pub async fn check_goes_to(forebay: &Forebay, origin: &mut Origin, others: &mut [&mut Origin]) {
     for request in every_kind() {
         let method = request.method().clone();
         let response = send(forebay, request);
@@ -491,7 +491,7 @@ async fn check_goes_to(forebay: &Forebay, origin: &mut Origin, others: &mut [&mu
 
 /// Checks that a request of each kind gets the 502 of a connection that did
 /// not open, and takes no time.
-async fn check_is_answered_at_once(forebay: &Forebay) {
+pub async fn check_is_answered_at_once(forebay: &Forebay) {
     pause();
     let start = Instant::now();
     for request in every_kind() {

@@ -2266,6 +2266,7 @@ mod tests {
         let addresses = RouteAddresses {
             upstream: &[address],
             order: UpstreamOrder::List,
+            backup: &[],
         };
         let upstream = Upstream::for_each([addresses], &[]).remove(0);
         Destination::new(

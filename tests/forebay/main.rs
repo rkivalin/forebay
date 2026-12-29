@@ -2,6 +2,7 @@
 //! and a client.
 
 mod addresses;
+mod backups;
 mod cache_status;
 mod client;
 mod codings;

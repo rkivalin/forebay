@@ -129,6 +129,7 @@ impl Rules {
         let addresses = routes.iter().map(|route| RouteAddresses {
             upstream: &route.upstream,
             order: route.upstream_order,
+            backup: &route.upstream_backup,
         });
         Self {
             upstreams: Upstream::for_each(addresses, known),

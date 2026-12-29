@@ -45,6 +45,8 @@ pub struct Upstream(Arc<Lists>);
 struct Lists {
     /// There is at least one.
     addresses: Vec<Listed>,
+    /// Those that a request asks after the others. They have no turns.
+    backups: Vec<Listed>,
     /// The position where the last request began. `None` where the addresses
     /// have no turns.
     last_turn: Option<Mutex<usize>>,
@@ -56,6 +58,7 @@ pub struct RouteAddresses<'a> {
     /// There is at least one.
     pub upstream: &'a [Authority],
     pub order: UpstreamOrder,
+    pub backup: &'a [Authority],
 }
 
 /// An address as the list of a route has it.
@@ -82,7 +85,7 @@ impl Upstream {
     ) -> Vec<Self> {
         let mut known: HashMap<_, _> = known
             .iter()
-            .flat_map(|upstream| &upstream.0.addresses)
+            .flat_map(|upstream| upstream.0.addresses.iter().chain(&upstream.0.backups))
             .map(|listed| (listed.address.authority.clone(), listed.address.clone()))
             .collect();
         let mut address = |authority: &Authority| {
@@ -96,14 +99,14 @@ impl Upstream {
         };
         routes
             .into_iter()
-            .map(|RouteAddresses { upstream, order }| {
-                let last_turn = match order {
+            .map(|route| {
+                let last_turn = match route.order {
                     UpstreamOrder::List => None,
-                    UpstreamOrder::Turns => Some(Mutex::new(upstream.len() - 1)),
+                    UpstreamOrder::Turns => Some(Mutex::new(route.upstream.len() - 1)),
                 };
-                let addresses = upstream.iter().map(&mut address).collect();
                 Self(Arc::new(Lists {
-                    addresses,
+                    addresses: route.upstream.iter().map(&mut address).collect(),
+                    backups: route.backup.iter().map(&mut address).collect(),
                     last_turn,
                 }))
             })
@@ -111,13 +114,13 @@ impl Upstream {
     }
 
     /// The addresses that are up, in the order in which one request asks them.
-    /// Each is looked at only when the request comes to it. Where they have
-    /// turns, each call takes one.
+    /// The backups come last. Each is looked at only when the request comes to it.
+    /// Where the addresses have turns, each call takes one.
     pub fn for_request(&self) -> impl Iterator<Item = &Listed> {
-        let addresses = &self.0.addresses;
         let begin = self.take_turn().unwrap_or(0);
-        let (before, from) = addresses.split_at(begin);
-        from.iter().chain(before).filter(|listed| listed.is_up())
+        let (before, from) = self.0.addresses.split_at(begin);
+        let all = from.iter().chain(before).chain(&self.0.backups);
+        all.filter(|listed| listed.is_up())
     }
 
     /// The position where a request begins. `None` where the addresses have no
@@ -126,6 +129,7 @@ impl Upstream {
         let Lists {
             addresses,
             last_turn,
+            ..
         } = &*self.0;
         let mut last = last_turn
             .as_ref()?
@@ -268,19 +272,26 @@ mod tests {
         }
     }
 
-    /// Upstreams with these addresses.
-    fn upstreams<const N: usize>(
-        routes: [(&[&'static str], UpstreamOrder); N],
-        known: &[Upstream],
-    ) -> [Upstream; N] {
-        let routes = routes.map(|(upstream, order)| {
-            let upstream = upstream.iter().map(|&name| Authority::from_static(name));
-            (upstream.collect::<Vec<_>>(), order)
-        });
-        let routes = routes.iter().map(|(upstream, order)| RouteAddresses {
-            upstream,
-            order: *order,
-        });
+    /// The addresses of a route, their order and its backups.
+    type Route = (
+        &'static [&'static str],
+        UpstreamOrder,
+        &'static [&'static str],
+    );
+
+    fn upstreams<const N: usize>(routes: [Route; N], known: &[Upstream]) -> [Upstream; N] {
+        let list = |names: &[&'static str]| -> Vec<_> {
+            let names = names.iter().map(|&name| Authority::from_static(name));
+            names.collect()
+        };
+        let routes = routes.map(|(upstream, order, backup)| (list(upstream), order, list(backup)));
+        let routes = routes
+            .iter()
+            .map(|(upstream, order, backup)| RouteAddresses {
+                upstream,
+                order: *order,
+                backup,
+            });
         let upstreams = Upstream::for_each(routes, known);
         upstreams.try_into().ok().unwrap()
     }
@@ -292,7 +303,10 @@ mod tests {
     }
 
     fn set_down(upstream: &Upstream, host: &str, is_down: bool) {
-        let mut listed = upstream.0.addresses.iter();
+        let Lists {
+            addresses, backups, ..
+        } = &*upstream.0;
+        let mut listed = addresses.iter().chain(backups);
         let listed = listed.find(|listed| listed.host == host).unwrap();
         listed.address.is_down.store(is_down, Ordering::Release);
     }
@@ -301,7 +315,7 @@ mod tests {
 
     #[test]
     fn by_the_list_each_request_begins_at_the_first_address_that_is_up() {
-        let [upstream] = upstreams([(THREE, UpstreamOrder::List)], &[]);
+        let [upstream] = upstreams([(THREE, UpstreamOrder::List, &[])], &[]);
         assert_eq!(next(&upstream), ["a", "b", "c"]);
         assert_eq!(next(&upstream), ["a", "b", "c"]);
         set_down(&upstream, "a", true);
@@ -313,18 +327,18 @@ mod tests {
 
     #[test]
     fn in_turn_each_request_begins_after_the_one_before() {
-        let [upstream] = upstreams([(THREE, UpstreamOrder::Turns)], &[]);
+        let [upstream] = upstreams([(THREE, UpstreamOrder::Turns, &[])], &[]);
         for expected in [["a", "b", "c"], ["b", "c", "a"], ["c", "a", "b"]].repeat(2) {
             assert_eq!(next(&upstream), expected);
         }
-        let [alone] = upstreams([(&["a:80"], UpstreamOrder::Turns)], &[]);
+        let [alone] = upstreams([(&["a:80"], UpstreamOrder::Turns, &[])], &[]);
         assert_eq!(next(&alone), ["a"]);
         assert_eq!(next(&alone), ["a"]);
     }
 
     #[test]
     fn an_address_that_is_down_has_no_turn() {
-        let [upstream] = upstreams([(THREE, UpstreamOrder::Turns)], &[]);
+        let [upstream] = upstreams([(THREE, UpstreamOrder::Turns, &[])], &[]);
         set_down(&upstream, "b", true);
         assert_eq!(next(&upstream), ["a", "c"]);
         assert_eq!(next(&upstream), ["c", "a"]);
@@ -345,9 +359,47 @@ mod tests {
     }
 
     #[test]
+    fn backups_come_after_the_others_and_in_their_order() {
+        let backups = &["y:80", "x:80"];
+        let routes = [
+            (THREE, UpstreamOrder::List, &backups[..]),
+            (THREE, UpstreamOrder::Turns, backups),
+        ];
+        let [by_list, in_turn] = upstreams(routes, &[]);
+        for expected in [["a", "b", "c"], ["b", "c", "a"], ["c", "a", "b"]] {
+            assert_eq!(next(&by_list), ["a", "b", "c", "y", "x"]);
+            assert_eq!(next(&in_turn), [&expected[..], &["y", "x"]].concat());
+        }
+        for host in ["a", "c", "y"] {
+            set_down(&by_list, host, true);
+        }
+        for upstream in [&by_list, &in_turn] {
+            assert_eq!(next(upstream), ["b", "x"]);
+        }
+        set_down(&by_list, "b", true);
+        set_down(&by_list, "y", false);
+        for upstream in [&by_list, &in_turn, &by_list, &in_turn] {
+            assert_eq!(next(upstream), ["y", "x"]);
+        }
+    }
+
+    #[test]
+    fn a_backup_is_the_same_address_wherever_it_is_named() {
+        let routes: [Route; 2] = [
+            (&["a:80"], UpstreamOrder::List, &["b:80"]),
+            (&["b:80"], UpstreamOrder::List, &["a:80"]),
+        ];
+        let known = upstreams(routes, &[]);
+        set_down(&known[0], "b", true);
+        assert_eq!(next(&known[1]), ["a"]);
+        let [upstream] = upstreams([(&["a:80", "b:80"], UpstreamOrder::List, &[])], &known[..1]);
+        assert_eq!(next(&upstream), ["a"]);
+    }
+
+    #[test]
     fn a_request_looks_at_an_address_when_it_comes_to_it() {
         for order in [UpstreamOrder::List, UpstreamOrder::Turns] {
-            let [upstream] = upstreams([(THREE, order)], &[]);
+            let [upstream] = upstreams([(THREE, order, &[])], &[]);
             set_down(&upstream, "c", true);
             let mut asked = upstream.for_request();
             assert_eq!(asked.next().unwrap().host, "a");
@@ -360,7 +412,7 @@ mod tests {
 
     #[test]
     fn the_turns_are_of_a_route_and_begin_anew_with_its_upstream() {
-        let routes = [(THREE, UpstreamOrder::Turns); 2];
+        let routes: [Route; 2] = [(THREE, UpstreamOrder::Turns, &[]); 2];
         let known = upstreams(routes, &[]);
         assert_eq!(next(&known[0]), ["a", "b", "c"]);
         assert_eq!(next(&known[0].clone()), ["b", "c", "a"]);
@@ -374,10 +426,10 @@ mod tests {
 
     #[test]
     fn an_address_that_two_lists_write_otherwise_is_one_with_a_host_for_each() {
-        let lists = [["mirror.example.net:80"], ["Mirror.Example.net:80"]];
-        let routes = lists
-            .each_ref()
-            .map(|list| (&list[..], UpstreamOrder::List));
+        let routes: [Route; 2] = [
+            (&["mirror.example.net:80"], UpstreamOrder::List, &[]),
+            (&["Mirror.Example.net:80"], UpstreamOrder::List, &[]),
+        ];
         let upstreams = upstreams(routes, &[]);
         let [first, second] = [0, 1].map(|at| upstreams[at].for_request().next().unwrap());
         assert!(Arc::ptr_eq(&first.address, &second.address));

@@ -135,6 +135,28 @@ async fn an_address_that_a_pass_asks_gets_its_own_host() {
 }
 
 #[tokio::test]
+async fn a_backup_gets_its_own_host() {
+    let (_socket, refused) = no_upstream();
+    let mut backup = Origin::start().await;
+    let backup_host = own_host(&backup, "localhost");
+    let route = |keys| {
+        format!(
+            r#"route = [{{ upstream = "{refused}", upstream_backup = "{backup_host}"{keys} }}]"#
+        )
+    };
+    let forebay = start(&route(OWN)).await;
+    for host in [&backup_host, "www.example.com"] {
+        for request in [post("some text"), passed("/")] {
+            let response = send(&forebay, request);
+            let exchange = request_with(&mut backup, host).await;
+            exchange.answer(fresh("backup"));
+            check_text(response.await.unwrap(), "backup").await;
+        }
+        forebay.reload(&route(""));
+    }
+}
+
+#[tokio::test]
 async fn otherwise_every_address_gets_the_host_of_the_request() {
     for keys in ["", r#", upstream_host = "request""#] {
         let (mut first, mut second, forebay) = start_two(keys).await;

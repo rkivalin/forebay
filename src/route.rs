@@ -59,6 +59,7 @@ mod tests {
             suffix: None,
             upstream: vec![Authority::from_static(upstream)],
             upstream_order: UpstreamOrder::List,
+            upstream_backup: Vec::new(),
             upstream_host: UpstreamHost::Request,
             lifetime: None,
             stale_while_revalidate: None,
