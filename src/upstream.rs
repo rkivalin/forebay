@@ -236,7 +236,11 @@ async fn put_back(address: Weak<Address>) {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::{self, Display, Formatter};
+    use std::{
+        fmt::{self, Display, Formatter},
+        sync::Barrier,
+        thread,
+    };
 
     use super::*;
 
@@ -334,6 +338,34 @@ mod tests {
         let [alone] = upstreams([(&["a:80"], UpstreamOrder::Turns, &[])], &[]);
         assert_eq!(next(&alone), ["a"]);
         assert_eq!(next(&alone), ["a"]);
+    }
+
+    #[test]
+    fn requests_at_the_same_moment_take_a_turn_each() {
+        const THREADS: usize = 4;
+        const REQUESTS: usize = 30_000;
+        let [upstream] = upstreams([(THREE, UpstreamOrder::Turns, &[])], &[]);
+        let ready = Barrier::new(THREADS);
+        let requests = || {
+            let mut begun = [0; THREE.len()];
+            ready.wait();
+            for _ in 0..REQUESTS {
+                let first = upstream.for_request().next().unwrap();
+                let mut listed = upstream.0.addresses.iter();
+                begun[listed.position(|listed| listed.host == first.host).unwrap()] += 1;
+            }
+            begun
+        };
+        let begun = thread::scope(|scope| {
+            let threads = [(); THREADS].map(|()| scope.spawn(requests));
+            threads.map(|thread| thread.join().unwrap())
+        });
+        let begun = [0, 1, 2].map(|at| begun.iter().map(|begun| begun[at]).sum::<usize>());
+        assert_eq!(
+            begun,
+            [THREADS * REQUESTS / THREE.len(); 3],
+            "the requests that began at each address"
+        );
     }
 
     #[test]
