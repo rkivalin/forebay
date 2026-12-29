@@ -24,8 +24,8 @@ use crate::{
     Clock,
     config::{Route, UpstreamHost},
     fetch::{
-        Answer, Answering, Destination, Fetched, Fetcher, LONGEST, NoResponse, NotStored, Timeouts,
-        UpstreamBody, add_date, ask_for, has_unknown_coding,
+        Answer, Answering, Destination, Fetched, Fetcher, Joined, LONGEST, NoResponse, NotStored,
+        Timeouts, UpstreamBody, add_date, ask_for, has_unknown_coding,
     },
     forms::Queue,
     policy::{
@@ -37,6 +37,7 @@ use crate::{
     route,
     store::{Reader, Store},
     token::Token,
+    unstored::Recalled,
     upstream::{RouteAddresses, Upstreams},
 };
 
@@ -400,9 +401,21 @@ impl Handler {
                 let answer = self.pass_looked_up(request, to, log).await?;
                 return Ok(from_upstream(answer.response, fwd, Some("range")));
             }
-            let Some(waiting) = self.fetcher.join(&id, object, &request, to) else {
-                self.fetcher.purge_is_over(key).await;
-                continue;
+            let joined = if is_absent {
+                self.fetcher.join_or_pass(&id, object, &request, to)
+            } else {
+                let waiting = self.fetcher.join(&id, object, &request, to);
+                waiting.map(Joined::Waits)
+            };
+            let waiting = match joined {
+                Some(Joined::Waits(waiting)) => waiting,
+                Some(Joined::IsPassed(recalled)) => {
+                    return self.pass_remembered(request, to, &recalled, log).await;
+                }
+                None => {
+                    self.fetcher.purge_is_over(key).await;
+                    continue;
+                }
             };
             let has_joined = waiting.has_joined();
             match waiting.fetched(request.headers()).await {
@@ -537,6 +550,25 @@ impl Handler {
     ) -> Result<(Response<Content>, Member), OwnResponse> {
         let answer = self.pass_looked_up(request, to, log).await?;
         Ok(from_upstream(answer.response, NO_FORM, None))
+    }
+
+    /// Passes a request for what is remembered of it, and forgets that where the
+    /// response shows that it does not hold any more.
+    async fn pass_remembered(
+        &self,
+        request: Request<Incoming>,
+        to: &Destination,
+        recalled: &Recalled,
+        log: &mut LogLine,
+    ) -> Result<(Response<Content>, Member), OwnResponse> {
+        log.cache = Some("pass");
+        let answer = self.pass_looked_up(request, to, log).await?;
+        let status = answer.response.status();
+        if policy::ends_the_memory(status, &answer.decision) {
+            self.fetcher.forget(recalled);
+        }
+        let member = passed(PassReason::Remembered, status);
+        Ok((answer.response.map(Content::Upstream), member))
     }
 
     /// Passes a request that was looked up.
@@ -942,6 +974,7 @@ fn passed(reason: PassReason, status: StatusCode) -> Member {
         PassReason::Body => "body",
         PassReason::Connection => "connection",
         PassReason::Precondition => "precondition",
+        PassReason::Remembered => "remembered",
     };
     Member {
         detail: Some(detail),

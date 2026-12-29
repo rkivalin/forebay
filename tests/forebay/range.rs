@@ -375,7 +375,7 @@ async fn a_date_in_an_if_range_holds_only_for_a_client_that_accepts_no_coding() 
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
     let object = [
-        ("cache-control", "max-age=60"),
+        ("cache-control", "max-age=3600"),
         ("content-type", "image/png"),
         ("date", DATE),
         ("etag", "\"a\""),
@@ -412,6 +412,7 @@ async fn a_date_in_an_if_range_holds_only_for_a_client_that_accepts_no_coding() 
             let request = request("/other");
             let missed = exchange(&mut client, &mut origin, request, not_stored()).await;
             assert_eq!(status_and_text(missed).await, expected, "{about}");
+            forebay.forget_unstored();
         }
     }
     origin.got_nothing();
@@ -858,7 +859,6 @@ const NOT_STORED_MEMBER: &str = "forebay; fwd=uri-miss; fwd-status=200; detail=n
 #[tokio::test]
 async fn a_response_that_is_not_stored_gives_the_part_to_the_request_that_started_the_fetch() {
     let mut origin = Origin::start().await;
-    let forebay = start_for(origin.address()).await;
     let logged = log::lines().len();
     let parts = [
         ("bytes=0-3", "bytes 0-3/9", "4", "some"),
@@ -867,6 +867,7 @@ async fn a_response_that_is_not_stored_gives_the_part_to_the_request_that_starte
         ("bytes=0-", "bytes 0-8/9", "9", "some text"),
     ];
     for (range, content_range, length, text) in parts {
+        let forebay = start_for(origin.address()).await;
         // The second waits for the fetch of the first.
         let mut waiting = send_all(&forebay, [ranged(range), ranged("bytes=5-6")]).await;
         let exchange = fetch(&mut origin).await;
@@ -885,20 +886,26 @@ async fn a_response_that_is_not_stored_gives_the_part_to_the_request_that_starte
         assert_eq!(status_and_text(first).await, expected, "{range}");
         let member = "forebay; fwd=uri-miss; fwd-status=206; detail=status";
         check_pass(waiting.remove(0).await.unwrap(), member).await;
+        forebay.shutdown().await;
     }
-    for range in ["bytes=9-", "bytes=100-200"] {
+    let forebay = start_for(origin.address()).await;
+    for (range, date) in [
+        ("bytes=9-", "Tue, 01 Dec 2026 10:00:00 GMT"),
+        ("bytes=100-200", "Tue, 01 Dec 2026 10:01:00 GMT"),
+    ] {
         let answer = response(StatusCode::OK, NOT_STORED, whole("some text"));
         let mut client = Client::connect(forebay.address()).await;
         let response = exchange(&mut client, &mut origin, ranged(range), answer).await;
         let expected = headers(&[
             ("content-range", "bytes */9"),
             ("content-length", "0"),
-            ("date", "Tue, 01 Dec 2026 10:00:00 GMT"),
+            ("date", date),
             ("cache-status", NOT_STORED_MEMBER),
         ]);
         assert_eq!(*response.headers(), expected, "{range}");
         let expected = (StatusCode::RANGE_NOT_SATISFIABLE, String::new());
         assert_eq!(status_and_text(response).await, expected, "{range}");
+        forebay.forget_unstored();
     }
     origin.got_nothing();
     assert!(object_files(forebay.dir.path()).is_empty());
@@ -950,6 +957,7 @@ async fn a_response_that_is_not_stored_goes_as_it_comes_where_no_part_of_it_is_a
         assert!(!response.headers().contains_key("content-range"), "{about}");
         let expected = (status, text.to_owned());
         assert_eq!(status_and_text(response).await, expected, "{about}");
+        forebay.forget_unstored();
     }
 
     // An `If-Range` that holds, and a condition that does not match.
@@ -965,6 +973,7 @@ async fn a_response_that_is_not_stored_goes_as_it_comes_where_no_part_of_it_is_a
         let response = exchange(&mut client, &mut origin, request, answer).await;
         let expected = (StatusCode::PARTIAL_CONTENT, "some".to_owned());
         assert_eq!(status_and_text(response).await, expected, "{more:?}");
+        forebay.forget_unstored();
     }
 
     // The client counts its bytes in another form.
@@ -978,6 +987,7 @@ async fn a_response_that_is_not_stored_goes_as_it_comes_where_no_part_of_it_is_a
         assert_eq!(response.headers()["content-encoding"], "gzip", "{range}");
         let expected = (ok, "some text".to_owned());
         assert_eq!(status_and_text(response).await, expected, "{range}");
+        forebay.forget_unstored();
     }
     origin.got_nothing();
 }
@@ -994,6 +1004,7 @@ async fn forebay_drops_no_more_than_8_mb_of_a_response_before_a_part() {
     check_part_of_large(part, LAST_NEAR, LAST_NEAR + 100_000).await;
 
     // Where an object is stale, one that may be far starts a fetch too.
+    forebay.forget_unstored();
     store(&forebay, &mut origin, fresh("some text")).await;
     forebay.clock.advance(60);
     let answer = response(StatusCode::OK, &no_store, whole("some text"));
@@ -1004,6 +1015,7 @@ async fn forebay_drops_no_more_than_8_mb_of_a_response_before_a_part() {
     assert_eq!(status_and_text(response).await, expected);
 
     for far in [&range(LAST_NEAR + 1, LAST_NEAR + 5), "bytes=-5"] {
+        forebay.forget_unstored();
         store(&forebay, &mut origin, fresh("some text")).await;
         forebay.clock.advance(60);
         let logged = log::lines().len();
@@ -1042,6 +1054,7 @@ async fn the_connection_to_the_origin_is_closed_where_the_rest_of_a_body_is_not_
     assert_eq!(status_and_text(response).await, expected);
     exchange.closed().await;
 
+    forebay.forget_unstored();
     let (response, exchange) = tokio::join!(client.send(ranged("bytes=100-")), async {
         let exchange = origin.request().await;
         exchange.send(head).await;
@@ -1051,6 +1064,7 @@ async fn the_connection_to_the_origin_is_closed_where_the_rest_of_a_body_is_not_
     status_and_text(response).await;
     exchange.closed().await;
 
+    forebay.forget_unstored();
     let (response, ()) = tokio::join!(client.send(ranged("bytes=5-7")), async {
         let exchange = origin.request().await;
         exchange.send(head).await;

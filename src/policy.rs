@@ -142,6 +142,10 @@ const KEEP_FOR_REVALIDATION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// served in place of an error.
 const PAUSE_AFTER_FAILURE: Duration = Duration::from_secs(10);
 
+/// How long a response that was not stored is remembered before a fetch asks
+/// again.
+const REMEMBERED_FOR: Duration = Duration::from_secs(60);
+
 /// How far beyond what a file has a part of its body may begin for a client to
 /// wait for it there: 8 MB.
 const NEAR: u64 = 8_000_000;
@@ -682,6 +686,9 @@ pub enum PassReason {
     /// It is a GET with a `Range` and an `If-Match` or an
     /// `If-Unmodified-Since`. Only the origin knows whether they hold.
     Precondition,
+    /// It was looked up and found no object for itself, and what is remembered
+    /// says that its response is not stored.
+    Remembered,
 }
 
 /// Says whether a request is looked up or passed.
@@ -990,6 +997,56 @@ pub fn decide_fetch(
         },
         ResponseDecision::NotStored(reason) => FetchDecision::NotStored(reason),
     }
+}
+
+/// What the response to a fetch means to what is remembered of the responses that
+/// were not stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryDecision {
+    /// What is remembered of the request that started the fetch is forgotten.
+    Forgotten,
+    /// The response takes the place of that, for the values that
+    /// [`remembered_variant`] gives.
+    Remembered,
+    /// Everything stays as it is.
+    Unchanged,
+}
+
+/// Says what a response with this decision means to what is remembered. One that
+/// may be stored is not remembered, whatever becomes of it, and a failure and a
+/// 304 that does not refresh the object say nothing of the next response.
+pub fn decide_memory(decision: &FetchDecision) -> MemoryDecision {
+    match decision {
+        FetchDecision::Stored { .. } | FetchDecision::Refreshed(_) => MemoryDecision::Forgotten,
+        FetchDecision::NotStored(_) => MemoryDecision::Remembered,
+        FetchDecision::NotRefreshed | FetchDecision::Failed => MemoryDecision::Unchanged,
+    }
+}
+
+/// What a response that is not stored is remembered for: the values of the request
+/// for the names in its `Vary`, or for those of the object that the fetch was
+/// for, which is `object`, where the response gives none.
+///
+/// `vary` is what [`Names::of_vary`] gives for the response, and `request` are
+/// the headers of the request that started the fetch, as the client sent them.
+pub fn remembered_variant(vary: Option<&Names>, object: &Variant, request: &HeaderMap) -> Variant {
+    match vary {
+        Some(names) if !names.is_empty() => Variant::of_request(names, request),
+        _ => object.clone(),
+    }
+}
+
+/// Whether the time is over at `now` for which a response is remembered that was
+/// not stored at `since`, so that a fetch is to show whether the next one is.
+pub fn is_asked_again(since: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(since)
+        .map_or(true, |passed| passed >= REMEMBERED_FOR)
+}
+
+/// Whether the response to a request that was passed for what is remembered shows
+/// that this does not hold any more: it is a 200 that a fetch could have stored.
+pub fn ends_the_memory(status: StatusCode, decision: &FetchDecision) -> bool {
+    status == StatusCode::OK && matches!(decision, FetchDecision::Stored { .. })
 }
 
 /// The conditions that ask an upstream whether an object still stands, for a
@@ -2665,6 +2722,79 @@ mod tests {
                 LARGEST_BODY,
             );
             assert_eq!(decision, expected, "{revalidated:?} {lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_response_that_may_be_stored_ends_what_is_remembered_and_a_failure_changes_nothing() {
+        let stored = FetchDecision::Stored {
+            times: times([0; 5]),
+            coding: Coding::Identity,
+            names: Names::default(),
+        };
+        for (decision, expected) in [
+            (stored, MemoryDecision::Forgotten),
+            (
+                FetchDecision::Refreshed(times([0; 5])),
+                MemoryDecision::Forgotten,
+            ),
+            (
+                FetchDecision::NotStored(NotStoredReason::Private),
+                MemoryDecision::Remembered,
+            ),
+            (
+                FetchDecision::NotStored(NotStoredReason::TooLarge),
+                MemoryDecision::Remembered,
+            ),
+            (FetchDecision::NotRefreshed, MemoryDecision::Unchanged),
+            (FetchDecision::Failed, MemoryDecision::Unchanged),
+        ] {
+            assert_eq!(decide_memory(&decision), expected, "{decision:?}");
+        }
+    }
+
+    #[test]
+    fn a_response_is_remembered_by_its_own_names_or_those_of_the_object() {
+        let request = headers(&["cookie: a", "origin: o"]);
+        let of = |vary| Variant::of_request(&names(vary), &request);
+        let by_origin = of("origin");
+        for (vary, object, expected) in [
+            (Some("cookie"), &by_origin, of("cookie")),
+            (Some("accept-encoding"), &by_origin, by_origin.clone()),
+            (None, &by_origin, by_origin.clone()),
+            (None, &Variant::default(), Variant::default()),
+        ] {
+            let vary = vary.map(names);
+            let got = remembered_variant(vary.as_ref(), object, &request);
+            assert_eq!(got, expected, "{vary:?} {object:?}");
+        }
+    }
+
+    #[test]
+    fn a_response_is_remembered_for_60_seconds() {
+        for (seconds, expected) in [(0, false), (59, false), (60, true), (1000, true)] {
+            assert_eq!(is_asked_again(at(0), at(seconds)), expected, "{seconds}");
+        }
+        assert!(is_asked_again(at(1), at(0)), "the clock was set back");
+    }
+
+    #[test]
+    fn only_a_200_that_could_have_been_stored_shows_that_the_next_may_be() {
+        let stored = || FetchDecision::Stored {
+            times: times([0; 5]),
+            coding: Coding::Identity,
+            names: Names::default(),
+        };
+        let not_stored = FetchDecision::NotStored(NotStoredReason::NoStore);
+        for (status, decision, expected) in [
+            (200, stored(), true),
+            (200, not_stored, false),
+            (404, stored(), false),
+            (301, stored(), false),
+            (503, FetchDecision::Failed, false),
+        ] {
+            let got = ends_the_memory(StatusCode::from_u16(status).unwrap(), &decision);
+            assert_eq!(got, expected, "{status} {decision:?}");
         }
     }
 

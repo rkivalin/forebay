@@ -49,9 +49,10 @@ from them, it says so, and the design holds.
   after a 304, which form of an object a request gets, if any, and with which
   headers, what happens to one that no form answers, which part of a body a
   request asks for and whether a file is near enough to it, what a looked-up
-  request that is passed asks for, and what a response means to a fetch. It has
-  the types of a form and of its content coding, too, and those of a list of
-  names, of a variant and of what says which object is meant.
+  request that is passed asks for, and what a response means to a fetch and to
+  what is remembered of those that were not stored. It has the types of a form
+  and of its content coding, too, and those of a list of names, of a variant and
+  of what says which object is meant.
 - `src/store.rs` has the cache directory: the file that marks it and holds
   its lock, the format of the object files, each of which holds the key of an
   object, the names and values of a variant, the origin's form, with or without
@@ -75,6 +76,10 @@ from them, it says so, and the design holds.
   probe, and what a reload keeps of the addresses and the probes.
 - `src/probe.rs` has the probes: it sends them, says which are good, keeps
   whether an address fails one, and logs when that changes.
+- `src/unstored.rs` keeps in memory what the responses that were not stored were
+  for, by the key and the values of the request and with the time of each. It
+  finds what is remembered of a request, whatever the lists of names are that
+  the key has there, and forgets the oldest of too many.
 - `src/fetch.rs` sends the requests to the upstreams, and has the fetch: one
   that the requests for an object share, next to those for other objects of the
   key. It asks for the codings that the request accepts and revalidates the
@@ -82,10 +87,11 @@ from them, it says so, and the design holds.
   as a variant by its `Vary`, or refreshes the object, and tells all who wait.
   What each of them gets goes by whether it has the values of the object and
   whether a form of the object answers it. It says by which names a request goes
-  that needs a fetch, and whether the fetch for an object has a file to read. It
-  gives `forms` what it stored and an object that has no form for a request. It
-  has the purge too, which removes all that a key has and cuts off the fetches
-  that run for it.
+  that needs a fetch, whether the fetch for an object has a file to read, and
+  whether a request is passed in place of waiting, by what `unstored` remembers.
+  It gives `forms` what it stored and an object that has no form for a request.
+  It has the purge too, which removes all that a key has, forgets what is
+  remembered of it and cuts off the fetches that run for it.
 - `src/forms.rs` makes the forms that the origin did not send: the queue of the
   objects, with those that lack their identity form first, the job that takes
   one at a time, the thread of the lowest priority, which decodes or
@@ -93,12 +99,13 @@ from them, it says so, and the design holds.
   identity form.
 - `src/handler.rs` answers one request: from the object that its values for the
   names of the key give, fresh or stale, from a fetch, with a pass, also where
-  no form of the object answers it, or with a refusal. It looks the key up again
-  when a fetch has stored an object for other values. It sends the form of an
-  object that `policy` decides, the part of a body that the request asks for, or
-  a 304 where its conditions match an object or a response that is not stored,
-  adds `Cache-Status` and logs the request. It has a purge carried out for one
-  who has the token. It holds the routes and the token, which a reload replaces.
+  no form of the object answers it or the response to one like it was not
+  stored, or with a refusal. It looks the key up again when a fetch has stored an
+  object for other values. It sends the form of an object that `policy` decides,
+  the part of a body that the request asks for, or a 304 where its conditions
+  match an object or a response that is not stored, adds `Cache-Status` and logs
+  the request. It has a purge carried out for one who has the token. It holds the
+  routes and the token, which a reload replaces.
 - `tests/forebay/` tests forebay as a whole, in one binary. `origin.rs` is
   the origin that a test scripts, `client.rs` one connection of a client,
   and `main.rs` starts forebay between the two, with a clock that the test
@@ -177,9 +184,9 @@ Conventional commits: `type(scope): summary`, e.g.
 - `type` is one of `feat`, `fix`, `docs`, `refactor`, `perf`, `test`,
   `build`, `ci`, `chore`.
 - `scope` is the module touched: `config`, `server`, `route`, `policy`,
-  `store`, `index`, `upstream`, `probe`, `fetch`, `forms`, `handler`, `token`.
-  Reuse the scopes already in `git log`, and leave the scope out when a change
-  spans several.
+  `store`, `index`, `upstream`, `probe`, `unstored`, `fetch`, `forms`,
+  `handler`, `token`. Reuse the scopes already in `git log`, and leave the scope
+  out when a change spans several.
 - The summary is imperative, starts in lower case, has no final period and
   keeps the whole line within 72 characters. It says what the commit does,
   not how.

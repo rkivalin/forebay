@@ -32,6 +32,7 @@ mod start;
 mod timeouts;
 mod timeouts_of_route;
 mod turns;
+mod unstored;
 mod upstream_host;
 mod variants;
 
@@ -364,6 +365,12 @@ impl Forebay {
         let file = NamedTempFile::new().unwrap();
         fs::write(&file, text).unwrap();
         self.server.reload(file.path())
+    }
+
+    /// Moves the clock on until the time is over for which forebay remembers what
+    /// was not stored, so that the next request starts a fetch.
+    fn forget_unstored(&self) {
+        self.clock.advance(60);
     }
 
     /// Returns when forebay has looked at every request that was sent before.

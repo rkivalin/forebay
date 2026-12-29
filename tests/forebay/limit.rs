@@ -201,6 +201,7 @@ async fn a_response_whose_length_is_above_the_limit_goes_to_one_and_the_others_p
             assert_eq!(status_and_text(response).await.1.len(), length);
         }
         check_objects(&forebay, &mut origin, false).await;
+        forebay.forget_unstored();
         check_next(&forebay, &mut origin).await;
     }
 }

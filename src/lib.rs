@@ -13,6 +13,7 @@ pub mod route;
 pub mod server;
 pub mod store;
 pub mod token;
+mod unstored;
 mod upstream;
 
 /// Gives the time of day. What depends on it asks this and nothing else.

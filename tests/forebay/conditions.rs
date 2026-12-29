@@ -353,6 +353,7 @@ async fn a_response_that_is_not_stored_is_a_304_when_the_conditions_match_and_wh
         (strong, &[("if-unmodified-since", EARLIER)], false),
         (strong, &[], false),
     ] {
+        forebay.forget_unstored();
         let mut lines = not_stored_headers();
         lines.insert("etag", etag.parse().unwrap());
         let answer = response(StatusCode::OK, lines.clone());
@@ -400,6 +401,7 @@ async fn a_response_that_is_not_stored_for_any_reason_is_a_304() {
             "content-encoding",
         ),
     ] {
+        forebay.forget_unstored();
         let mut lines = not_stored_headers();
         lines.insert("cache-control", cache_control.parse().unwrap());
         for (name, value) in headers(more).iter() {
@@ -431,6 +433,7 @@ async fn a_response_that_is_not_stored_and_not_a_200_answers_no_condition() {
             ("if-none-match", "*"),
             ("if-modified-since", MODIFIED),
         ] {
+            forebay.forget_unstored();
             let answer = response(status, not_stored_headers());
             let request = with(get("/"), Method::GET, condition);
             let response = fetched(&mut client, &mut origin, request, answer).await;
@@ -460,6 +463,7 @@ async fn a_response_that_is_not_stored_is_a_304_whatever_part_is_asked_for() {
         "bytes=9000000-",
         "bytes=0-1,3-4",
     ] {
+        forebay.forget_unstored();
         // Without the object a part that is far in would be passed.
         store(&forebay, &mut origin, fresh("old")).await;
         forebay.clock.advance(60);

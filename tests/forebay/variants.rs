@@ -577,6 +577,7 @@ async fn a_response_that_is_not_stored_removes_the_variant_that_was_asked_about_
         for value in [B, C] {
             check_hit(&forebay, &[value], "forebay; hit; ttl=30", value.1).await;
         }
+        forebay.forget_unstored();
         fetch_absent(&forebay, &mut origin, A).await;
     }
 }
@@ -644,6 +645,7 @@ async fn a_variant_that_could_only_be_revalidated_is_not_stored() {
         let not_stored = "forebay; fwd=uri-miss; fwd-status=200; detail=not-reusable";
         fetch(&forebay, &mut origin, &[A], &lines, not_stored, "a").await;
         assert_eq!(count(&forebay), 0);
+        forebay.forget_unstored();
     }
     fetch(&forebay, &mut origin, &[A], &lines, FIRST, "a").await;
     let waiting = wait(&forebay, &[B]).await;

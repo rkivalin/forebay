@@ -112,6 +112,7 @@ async fn a_404_and_a_route_without_a_lifetime_store_nothing() {
             assert_eq!(cache_status(&response), member);
             let expected = (status, "one".to_owned());
             assert_eq!(status_and_text(response).await, expected);
+            forebay.forget_unstored();
         }
         assert!(object_files(forebay.dir.path()).is_empty(), "{status}");
     }

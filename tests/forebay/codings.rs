@@ -146,6 +146,7 @@ async fn a_fetch_asks_for_the_codings_that_its_client_accepts() {
         });
         status_and_text(response).await;
         forebay.no_fetch_runs().await;
+        forebay.forget_unstored();
     }
 }
 
@@ -395,6 +396,7 @@ async fn a_response_says_the_same_of_itself_to_the_fetch_and_to_a_pass() {
             // It is passed with its codings and gets the whole.
             request(Method::HEAD, &[GZIP, range]),
         ];
+        forebay.forget_unstored();
         // An object that is stale has the HEAD wait too.
         crate::store(&forebay, &mut origin, fresh("stale")).await;
         forebay.clock.advance(60);

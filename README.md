@@ -5,7 +5,7 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype and **not ready for use**. It has the thirteen milestones of
+It is a prototype and **not ready for use**. It has the fourteen milestones of
 [doc/design.md](doc/design.md):
 
 - It stores the response to a GET where the headers of the origin allow it
@@ -91,6 +91,11 @@ It is a prototype and **not ready for use**. It has the thirteen milestones of
 - With `upstream_host = "address"` each address of an upstream gets its own
   host as `Host`, with the port unless that is 80, and not that of the
   request. It is for servers of others, each known by a name of its own.
+- When a response is not stored, the requests like it that find no object are
+  passed at once for 60 seconds, without waiting for one another: those for the
+  same URL with the same values of the headers that its `Vary` names. After that
+  one request finds out whether the response is stored now. There is no setting
+  for this.
 - A `PURGE` with a token removes an object ([below](#purge)).
 - A `Cache-Status` header (RFC 9211) in each response of an origin and a
   field in the log say what the cache did.

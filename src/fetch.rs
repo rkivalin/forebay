@@ -35,9 +35,11 @@ use crate::{
     forms::Queue,
     policy::{
         self, Asked, AskedCodings, CONDITIONS, CONNECTION_HEADERS, Coding, FetchDecision, Key,
-        Names, NotStoredReason, ObjectId, ObjectState, Revalidated, RouteTimes, Times, Variant,
+        MemoryDecision, Names, NotStoredReason, ObjectId, ObjectState, Revalidated, RouteTimes,
+        Times, Variant,
     },
     store::{CopyError, Head, Reader, Source, Store, Writer},
+    unstored::{Recalled, Unstored},
     upstream::{CONNECT_TIMEOUT, Listed, Upstream},
 };
 
@@ -146,6 +148,8 @@ pub struct Answer {
     pub response: Response<UpstreamBody>,
     /// What it means to a fetch.
     pub decision: FetchDecision,
+    /// What [`Names::of_vary`] gives for the headers that came.
+    vary: Option<Names>,
     /// The address that gave it.
     pub from: Authority,
 }
@@ -226,6 +230,15 @@ pub enum Fetched {
     Nothing,
 }
 
+/// What becomes of a request that finds no object for itself.
+pub enum Joined {
+    /// It waits for this one.
+    Waits(Waiting),
+    /// It is to be passed: this is remembered of it. Where its response
+    /// [says so](policy::ends_the_memory), it is to be [forgotten](Fetcher::forget).
+    IsPassed(Recalled),
+}
+
 /// A response that says that the upstream failed.
 #[derive(Clone)]
 pub struct Failure {
@@ -279,7 +292,7 @@ impl Fetcher {
             Occupant::Fetches(fetches) => fetches.len(),
             Occupant::Purge(_) => 0,
         };
-        self.running.lock().0.values().map(of_a_key).sum()
+        self.running.lock().of_keys.values().map(of_a_key).sum()
     }
 
     /// Whether a fetch runs for an object and has told of a file to read: the one
@@ -290,12 +303,7 @@ impl Fetcher {
     pub fn has_file(&self, id: &ObjectId, request: &HeaderMap) -> bool {
         let running = self.running.lock();
         let fetch = running.fetch_for(id);
-        fetch.is_some_and(|fetch| {
-            let outcome = fetch.outcome.borrow();
-            outcome
-                .as_ref()
-                .is_some_and(|outcome| outcome.has_file(request))
-        })
+        fetch.is_some_and(|fetch| fetch.has_file(request))
     }
 
     /// The list of names that a request goes by where it needs a fetch, be it one
@@ -321,9 +329,51 @@ impl Fetcher {
         of_head.unwrap_or_else(|| self.store.names(key))
     }
 
+    /// [Joins](Self::join) a fetch for a request that finds no object for itself.
+    /// Where the response to a request with its key and its values was not stored,
+    /// it is to be passed, and this gives what is remembered.
+    ///
+    /// It is not passed where the fetch that runs for the object
+    /// [has a file](Self::has_file) for it, as it does not wait then. Once the
+    /// [time is over](policy::is_asked_again), one request starts a fetch, and the
+    /// others are passed until the head of that has come. This gives `None` where
+    /// [`join`](Self::join) does.
+    pub fn join_or_pass<B>(
+        &self,
+        id: &ObjectId,
+        state: Option<ObjectState>,
+        request: &Request<B>,
+        to: &Destination,
+    ) -> Option<Joined> {
+        let running = self.running.lock();
+        let mut again = None;
+        if let Some(recalled) = running.unstored.recall(&id.key, request.headers()) {
+            let is_passed = match running.fetch_for(id) {
+                Some(fetch) => !fetch.has_file(request.headers()),
+                None => {
+                    self.is_as_found(&running, id, state)
+                        && (!policy::is_asked_again(recalled.since, (self.clock)())
+                            || running.asks_again(&id.key, &recalled))
+                }
+            };
+            if is_passed {
+                return Some(Joined::IsPassed(recalled));
+            }
+            again = Some(recalled);
+        }
+        self.join_in(running, id, state, request, to, again)
+            .map(Joined::Waits)
+    }
+
+    /// Forgets what a request was passed for.
+    pub fn forget(&self, recalled: &Recalled) {
+        self.running.lock().unstored.forget(recalled);
+    }
+
     /// Joins the fetch that runs for an object, or starts one, which goes on
     /// when nobody waits for it, also when what this gives is dropped at
-    /// once. Those that run for other objects of the key do not matter.
+    /// once. Those that run for other objects of the key do not matter, and
+    /// neither does what is remembered of the request.
     ///
     /// `state` is the one that the store gave for the object. When no fetch runs
     /// for it and the store has another state by now, or the request would go by
@@ -340,8 +390,21 @@ impl Fetcher {
         request: &Request<B>,
         to: &Destination,
     ) -> Option<Waiting> {
-        let mut running = self.running.lock();
-        if let Some(Occupant::Purge(_)) = running.0.get(&id.key) {
+        self.join_in(self.running.lock(), id, state, request, to, None)
+    }
+
+    /// The same for what runs at a moment that the one who calls this holds.
+    /// `again` is what a fetch that starts asks again about.
+    fn join_in<B>(
+        &self,
+        mut running: MutexGuard<'_, Occupants>,
+        id: &ObjectId,
+        state: Option<ObjectState>,
+        request: &Request<B>,
+        to: &Destination,
+        again: Option<Recalled>,
+    ) -> Option<Waiting> {
+        if let Some(Occupant::Purge(_)) = running.of_keys.get(&id.key) {
             return None;
         }
         if let Some(Fetch { outcome, link, .. }) = running.fetch_for(id) {
@@ -356,8 +419,7 @@ impl Fetcher {
             });
         }
         self.mark_used(id, to);
-        if self.names_in(&running, &id.key) != *id.variant.names() || self.store.state(id) != state
-        {
+        if !self.is_as_found(&running, id, state) {
             return None;
         }
         let (outcome, receiver) = watch::channel(None);
@@ -369,6 +431,7 @@ impl Fetcher {
             Fetch {
                 variant: id.variant.clone(),
                 has_head: false,
+                again,
                 outcome: receiver.clone(),
                 link: link.clone(),
             },
@@ -392,6 +455,12 @@ impl Fetcher {
         })
     }
 
+    /// Whether a request still goes by the names that an object has been looked up
+    /// by, and the store still has this state for it.
+    fn is_as_found(&self, running: &Occupants, id: &ObjectId, state: Option<ObjectState>) -> bool {
+        self.names_in(running, &id.key) == *id.variant.names() && self.store.state(id) == state
+    }
+
     fn mark_used(&self, id: &ObjectId, to: &Destination) {
         let now = (self.clock)();
         self.store.mark_used(id, now, to.eviction_order);
@@ -400,7 +469,7 @@ impl Fetcher {
     /// Returns when the purge that runs for `key` is over, or at once when
     /// none does.
     pub async fn purge_is_over(&self, key: &Key) {
-        let over = match self.running.lock().0.get(key) {
+        let over = match self.running.lock().of_keys.get(key) {
             Some(Occupant::Purge(over)) => over.clone(),
             _ => return,
         };
@@ -411,7 +480,7 @@ impl Fetcher {
     /// the key off from it. When this returns, the store has no object for the
     /// key, except those of fetches that started once all were removed. Such a
     /// fetch may start, and end, before this returns. Dropped before that, this
-    /// still goes on to its end.
+    /// still goes on to its end. What is remembered of the key is forgotten.
     ///
     /// After an error, which is logged, an object of the key is still there.
     pub async fn purge(&self, key: &Key) -> io::Result<()> {
@@ -481,11 +550,13 @@ impl Fetcher {
                 return waiters.tell(stale.unwrap_or(Outcome::NoResponse(why)));
             }
         };
+        self.note(&place, &answer, client.headers());
         let mut detail = answer.detail();
         let Answer {
             response,
             decision,
             from,
+            ..
         } = answer;
         if let FetchDecision::Stored {
             times,
@@ -544,6 +615,29 @@ impl Fetcher {
             from,
         };
         waiters.give(response, Outcome::NotStored);
+    }
+
+    /// Notes what the response to a fetch means to what is remembered, unless the
+    /// fetch is cut off. `request` are the headers of the one that started it, as
+    /// the client sent them.
+    fn note(&self, place: &Place, answer: &Answer, request: &HeaderMap) {
+        let decision = policy::decide_memory(&answer.decision);
+        if decision == MemoryDecision::Unchanged {
+            return;
+        }
+        let ObjectId { key, variant } = &place.id;
+        let mut running = self.running.lock();
+        if place.link.is_cut() {
+            return;
+        }
+        let unstored = &mut running.unstored;
+        if let Some(recalled) = unstored.recall(key, request) {
+            unstored.forget(&recalled);
+        }
+        if decision == MemoryDecision::Remembered {
+            let variant = policy::remembered_variant(answer.vary.as_ref(), variant, request);
+            unstored.remember(key, &variant, (self.clock)());
+        }
     }
 
     /// Notes that a fetch has just failed. Gives what those who wait learn
@@ -929,6 +1023,7 @@ impl Fetcher {
             to.times,
             self.largest_body,
         );
+        let vary = Names::of_vary(headers);
         *response.version_mut() = Version::HTTP_11;
         remove_connection_headers(response.headers_mut());
         add_date(response.headers_mut(), arrived);
@@ -940,6 +1035,7 @@ impl Fetcher {
         Ok(Answer {
             response,
             decision,
+            vary,
             from: address.authority().clone(),
         })
     }
@@ -963,17 +1059,35 @@ struct Fetch {
     variant: Variant,
     /// Whether it has such a head.
     has_head: bool,
+    /// What was remembered of the request that started it. `None` where that was
+    /// nothing, and where the request had an object.
+    again: Option<Recalled>,
     outcome: watch::Receiver<Option<Outcome>>,
     link: Arc<Link>,
 }
 
+impl Fetch {
+    /// Whether it has told of a file to read, as [`Fetcher::has_file`] says.
+    fn has_file(&self, request: &HeaderMap) -> bool {
+        let outcome = self.outcome.borrow();
+        outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.has_file(request))
+    }
+}
+
 #[derive(Default)]
-struct Occupants(HashMap<Key, Occupant>);
+struct Occupants {
+    of_keys: HashMap<Key, Occupant>,
+    /// It is here so that a request that looks at it, a fetch that has a head and
+    /// a purge each see it together with what runs.
+    unstored: Unstored,
+}
 
 impl Occupants {
     /// The fetches that run for `key`: none while a purge does.
     fn fetches(&self, key: &Key) -> &[Fetch] {
-        match self.0.get(key) {
+        match self.of_keys.get(key) {
             Some(Occupant::Fetches(fetches)) => fetches,
             Some(Occupant::Purge(_)) | None => &[],
         }
@@ -995,19 +1109,28 @@ impl Occupants {
         Some(last.variant.names().clone())
     }
 
+    /// Whether a fetch for `key` waits for its head that asks again about some of
+    /// this.
+    fn asks_again(&self, key: &Key, recalled: &Recalled) -> bool {
+        self.fetches(key).iter().any(|fetch| {
+            let again = fetch.again.as_ref().filter(|_| !fetch.has_head);
+            again.is_some_and(|again| again.shares_one_with(recalled))
+        })
+    }
+
     /// Adds a fetch for an object of `key`, for which no purge runs.
     fn add(&mut self, key: &Key, fetch: Fetch) {
-        match self.0.get_mut(key) {
+        match self.of_keys.get_mut(key) {
             Some(Occupant::Fetches(fetches)) => fetches.push(fetch),
             _ => {
                 let fetches = Occupant::Fetches(vec![fetch]);
-                self.0.insert(key.clone(), fetches);
+                self.of_keys.insert(key.clone(), fetches);
             }
         }
     }
 }
 
-/// What runs for the keys.
+/// What runs for the keys, and what is remembered of them.
 #[derive(Default)]
 struct Running(Mutex<Occupants>);
 
@@ -1016,15 +1139,15 @@ impl Running {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes the place of `key` for a purge, and cuts off every fetch that runs
-    /// for it, whose links this gives too. When another purge has it, this gives
-    /// what tells that that one is over.
+    /// Takes the place of `key` for a purge, forgets what is remembered of it, and
+    /// cuts off every fetch that runs for it, whose links this gives too. When
+    /// another purge has it, this gives what tells that that one is over.
     fn take_for_purge(
         self: &Arc<Self>,
         key: &Key,
     ) -> Result<(PurgePlace, Vec<Arc<Link>>), watch::Receiver<()>> {
         let mut running = self.lock();
-        if let Some(Occupant::Purge(other)) = running.0.get(key) {
+        if let Some(Occupant::Purge(other)) = running.of_keys.get(key) {
             return Err(other.clone());
         }
         let fetches = running.fetches(key).iter();
@@ -1033,7 +1156,10 @@ impl Running {
             link.cut();
         }
         let (is_over, receiver) = watch::channel(());
-        running.0.insert(key.clone(), Occupant::Purge(receiver));
+        running
+            .of_keys
+            .insert(key.clone(), Occupant::Purge(receiver));
+        running.unstored.forget_key(key);
         let place = PurgePlace {
             key: key.clone(),
             running: self.clone(),
@@ -1065,7 +1191,7 @@ impl Place {
     /// told of the object that it was started for.
     fn writes(&self, variant: &Variant, tell: impl FnOnce()) {
         let mut running = self.running.lock();
-        if let Some(Occupant::Fetches(fetches)) = running.0.get_mut(&self.id.key)
+        if let Some(Occupant::Fetches(fetches)) = running.of_keys.get_mut(&self.id.key)
             && let Some(at) = fetches.iter().position(|fetch| self.is_of(fetch))
         {
             let fetch = fetches.remove(at);
@@ -1087,10 +1213,10 @@ impl Drop for Place {
     fn drop(&mut self) {
         let mut running = self.running.lock();
         // Once it is cut, it is not among them.
-        if let Some(Occupant::Fetches(fetches)) = running.0.get_mut(&self.id.key) {
+        if let Some(Occupant::Fetches(fetches)) = running.of_keys.get_mut(&self.id.key) {
             fetches.retain(|fetch| !self.is_of(fetch));
             if fetches.is_empty() {
-                running.0.remove(&self.id.key);
+                running.of_keys.remove(&self.id.key);
             }
         }
     }
@@ -1106,7 +1232,7 @@ struct PurgePlace {
 
 impl Drop for PurgePlace {
     fn drop(&mut self) {
-        self.running.lock().0.remove(&self.key);
+        self.running.lock().of_keys.remove(&self.key);
     }
 }
 
@@ -1889,6 +2015,7 @@ mod tests {
         let fetch = Fetch {
             variant: id.variant.clone(),
             has_head: false,
+            again: None,
             outcome,
             link: Arc::default(),
         };
@@ -2296,6 +2423,7 @@ mod tests {
         let fetch = Fetch {
             variant: id.variant.clone(),
             has_head: false,
+            again: None,
             outcome: watch::channel(None).1,
             link: link.clone(),
         };
@@ -2410,6 +2538,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn who_is_to_be_passed_looks_the_key_up_again_where_the_store_has_changed() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = open(&dir, now);
+        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
+        let id = id("/");
+        let unstored = |id: &ObjectId| {
+            let mut running = fetcher.running.lock();
+            running.unstored.remember(&id.key, &id.variant, now);
+        };
+        unstored(&id);
+        let to = to_with(0);
+        let join = |state| fetcher.join_or_pass(&id, state, &Request::new(()), &to);
+        assert!(matches!(join(None), Some(Joined::IsPassed(_))));
+        let times = over_at(now);
+        put(&store, &id, times, "new").await;
+        assert!(join(None).is_none(), "the object is there by now");
+        let state = store.state(&id);
+        assert!(matches!(join(state), Some(Joined::IsPassed(_))));
+        put(&store, &variant("a"), times, "new").await;
+        assert!(join(None).is_none(), "the key has names by now");
+        assert_eq!(fetcher.running(), 0);
+    }
+
+    #[tokio::test]
+    async fn who_asks_again_has_others_passed_only_until_its_head_has_come() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = open(&dir, now);
+        let fetcher = Fetcher::new(store, Arc::new(move || now), Queue::default());
+        let (id, a, b) = (id("/"), variant("a"), variant("b"));
+        let place = running_with(&fetcher, &id, Arc::default(), 0);
+        {
+            let mut running = fetcher.running.lock();
+            let since = now - Duration::from_secs(60);
+            running.unstored.remember(&id.key, &id.variant, since);
+            let again = running.unstored.recall(&id.key, &HeaderMap::new());
+            let Some(Occupant::Fetches(fetches)) = running.of_keys.get_mut(&id.key) else {
+                panic!("a fetch runs");
+            };
+            fetches[0].again = again;
+        }
+        let to = to_with(0);
+        let join = |id| fetcher.join_or_pass(id, None, &Request::new(()), &to);
+        assert!(matches!(join(&id), Some(Joined::IsPassed(_))));
+        place.writes(&a.variant, || {});
+        assert!(matches!(join(&b), Some(Joined::Waits(_))));
+        assert_eq!(fetcher.running(), 2);
+    }
+
+    #[tokio::test]
     async fn a_fetch_that_ends_takes_its_own_place_away_and_no_other() {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
@@ -2431,7 +2610,7 @@ mod tests {
         assert!(!joins(&a) && joins(&b));
         drop(of_b);
         assert_eq!(fetcher.running(), 0);
-        assert!(fetcher.running.lock().0.is_empty());
+        assert!(fetcher.running.lock().of_keys.is_empty());
     }
 
     #[test]

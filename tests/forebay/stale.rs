@@ -136,8 +136,13 @@ async fn a_fetch_in_the_background_or_a_late_one_acts_on_the_object_like_any_oth
                 check_old(&forebay, stale).await;
                 origin.request().await
             };
+            let is_a_200 = answer.status() == StatusCode::OK;
             exchange.answer(answer);
             forebay.no_fetch_runs().await;
+            // The 304 is not remembered.
+            if member.contains("miss") && is_a_200 {
+                forebay.forget_unstored();
+            }
             let mut waiting = send_all(&forebay, [get("/")]).await;
             if member.contains("miss") {
                 origin.request().await.answer(new_object());

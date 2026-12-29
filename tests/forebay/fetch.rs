@@ -614,9 +614,9 @@ async fn a_request_that_waited_and_that_the_origin_drops_is_sent_once_more() {
 
 #[tokio::test]
 async fn a_pass_without_a_body_that_the_origin_drops_twice_is_a_502() {
-    let mut origin = Origin::start().await;
-    let forebay = start_for(origin.address()).await;
     for kept in [0, 1] {
+        let mut origin = Origin::start().await;
+        let forebay = start_for(origin.address()).await;
         for (request, _) in passes_without_a_body() {
             keep_connections(&forebay, &mut origin, kept).await;
             let method = request.method().clone();

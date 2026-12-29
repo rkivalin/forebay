@@ -90,7 +90,9 @@ async fn a_fetch_and_a_hit_say_what_happened() {
         let member = format!("forebay; fwd={fwd}; fwd-status=200{after}");
         assert_eq!(members(&response), ["Other; hit; ttl=5", &member]);
         status_and_text(response).await;
-        if after == "; stored" {
+        if after != "; stored" {
+            forebay.forget_unstored();
+        } else {
             let response = forebay.get_after_fetch("/").await;
             let members = members(&response);
             assert_eq!(members, ["Other; hit; ttl=5", "forebay; hit; ttl=60"]);
