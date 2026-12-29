@@ -2,7 +2,6 @@
 //! there answers well.
 
 use std::{
-    future::pending,
     io, mem,
     net::SocketAddr,
     sync::{
@@ -115,7 +114,7 @@ impl Probe {
         let probe = self.clone();
         Probing {
             probe: self,
-            task: tokio::spawn(async move { probe.go_on().await }),
+            _task: AbortOnDrop(tokio::spawn(async move { probe.go_on().await })),
         }
     }
 
@@ -226,15 +225,11 @@ impl Probe {
     /// Asks for the path on this connection, and gives the status of the response.
     async fn status(&self, stream: TcpStream) -> hyper::Result<StatusCode> {
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
-        let connection = async {
-            let _ = connection.await;
-            // What became of the response is told where that is waited for.
-            pending().await
-        };
-        tokio::select! {
-            response = sender.send_request(self.request()) => Ok(response?.status()),
-            never = connection => never,
-        }
+        // A task of its own, so that a server that sends without end does not hold
+        // up the deadline.
+        let _connection = AbortOnDrop(tokio::spawn(connection));
+        let response = sender.send_request(self.request()).await?;
+        Ok(response.status())
     }
 
     fn request(&self) -> Request<Empty<Bytes>> {
@@ -282,7 +277,7 @@ enum Sent {
 /// Has a probe sent until it is dropped.
 pub struct Probing {
     probe: Arc<Probe>,
-    task: JoinHandle<()>,
+    _task: AbortOnDrop<()>,
 }
 
 impl Probing {
@@ -291,9 +286,12 @@ impl Probing {
     }
 }
 
-impl Drop for Probing {
+/// A task that ends when this is dropped.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
-        self.task.abort();
+        self.0.abort();
     }
 }
 
