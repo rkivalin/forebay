@@ -84,6 +84,7 @@ probe     the probes: when one is sent, and which addresses fail them
 unstored  which requests had a response that was not stored, in memory (§7)
 fetch     requests to the upstream, shared by the requests for an object
 forms     the forms that the origin did not send: the queue and the job (§8)
+websocket the bytes between a client and an upstream that speak WebSocket (§7)
 handler   one request, from the route to the response
 ```
 
@@ -268,9 +269,10 @@ late_after = "8s"
 3. A `PURGE` is handled by §9.
 4. The request is passed when its method is not GET or HEAD, when it has
    an `Authorization` header, when it has a body, when its `Connection`
-   names a header of the request itself, or when it is a GET with a
-   `Range` and an `If-Match` or an `If-Unmodified-Since` (both below). A
-   pass streams both bodies and stores nothing.
+   names a header of the request itself, when it is a GET with a
+   `Range` and an `If-Match` or an `If-Unmodified-Since`, or when it asks
+   for a WebSocket (all three below). A pass streams both bodies and stores
+   nothing.
 5. The key is the host in lower case, with its port if it has one, the
    path and the query, as they came. A HEAD has the key of the GET.
 6. The index is asked for the object of the request (§2), and its times
@@ -424,10 +426,17 @@ and forebay answers no 412 of its own.
 In both directions forebay removes the headers of the connection:
 `Connection` and what it names, `Keep-Alive`, `TE`, `Trailer`,
 `Transfer-Encoding`, `Upgrade`, `Proxy-Connection`, `Proxy-Authenticate`
-and `Proxy-Authorization`. So it carries no WebSocket. A `Host` stays,
-whatever `Connection` names: the one that step 1 says. Every other header
-of the front proxy goes to the upstream as it came, `X-Forwarded-For`
-among them.
+and `Proxy-Authorization`. A `Host` stays, whatever `Connection` names: the
+one that step 1 says. Every other header of the front proxy goes to the
+upstream as it came, `X-Forwarded-For` among them.
+
+A request **asks for a WebSocket** when it is a GET over HTTP/1.1 without a
+body, its `Connection` names `upgrade` and its `Upgrade` is `websocket` and
+nothing else, both without regard to case. It is always passed, also where
+an object is there for its URL, and it reaches the upstream with
+`Connection: upgrade` and `Upgrade: websocket`. The 101 that answers it
+reaches the client with these two as well (§7). Any other `Upgrade` is
+removed as above, and the request is then what it would be without it.
 
 A request whose `Connection` names a header that it has, other than
 `Host` and those of the list above, loses that header on its way. The
@@ -825,6 +834,36 @@ connection is open, and a client that waits for a `100 Continue` gets none
 before. After a response, whatever its status, and after a connection that
 broke, such a pass goes nowhere else: the server may have acted on it.
 
+A request that asks for a WebSocket (§5) goes to the upstream as any GET
+that is passed, by the rules above and with the `head_timeout` of its route,
+but on a connection of its own, which is not used again. A 101 with
+`Upgrade: websocket` is the upstream's word that it speaks WebSocket from
+there on. The client gets it with the headers of the upstream, and then
+forebay copies the bytes of each side to the other and reads none of them:
+what a side sent right behind its request or its 101 is the first of them.
+Every other response is that of a pass. A 101 to another protocol, or one to
+a request that did not ask for a WebSocket, is a 502.
+
+When one side has ended what it sends, forebay hands on what is left of that
+and ends its own sending to the other, which so sees the end behind the last
+byte. A side may read on after its end, so forebay goes on handing it what
+the other still sends, until that ends too, for 10 seconds at most from when
+it handed the end on, and then closes both. An end is behind the bytes that
+were sent before it: where the other side takes nothing, forebay does not
+see it. When a side fails, forebay closes both at once, whatever the other
+does, also where it takes nothing.
+
+There is no bound on how many such connections there are, and none on how
+long one stands still while neither side has ended: `body_timeout` does not
+hold for it.
+
+A side may be gone without a word, and forebay sets TCP keepalive on both
+sockets to find that out. After 60 seconds without a byte from it the system
+asks the side whether it is there, every 15 seconds, and the connection has
+failed when 4 of these got no answer: 2 minutes after the last sign of life.
+The system does not ask while bytes are on their way to that side. It sends
+those again until it gives up, which takes Linux about a quarter of an hour.
+
 With `upstream_order = "turns"` (§4) a request to the upstream begins at the
 address after the one where the last request of the route began, of those of
 the list that are up, and goes on from there around the list. The first one
@@ -1173,7 +1212,9 @@ forebay logs one line for each request on standard error: the method,
 the host and the path, the status, what the cache did, the coding of the
 form that was sent where it has one, the bytes and the time it took, and
 the address that gave the response where the request waited for the
-upstream. It logs a line when an address goes down and one when it is back.
+upstream. A request that asked for a WebSocket has its line when the 101 is
+sent, and the end of the connection has none. forebay logs a line when an
+address goes down and one when it is back.
 It does so too when an address fails a probe, with the `Host` and the path
 of the probe, without its query, and with the status that came or the reason
 why none did, and when the address is back by a good one. After an address
@@ -1183,13 +1224,16 @@ failed the probe before. When forebay cannot send a probe it logs why, and
 nothing more of that until it has sent one.
 
 On SIGTERM forebay stops listening, lets the requests in progress finish
-and leaves. The job that makes a form is abandoned at once and does not
-delay the stop, and the next start finds again what was queued (§8). Only
-where the job has written the whole file does a stop wait for its sync, as
-it does for a fetch that ends: the file has its name before another forebay
-takes the directory. A fetch that is cut leaves a file under `tmp/` for the
-next start to remove, and the job one or two. A stop does not wait for a
-probe.
+and leaves. A connection that carries a WebSocket (§7) is no request in
+progress: one open page must not hold a restart. forebay closes it at once,
+and one that begins during the stop right after its 101.
+
+The job that makes a form is abandoned at once and does not delay the stop,
+and the next start finds again what was queued (§8). Only where the job has
+written the whole file does a stop wait for its sync, as it does for a fetch
+that ends: the file has its name before another forebay takes the directory.
+A fetch that is cut leaves a file under `tmp/` for the next start to remove,
+and the job one or two. A stop does not wait for a probe.
 
 A forebay that listens on an address of its own takes no connection from
 then until the next one has read the directory (§8). That is as long as
@@ -1207,7 +1251,8 @@ On SIGHUP forebay reads its configuration and the token of a purge again.
 The routes and the token of the new file hold for every request that comes
 from then on. A request in progress and a fetch that runs end by the route
 that they began with, and a request that joins such a fetch gets its
-response. An address that the new file names too keeps what is known of
+response. A connection that carries a WebSocket goes on, whatever the new
+file says. An address that the new file names too keeps what is known of
 it: that it is down, the tries to reach it and the connections that are
 kept (§7). One that it names no more is forgotten when the requests of
 before have ended, and a new one counts as up. A probe goes on with what it
@@ -1287,6 +1332,8 @@ the next start refuses it.
 14. **What is not stored, remembered.** The requests whose last response was
     not stored are passed at once, without waiting for one another, until it
     is asked again whether that still holds.
+15. **WebSocket.** The request that asks for one, the 101, and the bytes in
+    both directions after it.
 
 After the third the prototype is tried in front of a real origin and
 measured against an established cache. The fourth is what that trial asks
@@ -1308,7 +1355,9 @@ requests, and one of which may restart while a user sends a form. The
 thirteenth is for an application whose server takes connections and no
 longer answers them well. The fourteenth is for an application whose
 responses to one URL are each for one reader: without it, each of them waits
-for the response to another first.
+for the response to another first. The fifteenth is for an application that
+pushes to its clients over a WebSocket, which otherwise could not stand
+behind forebay.
 
 ## 13. Later
 
@@ -1359,8 +1408,7 @@ Each says where it would meet the code that the prototype has.
 - **HTTP**: more statuses; several ranges in one request; a `Range` with an
   `If-Match` or an `If-Unmodified-Since` answered from an object that has
   that very validator; an object made stale by a POST to its URL;
-  `CDN-Cache-Control`; WebSocket; HTTP/2 from the front proxy; the PROXY
-  protocol.
+  `CDN-Cache-Control`; HTTP/2 from the front proxy; the PROXY protocol.
 - **Operation**: metrics; a `size` of the cache that changes without a
   restart.
 - **The rules of the front proxy.** The front proxy keeps TLS, HTTP/2 and
@@ -1372,9 +1420,9 @@ Each says where it would meet the code that the prototype has.
   turn the cache off, and every request of it is then a pass. These are
   more kinds of route and more decisions at the request, and `fetch` and
   the store do not change. It asks for other ideas of this list first:
-  WebSocket, a start that listens at once and metrics by route. Every site
-  then waits on forebay, where a cache alone can be gone around when it
-  fails, so a host moves when what it needs is there, one at a time.
+  a start that listens at once and metrics by route. Every site then waits
+  on forebay, where a cache alone can be gone around when it fails, so a
+  host moves when what it needs is there, one at a time.
 - **In place of the front proxy.** A listener with TLS, certificates read
   from files and read again on a signal, and HTTP/2. Limits on what a slow
   or hostile client may hold. TCP passed through for what is not HTTP.
