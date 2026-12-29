@@ -5,7 +5,7 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype and **not ready for use**. It has the fifteen milestones of
+It is a prototype and **not ready for use**. It has the sixteen milestones of
 [doc/design.md](doc/design.md):
 
 - It stores the response to a GET where the headers of the origin allow it
@@ -104,6 +104,8 @@ It is a prototype and **not ready for use**. It has the fifteen milestones of
 - A `PURGE` with a token removes an object ([below](#purge)).
 - A `Cache-Status` header (RFC 9211) in each response of an origin and a
   field in the log say what the cache did.
+- It tells Prometheus what it does, on a listener of its own
+  ([below](#metrics)).
 
 ## Try it
 
@@ -122,6 +124,9 @@ listen = "127.0.0.1:6081"
 [cache]
 dir = "/var/cache/forebay"
 size = "5GB"
+
+[metrics]
+listen = "127.0.0.1:6082"
 
 [[route]]
 host = "www.example.com"
@@ -238,8 +243,8 @@ systemctl reload forebay
 The routes and `[purge]` of the new file hold for every request from then on.
 What is in progress ends by the old ones, and a request that joins a fetch
 from before gets its response. An object keeps its `eviction_order` until the
-next request for it or the next start. Another `listen` or `[cache]` needs a
-restart: forebay refuses a file that has one, and all of it.
+next request for it or the next start. Another `listen`, `[cache]` or
+`[metrics]` needs a restart: forebay refuses a file that has one, and all of it.
 
 Before the signal the unit checks the file:
 
@@ -249,7 +254,7 @@ forebay --check --config /etc/forebay/forebay.toml
 
 So the reload fails, and nothing changes, when the file has an error or the
 token cannot be read. The check does not know with what forebay was started:
-that a file has another `listen` or `[cache]`, only the log says.
+that a file has another `listen`, `[cache]` or `[metrics]`, only the log says.
 
 ### Restart without refusing a connection
 
@@ -278,6 +283,23 @@ systemctl stop forebay.socket forebay
 
 When forebay fails to start several times in a row, systemd gives up on both
 units, and both have to be started again.
+
+## Metrics
+
+With `[metrics]` forebay has a second listener, which gives Prometheus the
+metrics:
+
+```sh
+curl http://127.0.0.1:6082/metrics
+```
+
+They count the requests of each route by what the cache did, those to each
+address of an upstream, and what is in the store and in work. §10 of the design
+lists them all.
+
+They name the hosts of the routes and the addresses of the upstreams, and the
+listener asks for no token and has no TLS. So give it the loopback address or
+that of a private network, and not one that the front proxy passes on.
 
 ## Purge
 
