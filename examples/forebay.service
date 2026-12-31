@@ -16,6 +16,9 @@ Restart=on-failure
 # A request that never ends would otherwise hold a stop for 90 seconds.
 TimeoutStopSec=10
 LimitNOFILE=131072
+# forebay compresses in a second process, which the kernel takes first when
+# memory runs out. By default systemd would stop forebay with it.
+OOMPolicy=continue
 
 # The directory of the cache, which the configuration names as `dir`.
 # systemd makes it for the user forebay. A cache elsewhere needs a directory

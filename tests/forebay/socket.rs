@@ -25,7 +25,7 @@ use crate::{
     client::{Client, part, status_and_text},
     fresh, get, in_time, log,
     origin::Origin,
-    passed, route_to,
+    passed, route_to, start_encoder,
 };
 
 /// Starts forebay on the directory `dir` and on `socket`, with `keys` before its
@@ -43,6 +43,7 @@ pub async fn try_start_on(
         config.parse().unwrap(),
         socket,
         Arc::new(move || clock.now()),
+        Arc::new(start_encoder),
     )
     .await
 }

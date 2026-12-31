@@ -10,6 +10,7 @@ use clap::Parser;
 use forebay::{
     VERSION,
     config::Config,
+    encoder,
     server::{self, Server},
 };
 use tokio::{
@@ -27,6 +28,9 @@ struct Options {
     /// Say whether forebay takes the configuration, and do nothing else.
     #[arg(long)]
     check: bool,
+    /// Compress what standard input asks for. forebay runs itself with this.
+    #[arg(long = encoder::OPTION, hide = true, exclusive = true)]
+    compress: bool,
 }
 
 /// The size from which on glibc has a block of memory mapped on its own, and
@@ -49,6 +53,9 @@ const MAX_KEPT_IN_ARENA: libc::c_int = 4 << 20;
 fn main() -> ExitCode {
     let options = Options::parse();
     limit_unused_memory();
+    if options.compress {
+        return end(encoder::run());
+    }
     tracing_subscriber::fmt()
         .with_writer(io::stderr)
         // Otherwise a failed write is told with `eprintln!`, which panics in
@@ -64,6 +71,10 @@ fn main() -> ExitCode {
         runtime.shutdown_background();
         result
     };
+    end(result)
+}
+
+fn end(result: io::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -95,7 +106,9 @@ async fn run(path: &Path) -> io::Result<()> {
     let config = Config::load(path).map_err(io::Error::other)?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let server = server::start(config, socket, Arc::new(SystemTime::now)).await?;
+    let clock = Arc::new(SystemTime::now);
+    let encoder = Arc::new(encoder::start_process);
+    let server = server::start(config, socket, clock, encoder).await?;
     loop {
         tokio::select! {
             _ = terminate.recv() => break,

@@ -40,7 +40,8 @@ mod websocket;
 
 use std::{
     convert::Infallible,
-    fs, io,
+    fs,
+    io::{self, PipeReader, PipeWriter},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
@@ -53,6 +54,7 @@ use std::{
 
 use forebay::{
     config::Config,
+    encoder,
     policy::Coding,
     server::{self, Server},
     store::{Head, Store},
@@ -66,6 +68,7 @@ use hyper::{
 use tempfile::{NamedTempFile, TempDir};
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
+    process::Child,
     sync::oneshot,
     task::{JoinHandle, block_in_place, yield_now},
 };
@@ -466,5 +469,12 @@ async fn try_start_with_size(
     let config: Config = config(listen, dir, size, routes).parse().unwrap();
     log::collect();
     let clock = clock.clone();
-    server::start(config, None, Arc::new(move || clock.now())).await
+    let clock = Arc::new(move || clock.now());
+    server::start(config, None, clock, Arc::new(start_encoder)).await
+}
+
+/// Starts a thread that compresses, in place of a process.
+fn start_encoder(input: PipeReader, output: PipeWriter) -> io::Result<Option<Child>> {
+    thread::spawn(move || encoder::serve(input, output));
+    Ok(None)
 }

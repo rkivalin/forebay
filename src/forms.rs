@@ -10,13 +10,7 @@ use std::{
     thread,
 };
 
-use brotli::{
-    BrotliDecompressStream, BrotliResult, BrotliState,
-    enc::{
-        BrotliEncoderParams, StandardAlloc,
-        encode::{BrotliEncoderOperation, BrotliEncoderStateStruct},
-    },
-};
+use brotli::{BrotliDecompressStream, BrotliResult, BrotliState, enc::StandardAlloc};
 use flate2::bufread::MultiGzDecoder;
 use hyper::body::Bytes;
 use tokio::{
@@ -26,26 +20,17 @@ use tokio::{
 
 use crate::{
     Clock,
+    encoder::{self, Encoders, Fault},
     metrics::FormCounts,
     policy::{self, Coding, Form, ObjectId},
     store::{Addition, FormWriter, Head, Reader, Store, is_logged},
 };
 
-/// The highest quality of Brotli, which gives the smallest form.
-const QUALITY: i32 = 11;
-
-/// The window of Brotli, 4 MiB.
-const WINDOW_BITS: i32 = 22;
-
 /// The most that is decoded before it is handed on.
 const MAX_PIECE_LENGTH: u64 = 64 << 10;
 
-/// How many bodies that gave no identity form are remembered.
+/// How many bodies that gave no form are remembered.
 const MAX_REMEMBERED: usize = 10_000;
-
-/// The lowest priority of a thread, as a nice value.
-#[cfg(target_os = "linux")]
-const LOWEST_PRIORITY: libc::c_int = 19;
 
 /// Which form an object with this head and these forms gets next from forebay,
 /// by its coding, or `None` when it needs none.
@@ -90,7 +75,7 @@ struct Waiting {
     /// missing, until none is missing any more.
     made: Option<BTreeMap<Group, u64>>,
     is_stopped: bool,
-    without_identity: Bodies,
+    failed: Bodies,
 }
 
 /// The place of an object in the queue. The least goes first.
@@ -102,7 +87,7 @@ struct Place {
 }
 
 /// The objects that get the same form next.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Group {
     Identity,
     Brotli,
@@ -178,11 +163,12 @@ impl Waiting {
     }
 }
 
-/// The numbers of the last bodies that gave no identity form.
+/// The numbers of the last bodies that gave no form, each with the group of that
+/// form.
 struct Bodies {
-    numbers: HashSet<u64>,
+    numbers: HashSet<(u64, Group)>,
     /// The same, from the oldest on.
-    order: VecDeque<u64>,
+    order: VecDeque<(u64, Group)>,
     /// How many are remembered.
     most: usize,
 }
@@ -198,9 +184,9 @@ impl Default for Bodies {
 }
 
 impl Bodies {
-    fn add(&mut self, number: u64) {
-        if self.numbers.insert(number) {
-            self.order.push_back(number);
+    fn add(&mut self, number: u64, group: Group) {
+        if self.numbers.insert((number, group)) {
+            self.order.push_back((number, group));
         }
         if self.order.len() > self.most
             && let Some(oldest) = self.order.pop_front()
@@ -209,8 +195,8 @@ impl Bodies {
         }
     }
 
-    fn has(&self, number: u64) -> bool {
-        self.numbers.contains(&number)
+    fn has(&self, number: u64, group: Group) -> bool {
+        self.numbers.contains(&(number, group))
     }
 }
 
@@ -220,7 +206,7 @@ impl Queue {
     /// answers. `object` reads the one that `id` names.
     ///
     /// It reads no file, and does nothing where the object is to have no form
-    /// more, where its body has given no identity form, where it waits already
+    /// more, where one could not be made of its body before, where it waits already
     /// and once the jobs are stopped. The body is known by its
     /// [number](Reader::body_number). For an object without one, which the writer
     /// of its file gave, the job finds out and does nothing then.
@@ -228,11 +214,12 @@ impl Queue {
         let Some(next) = next_form(object.head(), &object.forms()) else {
             return;
         };
-        let is_known = |body| self.lock().without_identity.has(body);
-        if next == Coding::Identity && object.body_number().is_some_and(is_known) {
+        let group = Group::of(next);
+        let has_failed = |body| self.lock().failed.has(body, group);
+        if object.body_number().is_some_and(has_failed) {
             return;
         }
-        self.put(id, Group::of(next), Side::Brought);
+        self.put(id, group, Side::Brought);
     }
 
     fn put(&self, id: &ObjectId, group: Group, side: Side) {
@@ -334,9 +321,14 @@ pub struct Forms {
 impl Forms {
     /// Starts the jobs, which add the forms to the objects of `store`, at the
     /// time that `clock` gives. `found` are the objects that a start has found and
-    /// that need a form, each with the [next](next_form) one. It needs a tokio
-    /// runtime.
-    pub fn start(store: Store, clock: Clock, found: Vec<(ObjectId, Coding)>) -> Self {
+    /// that need a form, each with the [next](next_form) one. `encoder` starts what
+    /// compresses. It needs a tokio runtime.
+    pub fn start(
+        store: Store,
+        clock: Clock,
+        encoder: encoder::Start,
+        found: Vec<(ObjectId, Coding)>,
+    ) -> Self {
         let queue = Queue::default();
         for (id, next) in found {
             let group = Group::of(next);
@@ -344,13 +336,16 @@ impl Forms {
             waiting.add(&id, group, Side::Found);
             waiting.made.get_or_insert_default().insert(group, 0);
         }
-        let jobs = [Group::Identity, Group::Brotli].map(|group| {
+        let workers = [
+            Worker::Decoder(FormsThread::default()),
+            Worker::Encoder(Box::new(Encoders::new(encoder))),
+        ];
+        let jobs = workers.map(|worker| {
             let job = Job {
-                group,
+                worker,
                 queue: queue.clone(),
                 store: store.clone(),
                 clock: clock.clone(),
-                thread: FormsThread::default(),
             };
             tokio::spawn(job.run())
         });
@@ -363,9 +358,10 @@ impl Forms {
     }
 
     /// Abandons the forms that are made, and makes no other. This does not wait:
-    /// a thread that makes one ends when it is through with what it was given.
-    /// The files of a form are removed unless the program ends before. Only a
-    /// file that is complete may still get the name of its object.
+    /// the thread that decodes ends when it is through with what it was given, and
+    /// the process that compresses is killed. The files of a form are removed
+    /// unless the program ends before. Only a file that is complete may still get
+    /// the name of its object.
     pub fn stop(&self) {
         self.queue.stop();
         for job in &self.jobs {
@@ -382,17 +378,31 @@ impl Drop for Forms {
 
 /// Makes the forms of one group.
 struct Job {
-    group: Group,
+    worker: Worker,
     queue: Queue,
     store: Store,
     clock: Clock,
-    thread: FormsThread,
+}
+
+/// What makes the forms of a group.
+enum Worker {
+    Decoder(FormsThread),
+    Encoder(Box<Encoders>),
+}
+
+impl Worker {
+    fn group(&self) -> Group {
+        match self {
+            Self::Decoder(_) => Group::Identity,
+            Self::Encoder(_) => Group::Brotli,
+        }
+    }
 }
 
 /// Why a form was not made.
 struct Failure {
     error: io::Error,
-    /// Whether it is the body that gives no identity form.
+    /// Whether it is the body that gives no form.
     is_of_body: bool,
 }
 
@@ -407,13 +417,14 @@ impl From<io::Error> for Failure {
 
 impl Job {
     async fn run(mut self) {
+        let group = self.worker.group();
         loop {
-            let (side, id) = self.queue.next(self.group).await;
+            let (side, id) = self.next().await;
             let made = self.make_form(&id, side).await;
             let counts = self.queue.counts();
             match &made {
                 Ok(false) => {}
-                Ok(true) => match self.group {
+                Ok(true) => match group {
                     Group::Identity => counts.identity.add(1),
                     Group::Brotli => counts.brotli.add(1),
                 },
@@ -421,14 +432,29 @@ impl Job {
                     counts.failed.add(1);
                     if !is_logged(error) {
                         tracing::warn!(
-                            "cannot make the {} form of {}: {error}",
-                            self.group,
+                            "cannot make the {group} form of {}: {error}",
                             id.key.without_query()
                         );
                     }
                 }
             }
-            self.queue.finish(self.group, made.unwrap_or_default());
+            self.queue.finish(group, made.unwrap_or_default());
+        }
+    }
+
+    /// The next object for this job. Until there is one it ends a process that has
+    /// waited too long.
+    async fn next(&mut self) -> (Side, Arc<ObjectId>) {
+        let group = self.worker.group();
+        let Worker::Encoder(encoders) = &mut self.worker else {
+            return self.queue.next(group).await;
+        };
+        loop {
+            encoders.may_start().await;
+            tokio::select! {
+                next = self.queue.next(group) => return next,
+                () = encoders.is_over() => encoders.end_idle().await,
+            }
         }
     }
 
@@ -445,18 +471,19 @@ impl Job {
         let Some(coding) = next_form(object.head(), &object.forms()) else {
             return Ok(false);
         };
-        if coding == Coding::Identity && self.queue.lock().without_identity.has(body) {
+        let group = Group::of(coding);
+        if group != self.worker.group() {
+            self.queue.put(id, group, side);
             return Ok(false);
         }
-        if Group::of(coding) != self.group {
-            self.queue.put(id, Group::of(coding), side);
+        if self.queue.lock().failed.has(body, group) {
             return Ok(false);
         }
         let form = match self.write_form(&object, coding).await {
             Ok(form) => form,
             Err(failure) => {
                 if failure.is_of_body {
-                    self.queue.lock().without_identity.add(body);
+                    self.queue.lock().failed.add(body, group);
                 }
                 return Err(failure.error);
             }
@@ -486,52 +513,110 @@ impl Job {
             Some(first) if is_identity => first.coding,
             _ => Coding::Identity,
         };
-        let source = object.of_form(from);
-        let mut source = source.ok_or_else(|| io::Error::other("the object lacks its source"))?;
-        let length = source.body_length().unwrap_or_default();
+        let body = object.of_form(from);
+        let body = body.ok_or_else(|| io::Error::other("the object lacks its source"))?;
+        let length = body.body_length().unwrap_or_default();
+        let mut source = Source {
+            body,
+            #[cfg(test)]
+            queue: self.queue.clone(),
+            #[cfg(test)]
+            group: self.worker.group(),
+        };
         let mut form = self.store.write_form(coding).await?;
         if is_identity && length == 0 {
             return Ok(form);
         }
-        let largest_body = policy::largest_body(self.store.size());
-        let most = policy::longest_made_identity(largest_body);
-        let work = if is_identity { "decodes" } else { "compresses" };
-        let mut maker = self.thread.start(work, move |body, form| {
-            if is_identity {
-                decode(from, most, body, form)
-            } else {
-                compress(length, body, form)
+        match &mut self.worker {
+            Worker::Decoder(thread) => {
+                let largest_body = policy::largest_body(self.store.size());
+                let most = policy::longest_made_identity(largest_body);
+                let maker =
+                    thread.start("decodes", move |body, form| decode(from, most, body, form))?;
+                decode_with(maker, &mut source, &mut form).await?;
             }
-        })?;
-        loop {
-            match maker.reply().await {
-                Ok(Reply::Ask) => {
-                    #[cfg(test)]
-                    self.queue.wait_while_held(self.group).await;
-                    maker.give(source.part().await?);
-                }
-                Ok(Reply::Piece(piece)) => form.write(piece).await?,
-                Ok(Reply::End) => return Ok(form),
-                Err(error) => {
-                    return Err(Failure {
-                        error,
-                        is_of_body: is_identity,
-                    });
-                }
+            Worker::Encoder(encoders) => {
+                compress_with(encoders, length, &mut source, &mut form).await?;
+            }
+        }
+        Ok(form)
+    }
+}
+
+/// The body that a job makes a form from.
+struct Source {
+    body: Reader,
+    #[cfg(test)]
+    queue: Queue,
+    #[cfg(test)]
+    group: Group,
+}
+
+impl Source {
+    async fn part(&mut self) -> io::Result<Option<Bytes>> {
+        #[cfg(test)]
+        self.queue.wait_while_held(self.group).await;
+        self.body.part().await
+    }
+}
+
+/// Writes what a thread decodes the body of `source` to.
+async fn decode_with(
+    mut maker: Maker,
+    source: &mut Source,
+    form: &mut FormWriter,
+) -> Result<(), Failure> {
+    loop {
+        match maker.reply().await {
+            Ok(Reply::Ask) => maker.give(source.part().await?),
+            Ok(Reply::Piece(piece)) => form.write(piece).await?,
+            Ok(Reply::End) => return Ok(()),
+            Err(error) => {
+                return Err(Failure {
+                    error,
+                    is_of_body: true,
+                });
             }
         }
     }
 }
 
-/// The thread that makes the forms of a job, one after the other. It does nothing
-/// else, and has the lowest priority.
+/// Writes what a process compresses the body of `source`, which has this length,
+/// to. The process stays for the next form only after one that it has made.
+async fn compress_with(
+    encoders: &mut Encoders,
+    length: u64,
+    source: &mut Source,
+    form: &mut FormWriter,
+) -> Result<(), Failure> {
+    let mut encoder = encoders.take()?;
+    let mut compress = async || -> Result<(), Fault> {
+        encoder.begin(length).await?;
+        loop {
+            match encoder.reply().await? {
+                encoder::Reply::Ask => encoder.give(source.part().await?).await?,
+                encoder::Reply::Piece(piece) => form.write(piece).await?,
+                encoder::Reply::End => return Ok(()),
+            }
+        }
+    };
+    let Err(fault) = compress().await else {
+        encoders.keep(encoder);
+        return Ok(());
+    };
+    let (error, is_of_body) = encoders.give_up(encoder, fault).await;
+    Err(Failure { error, is_of_body })
+}
+
+/// The thread that decodes, one form after the other. It does nothing else, and
+/// has the lowest priority.
 ///
 /// The work on files is left to the runtime, which starts a thread for it from
 /// the one that asks, and that would have the low priority too. The thread
 /// starts with the first form. It goes on after a panic, and ends once this is
 /// dropped.
 ///
-/// With one thread for all of a job, what glibc keeps of the memory that they
+/// With one thread for all of them, what glibc keeps of the memory that they
 /// free is in one of its arenas and not in many, and a form that is abandoned
 /// ends before the next one begins.
 #[derive(Default)]
@@ -581,7 +666,9 @@ impl FormsThread {
         let (forms, given) = mpsc::channel::<Work>();
         let thread = thread::Builder::new().name("forebay-forms".to_owned());
         thread.spawn(move || {
-            lower_priority();
+            if let Err(error) = encoder::lower_priority() {
+                tracing::warn!("cannot lower the priority of the thread that decodes: {error}");
+            }
             for make in given {
                 // The end of the replies tells of a panic.
                 let _ = panic::catch_unwind(AssertUnwindSafe(make));
@@ -781,90 +868,12 @@ impl Read for BrotliDecoder {
     }
 }
 
-/// Compresses a body of this length with Brotli.
-fn compress(length: u64, mut body: Body, form: &Pieces) -> io::Result<()> {
-    // Its drop frees memory and does nothing else. That of `CompressorWriter`
-    // compresses what is left, which would end the process after a panic.
-    let mut state = BrotliEncoderStateStruct::new(StandardAlloc::default());
-    state.params = BrotliEncoderParams {
-        quality: QUALITY,
-        lgwin: WINDOW_BITS,
-        size_hint: usize::try_from(length).unwrap_or(usize::MAX),
-        ..BrotliEncoderParams::default()
-    };
-    loop {
-        let part = body.next()?;
-        let added = compress_part(&mut state, part.as_deref())?;
-        if !added.is_empty() {
-            form.give(added)?;
-        }
-        if part.is_none() {
-            return Ok(());
-        }
-    }
-}
-
-/// Gives what the next part of the body adds to the form, or the rest of the
-/// form for `None`.
-fn compress_part(
-    state: &mut BrotliEncoderStateStruct<StandardAlloc>,
-    part: Option<&[u8]>,
-) -> io::Result<Vec<u8>> {
-    let operation = match part {
-        Some(_) => BrotliEncoderOperation::BROTLI_OPERATION_PROCESS,
-        None => BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
-    };
-    let part = part.unwrap_or_default();
-    let (mut left, mut position) = (part.len(), 0);
-    let mut added = Vec::new();
-    loop {
-        // With no room for output it keeps that until it is taken.
-        let is_compressed = state.compress_stream(
-            operation,
-            &mut left,
-            part,
-            &mut position,
-            &mut 0,
-            &mut [],
-            &mut 0,
-            &mut None,
-            &mut |_, _, _, _| (),
-        );
-        if !is_compressed {
-            return Err(io::Error::other("the encoder failed"));
-        }
-        // Zero asks for all of it, and becomes its length.
-        let mut length = 0;
-        let output = state.take_output(&mut length);
-        added.extend_from_slice(&output[..length]);
-        if left == 0
-            && (operation != BrotliEncoderOperation::BROTLI_OPERATION_FINISH || state.is_finished())
-        {
-            return Ok(added);
-        }
-    }
-}
-
-/// Gives this thread the lowest priority.
-fn lower_priority() {
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: the call takes three numbers and no pointer. On Linux 0 means
-        // the thread that calls, and not its whole process.
-        let result = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, LOWEST_PRIORITY) };
-        if result != 0 {
-            let error = io::Error::last_os_error();
-            tracing::warn!("cannot lower the priority of the thread that makes forms: {error}");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
         collections::BTreeMap,
         fs,
-        io::{Read, Write},
+        io::{PipeReader, PipeWriter, Read, Write},
         iter,
         os::unix::fs::MetadataExt,
         path::{Path, PathBuf},
@@ -873,7 +882,7 @@ mod tests {
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
-    use brotli::CompressorWriter;
+    use brotli::{CompressorWriter, enc::BrotliEncoderParams};
     use flate2::{Compress, Compression, FlushCompress, GzBuilder};
     use hyper::{
         HeaderMap, StatusCode,
@@ -883,10 +892,17 @@ mod tests {
         },
     };
     use tempfile::TempDir;
-    use tokio::{runtime::Handle, sync::oneshot, task::yield_now, time::timeout};
+    use tokio::{
+        process::Child,
+        runtime::Handle,
+        sync::oneshot,
+        task::yield_now,
+        time::{self, Instant, timeout},
+    };
     use tracing::subscriber::{self, DefaultGuard};
 
     use crate::{
+        encoder::tests::{frame, start_thread},
         fetch::Answering,
         policy::{Key, Names, Times},
         store::Refresh,
@@ -896,8 +912,7 @@ mod tests {
 
     const NOW: SystemTime = UNIX_EPOCH;
 
-    /// A part of a body that has the thread that gets it panic.
-    pub(super) const PANIC: &[u8] = b"panic";
+    pub(super) use crate::encoder::tests::PANIC;
 
     impl Queue {
         /// The objects that wait, in their order.
@@ -995,7 +1010,26 @@ mod tests {
     }
 
     fn start_with(store: &Store, found: Vec<(ObjectId, Coding)>) -> Forms {
-        Forms::start(store.clone(), Arc::new(|| NOW), found)
+        Forms::start(
+            store.clone(),
+            Arc::new(|| NOW),
+            Arc::new(start_thread),
+            found,
+        )
+    }
+
+    /// Starts the jobs without an object, and with this in place of the process
+    /// that compresses.
+    fn start_encoding_with(
+        store: &Store,
+        encoder: impl Fn(PipeReader, PipeWriter) -> io::Result<Option<Child>> + Send + Sync + 'static,
+    ) -> Forms {
+        Forms::start(
+            store.clone(),
+            Arc::new(|| NOW),
+            Arc::new(encoder),
+            Vec::new(),
+        )
     }
 
     /// The object without names of the key with this path.
@@ -1098,6 +1132,22 @@ mod tests {
         decoder.read_to_end(&mut decoded).unwrap();
         assert!(decoded == expected, "the Brotli form is of another body");
         assert!(body(object).await == expected, "the identity form changed");
+    }
+
+    #[tokio::test]
+    async fn a_form_that_grows_by_more_than_a_frame_at_once_is_whole() {
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        let forms = start(&store, Vec::new());
+        let noise = noise(300_000);
+        put(&store, &id("/"), head(), noise.clone().into()).await;
+        add(&forms.queue(), &store, &id("/")).await;
+        in_time(forms.queue().is_done()).await;
+        let brotli = form_of(&store, &id("/"), Coding::Brotli).await;
+        let mut decoded = Vec::new();
+        let mut decoder = brotli::Decompressor::new(&brotli[..], 4096);
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert!(decoded == noise, "the Brotli form is of another body");
     }
 
     /// How many files are written.
@@ -1398,13 +1448,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_thread_that_compresses_has_the_lowest_priority() {
+    async fn only_the_thread_that_decodes_has_the_lowest_priority() {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
-        put(&store, &id("/"), head(), text(100_000, 0)).await;
-        let forms = start(&store, vec![id("/")]);
-        let release = forms.queue().hold_job(Group::Brotli).await;
-        // That of this test is among them, and has compressed a part. One of
+        put_coded(&store, &id("/"), Coding::Gzip, &gzip(&text(1000, 0))).await;
+        let forms = start(&store, Vec::new());
+        add(&forms.queue(), &store, &id("/")).await;
+        let release = forms.queue().hold_job(Group::Identity).await;
+        // That of this test is among them, and has decoded a part. One of
         // another test may have just started, so they are looked at again.
         in_time(async {
             loop {
@@ -1446,7 +1497,7 @@ mod tests {
         let forms = start(&store, vec![id("/a?query"), id("/b"), id("/c")]);
         in_time(forms.queue().is_done()).await;
 
-        // The thread that compresses panics.
+        // What compresses panics.
         let parts = [&text(64 << 10, 0)[..], PANIC].concat();
         put(&store, &id("/panic"), head(), parts.into()).await;
         put(&store, &id("/d"), head(), text(1000, 0)).await;
@@ -1466,8 +1517,7 @@ mod tests {
                  directory (os error 2)",
                 "made the Brotli forms that were missing objects=0",
                 "made the Brotli forms that were missing objects=2",
-                "cannot make the Brotli form of www.example.com/panic: the thread that \
-                 compresses panicked",
+                "cannot make the Brotli form of www.example.com/panic: the encoder failed",
             ]
         );
     }
@@ -1520,7 +1570,7 @@ mod tests {
     }
 
     fn brotli(body: &[u8]) -> Vec<u8> {
-        let mut encoder = CompressorWriter::new(Vec::new(), 4096, 5, WINDOW_BITS as u32);
+        let mut encoder = CompressorWriter::new(Vec::new(), 4096, 5, 22);
         encoder.write_all(body).unwrap();
         encoder.into_inner()
     }
@@ -1927,7 +1977,7 @@ mod tests {
             let header = &gzip(b"")[..10];
             return [header, &one.repeat(count)].concat();
         }
-        let mut encoder = CompressorWriter::new(Vec::new(), 4096, 5, WINDOW_BITS as u32);
+        let mut encoder = CompressorWriter::new(Vec::new(), 4096, 5, 22);
         let mut ends = Vec::new();
         for _ in 0..4 {
             encoder.write_all(&zeros).unwrap();
@@ -1998,10 +2048,10 @@ mod tests {
         }
     }
 
-    /// The thread that makes a form then.
-    async fn thread_of(forms: &mut FormsThread) -> ThreadId {
+    /// The thread that makes a form of this job then.
+    async fn thread_of(job: &mut Job) -> ThreadId {
         let (sender, id) = oneshot::channel();
-        let started = forms.start("says which it is", |_, _| {
+        let started = thread_of_job(job).start("says which it is", |_, _| {
             sender.send(thread::current().id()).unwrap();
             Ok(())
         });
@@ -2012,40 +2062,43 @@ mod tests {
         id.await.unwrap()
     }
 
+    fn thread_of_job(job: &mut Job) -> &mut FormsThread {
+        match &mut job.worker {
+            Worker::Decoder(thread) => thread,
+            Worker::Encoder(_) => panic!("it does not decode"),
+        }
+    }
+
     #[tokio::test]
-    async fn one_thread_makes_all_forms_also_after_a_panic_and_one_that_is_abandoned() {
+    async fn one_thread_decodes_all_bodies_also_after_a_panic_and_one_that_is_abandoned() {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
         let mut job = Job {
-            group: Group::Brotli,
+            worker: Worker::Decoder(FormsThread::default()),
             queue: Queue::default(),
             store: store.clone(),
             clock: Arc::new(|| NOW),
-            thread: FormsThread::default(),
         };
-        let first = thread_of(&mut job.thread).await;
+        let first = thread_of(&mut job).await;
         for path in ["/a", "/b"] {
-            put(&store, &id(path), head(), text(1000, 0)).await;
-            assert!(
-                in_time(job.make_form(&id(path), Side::Brought))
-                    .await
-                    .unwrap()
-            );
-            assert_eq!(thread_of(&mut job.thread).await, first, "after {path}");
+            put_coded(&store, &id(path), Coding::Gzip, &gzip(&text(1000, 0))).await;
+            let made = in_time(job.make_form(&id(path), Side::Brought)).await;
+            assert!(made.unwrap());
+            assert_eq!(thread_of(&mut job).await, first, "after {path}");
         }
 
-        let mut maker = job.thread.start("panics", |_, _| panic!()).unwrap();
-        let error = in_time(maker.reply()).await.err().unwrap();
+        let started = thread_of_job(&mut job).start("panics", |_, _| panic!());
+        let error = in_time(started.unwrap().reply()).await.err().unwrap();
         assert_eq!(error.to_string(), "the thread that panics panicked");
-        assert_eq!(thread_of(&mut job.thread).await, first, "after a panic");
+        assert_eq!(thread_of(&mut job).await, first, "after a panic");
 
         let endless = |_, form: &Pieces| loop {
             form.give(vec![0])?;
         };
-        let mut maker = job.thread.start("goes on", endless).unwrap();
+        let mut maker = thread_of_job(&mut job).start("goes on", endless).unwrap();
         assert!(matches!(in_time(maker.reply()).await, Ok(Reply::Piece(_))));
         drop(maker);
-        assert_eq!(thread_of(&mut job.thread).await, first, "after a drop");
+        assert_eq!(thread_of(&mut job).await, first, "after a drop");
     }
 
     #[tokio::test]
@@ -2103,8 +2156,8 @@ mod tests {
         let (store, _) = open(&dir);
         let forms = start(&store, Vec::new());
         let queue = forms.queue();
-        assert_eq!(queue.lock().without_identity.most, 10_000);
-        queue.lock().without_identity.most = 2;
+        assert_eq!(queue.lock().failed.most, 10_000);
+        queue.lock().failed.most = 2;
         let why = "its gzip body cannot be decoded: unexpected end of file";
         let bad = &gzip(b"body")[..5];
         let line = |path| cannot_make(path, why);
@@ -2143,7 +2196,7 @@ mod tests {
         in_time(queue.is_done()).await;
         expected.push(line("/a"));
         assert_eq!(log.lines(), expected);
-        let bodies = &queue.lock().without_identity;
+        let bodies = &queue.lock().failed;
         assert_eq!((bodies.numbers.len(), bodies.order.len()), (2, 2));
     }
 
@@ -2547,6 +2600,174 @@ mod tests {
         add(&forms.queue(), &store, &id("/")).await;
         in_time(forms.queue().is_done()).await;
         assert_eq!(form_of(&store, &id("/"), Coding::Identity).await, b"body");
+    }
+
+    /// Has a thread send these bytes in place of what compresses, take what comes
+    /// for them and end.
+    fn answer_with(bytes: Vec<u8>, input: PipeReader, mut output: PipeWriter) {
+        thread::spawn(move || {
+            let _ = output.write_all(&bytes);
+            drop(output);
+            let _ = io::copy(&mut &input, &mut io::sink());
+        });
+    }
+
+    #[tokio::test]
+    async fn a_body_whose_encoder_ends_or_talks_nonsense_is_not_tried_again() {
+        let ask = &frame(b'A', b"")[..];
+        let with = |bytes: &[u8]| [ask, bytes].concat();
+        let ended = "the process that compresses ended";
+        let wrong = "the process that compresses sent no valid answer";
+        for (bytes, why) in [
+            (ask.to_vec(), ended),
+            (with(&frame(b'P', b"piece")), ended),
+            // In the middle of a head, and of a piece.
+            (with(b"P"), ended),
+            (with(&frame(b'P', b"piece")[..7]), ended),
+            (with(&frame(b'X', b"")), wrong),
+            (with(&frame(b'P', b"")), wrong),
+            (with(&frame(b'A', b"piece")), wrong),
+            (with(&[b'P', 1, 0, 1, 0]), wrong),
+            (with(&[b'P', 0xff, 0xff, 0xff, 0xff]), wrong),
+            // Before it was given the end of the body.
+            (with(&frame(b'E', b"")), wrong),
+            // Another part after the end.
+            (with(&[ask, ask].concat()), wrong),
+            (with(&frame(b'F', b"")), "the encoder failed"),
+        ] {
+            let (log, _logged) = log();
+            let dir = TempDir::new().unwrap();
+            let (store, _) = open(&dir);
+            for path in ["/a", "/b"] {
+                put(&store, &id(path), head(), text(1000, 0)).await;
+            }
+            let first = Mutex::new(Some(bytes.clone()));
+            let forms = start_encoding_with(&store, move |input, output| {
+                match first.lock().unwrap().take() {
+                    Some(bytes) => answer_with(bytes, input, output),
+                    None => drop(start_thread(input, output)),
+                }
+                Ok(None)
+            });
+            let queue = forms.queue();
+            for path in ["/a", "/b"] {
+                add(&queue, &store, &id(path)).await;
+            }
+            in_time(queue.is_done()).await;
+            let line = format!("cannot make the Brotli form of www.example.com/a: {why}");
+            assert_eq!(log.lines(), [line], "{bytes:?}");
+            assert_eq!(codings(&read(&store, &id("/a")).await), [Coding::Identity]);
+            check_forms(&store, &id("/b"), &head(), &text(1000, 0)).await;
+            assert_eq!(queue.counts().failed.get(), 1);
+            add(&queue, &store, &id("/a")).await;
+            assert_eq!(queue.waiting(), [], "{bytes:?}: it is tried again");
+            tmp_is_empty(&dir).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_encoder_that_does_not_start_is_tried_again_after_ten_seconds_for_any_body() {
+        let cannot_start = "the process that compresses cannot be started: entity not found";
+        let ended = "the process that compresses ended";
+        let wrong = "the process that compresses sent no valid answer";
+        for (answer, why) in [
+            (None, cannot_start),
+            // It ends, or sends a piece, before it asks for the body.
+            (Some(Vec::new()), ended),
+            (Some(frame(b'P', b"piece")), wrong),
+        ] {
+            let (log, _logged) = log();
+            let dir = TempDir::new().unwrap();
+            let (store, _) = open(&dir);
+            for path in ["/a", "/b", "/c"] {
+                put(&store, &id(path), head(), text(1000, 0)).await;
+            }
+            let starts = Arc::new(Mutex::new(Vec::new()));
+            let seen = starts.clone();
+            let forms = start_encoding_with(&store, move |input, output| {
+                let mut starts = seen.lock().unwrap();
+                starts.push(Instant::now());
+                match &answer {
+                    _ if starts.len() > 3 => return start_thread(input, output),
+                    Some(bytes) => answer_with(bytes.clone(), input, output),
+                    None => return Err(io::ErrorKind::NotFound.into()),
+                }
+                Ok(None)
+            });
+            let queue = forms.queue();
+            for path in ["/a", "/b", "/c"] {
+                add(&queue, &store, &id(path)).await;
+            }
+            // Without a limit of time, which the paused time would come to.
+            queue.is_done().await;
+            add(&queue, &store, &id("/a")).await;
+            assert_eq!(queue.waiting(), [id("/a")], "its body is blamed");
+            queue.is_done().await;
+
+            let starts = starts.lock().unwrap().clone();
+            let pauses = starts.windows(2).map(|two| (two[1] - two[0]).as_secs());
+            assert_eq!(pauses.collect::<Vec<_>>(), [10; 3], "{why}");
+            let lines = ["a", "b", "c"].map(|name| {
+                format!("cannot make the Brotli form of www.example.com/{name}: {why}")
+            });
+            assert_eq!(log.lines(), lines);
+            check_forms(&store, &id("/a"), &head(), &text(1000, 0)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn one_encoder_makes_all_forms_until_none_has_waited_for_ten_seconds() {
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        for path in ["/a", "/b", "/c"] {
+            put(&store, &id(path), head(), text(1000, 0)).await;
+        }
+        let (sender, mut events) = replies::unbounded_channel();
+        let forms = start_encoding_with(&store, move |input, output| {
+            let sender = sender.clone();
+            sender.send("start").unwrap();
+            thread::spawn(move || {
+                encoder::serve(input, output).unwrap();
+                let _ = sender.send("end");
+            });
+            Ok(None)
+        });
+        let queue = forms.queue();
+        in_time(queue.is_done()).await;
+        assert!(events.try_recv().is_err(), "it starts without a form");
+        for path in ["/a", "/b"] {
+            add(&queue, &store, &id(path)).await;
+            in_time(queue.is_done()).await;
+        }
+        assert_eq!(events.recv().await, Some("start"));
+
+        // The time goes on by itself to when something is to happen.
+        time::pause();
+        let before = Instant::now();
+        assert_eq!(events.recv().await, Some("end"));
+        let waited = before.elapsed().as_secs_f64();
+        assert!((9.0..10.1).contains(&waited), "{waited}");
+        time::resume();
+
+        add(&queue, &store, &id("/c")).await;
+        in_time(queue.is_done()).await;
+        assert_eq!(events.recv().await, Some("start"));
+        check_forms(&store, &id("/c"), &head(), &text(1000, 0)).await;
+
+        // A stop ends it in the middle of a form too.
+        put(&store, &id("/d"), head(), text(1000, 0)).await;
+        add(&queue, &store, &id("/d")).await;
+        let _held = queue.hold_job(Group::Brotli).await;
+        forms.stop();
+        assert_eq!(in_time(events.recv()).await, Some("end"));
+    }
+
+    #[test]
+    fn a_body_that_gave_no_form_is_remembered_for_that_form_alone() {
+        let mut bodies = Bodies::default();
+        bodies.add(1, Group::Brotli);
+        assert!(bodies.has(1, Group::Brotli));
+        assert!(!bodies.has(1, Group::Identity));
     }
 
     /// What is logged on this thread, until the second of the two is dropped.

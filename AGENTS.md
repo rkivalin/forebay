@@ -26,7 +26,8 @@ from them, it says so, and the design holds.
 - The code is one crate, with the modules of §3 of the design. Each gets a
   line here when it exists, and so does every file that a change adds
   outside them.
-- `src/main.rs` is the command line, which also bounds the freed memory that
+- `src/main.rs` is the command line, with the hidden option that has the
+  program compress for another forebay. It also bounds the freed memory that
   glibc keeps, and `src/lib.rs` the library, which holds everything else, and the
   type of the clock and the version.
 - `src/config.rs` reads the configuration file.
@@ -106,9 +107,15 @@ from them, it says so, and the design holds.
   that failed where no request has told of that.
 - `src/forms.rs` makes the forms that the origin did not send: the queue of the
   objects, the two jobs, one for the identity forms and one for the Brotli
-  forms, that take one at a time, the threads of the lowest priority, which
-  decode or compress and do nothing else, the memory of the bodies that gave no
-  identity form, and the count of the forms.
+  forms, that take one at a time, the thread of the lowest priority, which
+  decodes and does nothing else, the memory of the bodies that gave no form,
+  and the count of the forms.
+- `src/encoder.rs` has the process that compresses, from both sides. For
+  forebay it starts one when `forms` has something to compress, gives it the
+  body, checks what comes back and ends it when it has nothing to do or has
+  failed. In that process it is all that runs: it lowers its own priority,
+  ignores the signals to stop, and compresses what its standard input brings
+  until that ends. A test runs that part in a thread.
 - `src/websocket.rs` has the connections that carry a WebSocket: it copies the
   bytes of a client to an upstream and back until both have ended or one has
   failed, sets keepalive on both, and closes them all when forebay stops.
@@ -134,8 +141,8 @@ from them, it says so, and the design holds.
   and `main.rs` starts forebay between the two, with a clock that the test
   moves and a cache directory of its own.
 - `tests/program.rs` tests what only the program has: its command line, the
-  socket that it is handed, its signals and its log. It is the one test binary
-  that starts processes.
+  socket that it is handed, its signals, its log and the process that
+  compresses. It is the one test binary that starts processes.
 - `examples/` has what a package of forebay installs: the systemd unit
   `forebay.service`, the unit `forebay.socket`, which holds the address for
   it where one enables that, and, for `systemd-sysusers`, the user that it
@@ -208,8 +215,9 @@ Conventional commits: `type(scope): summary`, e.g.
   `build`, `ci`, `chore`.
 - `scope` is the module touched: `config`, `server`, `route`, `policy`,
   `store`, `index`, `upstream`, `resolver`, `probe`, `unstored`, `fetch`,
-  `forms`, `websocket`, `handler`, `metrics`, `token`. Reuse the scopes
-  already in `git log`, and leave the scope out when a change spans several.
+  `forms`, `encoder`, `websocket`, `handler`, `metrics`, `token`. Reuse the
+  scopes already in `git log`, and leave the scope out when a change spans
+  several.
 - The summary is imperative, starts in lower case, has no final period and
   keeps the whole line within 72 characters. It says what the commit does,
   not how.

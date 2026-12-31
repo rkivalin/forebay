@@ -35,6 +35,7 @@ use tokio::{
 use crate::{
     Clock,
     config::{Cache, Config, Metrics},
+    encoder,
     forms::{self, Forms},
     handler::Handler,
     metrics,
@@ -144,12 +145,13 @@ impl OfStart {
 /// the directory of `config`, then listens and answers requests by it, in the
 /// background. It listens on the address of `config` or on `socket`, and has to
 /// be given one of the two and not both. It listens for those who ask for the
-/// metrics too, where `config` says so. The time of day comes from `clock`. An error
-/// says what could not be done.
+/// metrics too, where `config` says so. The time of day comes from `clock`, and
+/// what compresses is started by `encoder`. An error says what could not be done.
 pub async fn start(
     config: Config,
     socket: Option<net::TcpListener>,
     clock: Clock,
+    encoder: encoder::Start,
 ) -> io::Result<Server> {
     let place = Place::new(config.listen, socket).map_err(io::Error::other)?;
     let purge_token = purge_token(&config)?;
@@ -174,7 +176,7 @@ pub async fn start(
     let metrics_address = metrics.as_ref().map(TcpListener::local_addr).transpose()?;
     let (listener, first) = place.listen().await?;
     let address = listener.local_addr()?;
-    let forms = Forms::start(store.clone(), clock.clone(), without_form);
+    let forms = Forms::start(store.clone(), clock.clone(), encoder, without_form);
     let handler = Arc::new(Handler::new(
         config.routes,
         purge_token,
@@ -463,7 +465,10 @@ mod tests {
         net::TcpSocket,
     };
 
-    use crate::policy::{Key, ObjectId, Times};
+    use crate::{
+        encoder::tests::start_thread,
+        policy::{Key, ObjectId, Times},
+    };
 
     use super::*;
 
@@ -484,7 +489,13 @@ mod tests {
              route = [{{ upstream = \"{upstream}\" }}]",
             dir.path()
         );
-        let server = start(config.parse().unwrap(), None, Arc::new(move || now)).await;
+        let server = start(
+            config.parse().unwrap(),
+            None,
+            Arc::new(move || now),
+            Arc::new(start_thread),
+        )
+        .await;
         server.unwrap()
     }
 

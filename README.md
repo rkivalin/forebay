@@ -39,8 +39,10 @@ It is a prototype and **not ready for use**. It has the sixteen milestones of
   or OTF font, unless its `Cache-Control` has `no-transform`. The Brotli form is
   made after the response is stored, and once it is there a client that accepts
   `br` gets it if it is the smaller one, with the `ETag` of the origin made weak
-  and, like everyone who gets the object, with `Vary: Accept-Encoding`. There is
-  no setting for any of this. §5 and §8 of the design have the rest.
+  and, like everyone who gets the object, with `Vary: Accept-Encoding`. forebay
+  compresses in a second process, `forebay-encoder`, which it starts when there
+  is something to compress. There is no setting for any of this. §5 and §8 of
+  the design have the rest.
 - It makes no gzip form. A client that accepts only gzip, or that comes before
   the Brotli form is made, gets an uncompressed response unless the origin
   compressed it in a way that the client accepts. The front proxy may compress
@@ -241,6 +243,10 @@ group `forebay` that it runs as. The unit expects
   read,
 - the cache in `/var/cache/forebay`, which systemd makes. A comment in the
   unit says what a cache elsewhere needs.
+
+A unit of your own needs `OOMPolicy=continue`, as this one has. Without it
+systemd stops all of forebay when the kernel kills the process that compresses
+for want of memory.
 
 A token file for the [purge](#purge) has to be readable by the group
 `forebay`: owned by `root:forebay`, with the mode 0640.

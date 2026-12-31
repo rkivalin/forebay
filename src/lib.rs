@@ -3,6 +3,7 @@
 use std::{sync::Arc, time::SystemTime};
 
 pub mod config;
+pub mod encoder;
 mod fetch;
 mod forms;
 mod handler;
