@@ -246,6 +246,8 @@ impl AddressCounts {
 pub struct StoreCounts {
     /// The objects that were removed to make room.
     pub evicted: Counter,
+    /// The responses that were not stored for lack of room.
+    pub refused: Counter,
     /// The times that an object could not be read.
     pub not_read: Counter,
     /// The times that a file could not be written or get its name, or an object
@@ -399,6 +401,12 @@ impl Text {
             "counter",
             "Objects that were removed to make room.",
             counts.evicted.get(),
+        );
+        self.single(
+            "forebay_store_refused_responses_total",
+            "counter",
+            "Responses that were not stored for lack of room.",
+            counts.refused.get(),
         );
         let mut family = self.family(
             "forebay_store_errors_total",

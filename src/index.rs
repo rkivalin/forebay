@@ -5,13 +5,14 @@ use std::{
     collections::{BinaryHeap, HashMap},
     mem,
     sync::{
-        Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
         atomic::{AtomicI64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
+    Clock,
     policy::{MAX_VARIANTS, Names, ObjectState, Times},
     trouble::Trouble,
 };
@@ -43,6 +44,11 @@ pub struct Version {
     pub body: u64,
 }
 
+/// What everyone who has a file open holds, and the index as long as the file is
+/// that of an object. A clone is of the same file.
+#[derive(Clone, Default)]
+pub struct Use(Arc<()>);
+
 /// Which object of which key an object is, by ids. An id is 128 bits of the hash
 /// of what an object is named by.
 #[derive(Clone, Debug)]
@@ -69,13 +75,27 @@ impl Place {
 ///
 /// A key has either an object without names or variants by one list of names, and
 /// no more than [`MAX_VARIANTS`].
-#[derive(Default)]
 pub struct Index {
+    /// Says when a file was removed.
+    clock: Clock,
     objects: RwLock<Objects>,
     /// The objects whose turn may have come to be before the one that they
     /// have in the queue, since that was last asked. `None` while there is no
     /// queue.
     moved_up: Mutex<Option<Vec<u128>>>,
+}
+
+/// A file that has no name any more and was open when it lost that.
+struct Leaving {
+    file: Weak<()>,
+    size: u64,
+    since: SystemTime,
+}
+
+impl Leaving {
+    fn is_open(&self) -> bool {
+        self.file.strong_count() > 0
+    }
 }
 
 #[derive(Default)]
@@ -84,6 +104,7 @@ struct Objects {
     /// By the key of their [`Place`]. Only keys that have variants are here.
     variants: HashMap<u128, Variants>,
     size: u64,
+    leaving: Vec<Leaving>,
     /// The last number that a file, a head or a body got.
     last_number: u64,
 }
@@ -95,6 +116,18 @@ struct Variants {
 }
 
 impl Objects {
+    /// `file` is the last use of the file but for those of who has it open.
+    fn leaves(&mut self, file: &Use, size: u64, clock: &Clock) {
+        self.leaving.retain(Leaving::is_open);
+        if Arc::strong_count(&file.0) > 1 {
+            self.leaving.push(Leaving {
+                file: Arc::downgrade(&file.0),
+                size,
+                since: clock(),
+            });
+        }
+    }
+
     fn next_number(&mut self) -> u64 {
         self.last_number += 1;
         self.last_number
@@ -133,11 +166,12 @@ impl Objects {
         all
     }
 
-    fn remove(&mut self, id: u128) {
+    fn remove(&mut self, id: u128, clock: &Clock) {
         let Some(removed) = self.entries.remove(&id) else {
             return;
         };
         self.size -= removed.size;
+        self.leaves(&removed.in_use, removed.size, clock);
         if let Some(variants) = self.variants.get_mut(&removed.key) {
             variants.ids.retain(|other| *other != id);
             if variants.ids.is_empty() {
@@ -157,6 +191,7 @@ struct Entry {
     /// That of its [`Place`].
     key: u128,
     size: u64,
+    in_use: Use,
     version: Version,
     times: Times,
     /// In nanoseconds from 1970, or `NEVER`.
@@ -193,7 +228,22 @@ impl Entry {
     }
 }
 
+#[cfg(test)]
+impl Default for Index {
+    fn default() -> Self {
+        Self::new(Arc::new(SystemTime::now))
+    }
+}
+
 impl Index {
+    pub fn new(clock: Clock) -> Self {
+        Self {
+            clock,
+            objects: RwLock::default(),
+            moved_up: Mutex::default(),
+        }
+    }
+
     pub fn get(&self, id: u128) -> Option<Object> {
         let objects = self.read();
         objects.entries.get(&id).map(Entry::object)
@@ -202,6 +252,13 @@ impl Index {
     /// The numbers of the object that `id` has.
     pub fn version(&self, id: u128) -> Option<Version> {
         self.read().entries.get(&id).map(|entry| entry.version)
+    }
+
+    /// The same with the use of its file, which whoever opens that is to hold.
+    pub fn version_and_use(&self, id: u128) -> Option<(Version, Use)> {
+        let objects = self.read();
+        let entry = objects.entries.get(&id)?;
+        Some((entry.version, entry.in_use.clone()))
     }
 
     /// The list of names that a key has its variants by, which is empty where it
@@ -220,19 +277,24 @@ impl Index {
     /// Adds an object without names, in place of the one that `id` has.
     #[cfg(test)]
     pub fn insert(&self, id: u128, object: Object) {
-        self.insert_with(&Place::without_names(id), || object);
+        self.insert_with(&Place::without_names(id), &Use::default(), || object);
     }
 
-    /// Adds the object that `object` gives, in place of the one that has its id,
-    /// and forgets, at the same moment, what the key cannot have next to it: all
-    /// that it has by another list of names, or by none where this object has
-    /// names, and the variant that was used longest ago of the others when there
-    /// would be more than [`MAX_VARIANTS`]. It gives the ids of those, whose files
-    /// are to be removed.
+    /// Adds the object that `object` gives, whose file is this one, in place of the
+    /// one that has its id, and forgets, at the same moment, what the key cannot have
+    /// next to it: all that it has by another list of names, or by none where this
+    /// object has names, and the variant that was used longest ago of the others when
+    /// there would be more than [`MAX_VARIANTS`]. It gives the ids of those, whose
+    /// files are to be removed.
     ///
     /// No use is marked while `object` is called. So it sees what was written
     /// before a use was marked, or that use is marked on the new object.
-    pub fn insert_with(&self, place: &Place, object: impl FnOnce() -> Object) -> Vec<u128> {
+    pub fn insert_with(
+        &self,
+        place: &Place,
+        file: &Use,
+        object: impl FnOnce() -> Object,
+    ) -> Vec<u128> {
         let id = place.id;
         let mut objects = self.write();
         let version = Version {
@@ -243,11 +305,12 @@ impl Index {
         let object = object();
         let displaced = objects.displaced_by(place);
         for id in &displaced {
-            objects.remove(*id);
+            objects.remove(*id, &self.clock);
         }
         let entry = Entry {
             key: place.key,
             size: object.size,
+            in_use: file.clone(),
             version,
             times: object.state.times,
             failed: object.state.failed.map_or(NEVER, failure).into(),
@@ -258,6 +321,7 @@ impl Index {
         objects.size += object.size;
         if let Some(replaced) = objects.entries.insert(id, entry) {
             objects.size -= replaced.size;
+            objects.leaves(&replaced.in_use, replaced.size, &self.clock);
         }
         if !place.names.is_empty() {
             let variants = objects.variants.entry(place.key);
@@ -275,14 +339,31 @@ impl Index {
 
     /// Gives the object that `id` has, if it has one, another file of `size`
     /// bytes. Everything else that is known of the object stays.
-    pub fn resize(&self, id: u128, size: u64) {
+    pub fn resize(&self, id: u128, file: &Use, size: u64) {
         let mut objects = self.write();
-        let file = objects.next_number();
+        let number = objects.next_number();
         if let Some(entry) = objects.entries.get_mut(&id) {
             let replaced = mem::replace(&mut entry.size, size);
-            entry.version.file = file;
+            let old_file = mem::replace(&mut entry.in_use, file.clone());
+            entry.version.file = number;
             objects.size = objects.size - replaced + size;
+            objects.leaves(&old_file, replaced, &self.clock);
         }
+    }
+
+    /// Notes that a file of `size` bytes is removed that no object has. `file` is a
+    /// use of its own next to those of who has it open.
+    pub fn leaves(&self, file: &Use, size: u64) {
+        self.write().leaves(file, size, &self.clock);
+    }
+
+    /// The sum of the sizes of the files that are still open and were removed at a
+    /// time that `is_recent`. The disk has their room again when they are closed.
+    pub fn leaving(&self, is_recent: impl Fn(SystemTime) -> bool) -> u64 {
+        let objects = self.read();
+        let open = objects.leaving.iter().filter(|file| file.is_open());
+        let coming = open.filter(|file| is_recent(file.since));
+        coming.map(|file| file.size).sum()
     }
 
     /// Gives the object that `id` has, if it has one, another head, which has these
@@ -314,7 +395,7 @@ impl Index {
 
     /// Forgets the object that `id` has, if it has one.
     pub fn remove(&self, id: u128) {
-        self.write().remove(id);
+        self.write().remove(id, &self.clock);
     }
 
     /// Marks the object that `id` has, if it has one, as used at `now` by a
@@ -563,7 +644,7 @@ mod tests {
     #[test]
     fn no_use_is_marked_while_an_object_is_made() {
         let index = Index::default();
-        index.insert_with(&Place::without_names(1), || {
+        index.insert_with(&Place::without_names(1), &Use::default(), || {
             assert!(index.is_locked());
             object(10, 100)
         });
@@ -598,11 +679,11 @@ mod tests {
         index.mark_failed(1, UNIX_EPOCH, None);
         let before = index.get(1).unwrap();
         for size in [3000, 4] {
-            index.resize(1, size);
+            index.resize(1, &Use::default(), size);
             assert_eq!(index.get(1), Some(Object { size, ..before }));
             assert_eq!(index.size(), size + 20);
         }
-        index.resize(3, 5);
+        index.resize(3, &Use::default(), 5);
         assert_eq!(index.get(3), None);
         assert_eq!(index.get(2), Some(object(20, 200)));
         assert_eq!(index.size(), 24);
@@ -622,7 +703,10 @@ mod tests {
         type Change<'a> = &'a dyn Fn();
         let changes: [(Change, [bool; 3]); 6] = [
             (&|| index.insert(1, object(10, 100)), [true; 3]),
-            (&|| index.resize(1, 20), [true, false, false]),
+            (
+                &|| index.resize(1, &Use::default(), 20),
+                [true, false, false],
+            ),
             (
                 &|| index.refresh(1, times, UNIX_EPOCH, || 0),
                 [false, true, false],
@@ -712,7 +796,7 @@ mod tests {
         let index = Index::default();
         let others = [Place::without_names(200), place(301, 300, "cookie")];
         for other in &others {
-            index.insert_with(other, || object(1000, 1));
+            index.insert_with(other, &Use::default(), || object(1000, 1));
         }
         let of_100 = |id| place(id, 100, "cookie");
         for (place, displaced, left) in [
@@ -726,7 +810,7 @@ mod tests {
             (place(105, 100, "Origin, Host"), vec![], vec![104, 105]),
             (Place::without_names(100), vec![104, 105], vec![100]),
         ] {
-            let gone = index.insert_with(&place, || object(10, 100));
+            let gone = index.insert_with(&place, &Use::default(), || object(10, 100));
             assert_eq!(sorted(gone), displaced, "{place:?}");
             assert_eq!(sorted(index.of_key(100)), left, "{place:?}");
             assert_eq!(index.names(100), place.names);
@@ -747,7 +831,9 @@ mod tests {
     fn a_key_whose_variants_are_all_removed_has_no_names() {
         let index = Index::default();
         for id in 101..=103 {
-            index.insert_with(&place(id, 100, "cookie"), || object(10, 100));
+            index.insert_with(&place(id, 100, "cookie"), &Use::default(), || {
+                object(10, 100)
+            });
         }
         index.remove(100);
         index.remove(104);
@@ -761,7 +847,10 @@ mod tests {
         assert!(index.names(100).is_empty());
         assert!(index.read().variants.is_empty(), "nothing is kept of a key");
         let origin = place(104, 100, "origin");
-        assert_eq!(index.insert_with(&origin, || object(10, 100)), []);
+        assert_eq!(
+            index.insert_with(&origin, &Use::default(), || object(10, 100)),
+            []
+        );
         assert_eq!(index.names(100), origin.names);
     }
 
@@ -769,9 +858,12 @@ mod tests {
     fn a_key_has_no_more_variants_than_the_bound() {
         let index = Index::default();
         let most = MAX_VARIANTS as u128;
-        let insert =
-            |id, seconds| index.insert_with(&place(id, 100, "cookie"), || object(10, seconds));
-        index.insert_with(&place(1, 0, "cookie"), || object(10, 0));
+        let insert = |id, seconds| {
+            index.insert_with(&place(id, 100, "cookie"), &Use::default(), || {
+                object(10, seconds)
+            })
+        };
+        index.insert_with(&place(1, 0, "cookie"), &Use::default(), || object(10, 0));
         for id in 0..most {
             assert_eq!(insert(200 + id, 1000 - id as u64), []);
         }
@@ -1019,5 +1111,35 @@ mod tests {
         drop(index.ranks(UNIX_EPOCH));
         change(4);
         assert_eq!(kept(), None, "after ranks alone");
+    }
+
+    #[test]
+    fn a_file_that_is_removed_counts_as_leaving_until_nobody_has_it() {
+        let index = Index::default();
+        let [removed, replaced, resized, unfinished] = [10, 20, 30, 40].map(|size| {
+            let file = Use::default();
+            if size < 40 {
+                let place = Place::without_names(size.into());
+                index.insert_with(&place, &file, || object(size, 1));
+            }
+            file
+        });
+        assert_eq!(index.leaving(|_| true), 0, "they have their names");
+        index.remove(10);
+        index.insert(20, object(5, 1));
+        index.resize(30, &Use::default(), 5);
+        index.leaves(&unfinished.clone(), 40);
+        assert_eq!(index.leaving(|_| true), 100);
+        index.remove(20);
+        index.remove(30);
+        assert_eq!(index.leaving(|_| true), 100, "nobody else has these");
+        let reader = replaced.clone();
+        drop((removed, replaced));
+        assert_eq!(index.leaving(|_| true), 90);
+        assert_eq!(index.leaving(|_| false), 0, "it was long ago");
+        drop((reader, resized));
+        assert_eq!(index.leaving(|_| true), 40);
+        drop(unfinished);
+        assert_eq!(index.leaving(|_| true), 0);
     }
 }

@@ -35,7 +35,7 @@ from them, it says so, and the design holds.
   hands over, that of the metrics, the connections of clients and the
   shutdown. It starts the jobs of `forms` with what the store found, and stops
   them. It checks a configuration, and reads that of a forebay that runs again.
-  A test starts forebay with its `start`.
+  A test starts forebay with its `start`, or with a disk of its own.
 - `src/route.rs` finds the route of a request, and that of the key of an
   object, and gives a route the label that the metrics have for it.
 - `src/token.rs` reads the token of a purge from its file, and says whether a
@@ -66,13 +66,21 @@ from them, it says so, and the design holds.
   the removal of one object, of all that a key has and of an object that cannot
   be read, what a start finds and removes, also of variants that do not go
   together, which of the objects it gives that a function chooses, the eviction,
-  and the count of the objects that it removed and of what the system refused.
+  for `size` and for free space, the reservation of what `room` has a place for,
+  and the count of the objects that it removed, of the responses that had no
+  room and of what the system refused.
 - `src/index.rs` keeps in memory what is stored: the size of each object,
   its times, its `eviction_order`, when it was last used, when a fetch for
   it last failed and why, and the numbers of its file, of its head and of its
   body, which tell whether it has changed, which objects are the variants of a
   key and by which names, those that must go when another is stored, and the
-  order in which objects are evicted. It knows nothing of forms.
+  order in which objects are evicted. It knows which files were removed and are
+  still open. It knows nothing of forms.
+- `src/room.rs` says whether there is room for a file: by the free space, by
+  what is being written next to `size`, and by whether a write has just failed.
+  It keeps what a full disk has refused, for which `store` evicts. It logs when
+  storing stops for that and when it goes on. It has what the store asks of the
+  disk, and its `script` is the disk that a unit test scripts.
 - `src/upstream.rs` has the addresses of the upstreams. It says in which order a
   request asks those of its route, by the list or in turn and then the backups,
   without those that fail the probe of the route. It keeps which of them are
@@ -214,10 +222,10 @@ Conventional commits: `type(scope): summary`, e.g.
 - `type` is one of `feat`, `fix`, `docs`, `refactor`, `perf`, `test`,
   `build`, `ci`, `chore`.
 - `scope` is the module touched: `config`, `server`, `route`, `policy`,
-  `store`, `index`, `upstream`, `resolver`, `probe`, `unstored`, `fetch`,
-  `forms`, `encoder`, `websocket`, `handler`, `metrics`, `token`. Reuse the
-  scopes already in `git log`, and leave the scope out when a change spans
-  several.
+  `store`, `index`, `room`, `upstream`, `resolver`, `probe`, `unstored`,
+  `fetch`, `forms`, `encoder`, `websocket`, `handler`, `metrics`, `token`.
+  Reuse the scopes already in `git log`, and leave the scope out when a change
+  spans several.
 - The summary is imperative, starts in lower case, has no final period and
   keeps the whole line within 72 characters. It says what the commit does,
   not how.

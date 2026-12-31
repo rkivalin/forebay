@@ -38,6 +38,7 @@ use crate::{
         Key, MemoryDecision, Names, NotStoredReason, ObjectDecision, ObjectId, ObjectState,
         Revalidated, RouteTimes, Times, Variant,
     },
+    room::is_no_room,
     store::{CopyError, Head, Reader, Refresh, Source, Store, Writer},
     trouble::Trouble,
     unstored::{Recalled, Unstored},
@@ -74,6 +75,10 @@ pub struct Timeouts {
     /// How long after its start a fetch is late.
     pub late_after: Option<Duration>,
 }
+
+/// Why a response is not stored for which there is no room, as a token of
+/// `Cache-Status`.
+pub const NO_ROOM: &str = "no-room";
 
 /// Where a request goes, and what its route says of the response, of how long
 /// it may take and of when its object goes.
@@ -254,6 +259,9 @@ pub enum Fetched {
     },
     /// The response, for the request that started the fetch.
     NotStored(NotStored),
+    /// Nothing: there was no room to store the response, which went to the request
+    /// that started the fetch.
+    NoRoom,
     /// Nothing: there is an object, and no form of it answers this request.
     Unanswered,
     /// Nothing: the object that the fetch stored is a variant for other values
@@ -597,7 +605,8 @@ impl Fetcher {
         } = &decision
         {
             let id = ObjectId::of_request(place.id.key.clone(), names, client.headers());
-            if let Some(writer) = self.write_head(&id, *times, *coding, &response).await {
+            let written = self.write_head(&id, *times, *coding, &response).await;
+            if let Ok(writer) = written {
                 let outcome = Outcome::Stored {
                     object: writer.source(),
                     variant: id.variant.clone(),
@@ -609,7 +618,7 @@ impl Fetcher {
                     .write_body(place, &id, writer, body, from, waiters)
                     .await;
             }
-            detail = Some("store-error");
+            detail = written.err();
         }
         if let FetchDecision::Refreshed(times) = decision
             && let Some(object) = object
@@ -651,7 +660,12 @@ impl Fetcher {
             detail,
             from,
         };
-        waiters.give(response, Outcome::NotStored);
+        let outcome = if detail == Some(NO_ROOM) {
+            Outcome::NoRoom
+        } else {
+            Outcome::NotStored
+        };
+        waiters.give(response, outcome);
     }
 
     /// Notes what the response to a fetch means to what is remembered, unless the
@@ -803,15 +817,15 @@ impl Fetcher {
         }
     }
 
-    /// Starts to store a response whose body has this coding, or gives `None`
-    /// when the store does not take it.
+    /// Starts to store a response whose body has this coding, or gives the token of
+    /// `Cache-Status` for why the store does not take it.
     async fn write_head(
         &self,
         id: &ObjectId,
         times: Times,
         coding: Coding,
         response: &Response<UpstreamBody>,
-    ) -> Option<Writer> {
+    ) -> Result<Writer, &'static str> {
         let mut headers = response.headers().clone();
         // The one that came may be missing or there twice.
         headers.remove(header::CONTENT_LENGTH);
@@ -823,13 +837,15 @@ impl Fetcher {
             status: response.status(),
             headers,
         };
-        match self.store.write(id, head, coding).await {
-            Ok(writer) => Some(writer),
-            Err(error) => {
-                log_not_stored(&id.key, &error);
-                None
+        let written = self.store.write(id, head, coding).await;
+        written.map_err(|error| {
+            log_not_stored(&id.key, &error);
+            if is_no_room(&error) {
+                NO_ROOM
+            } else {
+                "store-error"
             }
-        }
+        })
     }
 
     /// Writes the body as it arrives and puts the object, which `id` names, into
@@ -1495,6 +1511,8 @@ enum Outcome {
     /// There is no object to give. The response goes to the request that
     /// started the fetch.
     NotStored,
+    /// The same, as there was no room to store the response.
+    NoRoom,
     /// There is neither an object nor a response to give.
     Nothing,
 }
@@ -1646,6 +1664,10 @@ impl Waiting {
                 Outcome::NotStored => match self.own {
                     Some(own) => Self::own_response(own).await?,
                     None => Fetched::Nothing,
+                },
+                Outcome::NoRoom => match self.own {
+                    Some(own) => Self::own_response(own).await?,
+                    None => Fetched::NoRoom,
                 },
                 Outcome::Nothing => Fetched::Nothing,
             });
@@ -1895,7 +1917,12 @@ fn log_not_removed(key: &Key, error: &io::Error) {
     );
 }
 
+/// Logs why an object is not stored, unless that is for lack of room: the store has
+/// one line for all of these.
 fn log_not_stored(key: &Key, error: &io::Error) {
+    if is_no_room(error) {
+        return;
+    }
     tracing::warn!(
         "cannot store the object of {}: {error}",
         key.without_query()
@@ -2155,6 +2182,7 @@ mod tests {
                 "nothing",
             ),
             (Outcome::Nothing, "nothing", "nothing"),
+            (Outcome::NoRoom, "no room", "no room"),
         ] {
             for (is_cut, expected) in [(false, before), (true, after)] {
                 let (_sender, receiver) = watch::channel(Some(outcome.clone()));
@@ -2170,11 +2198,13 @@ mod tests {
                     Ok(Fetched::Refreshed { from, .. }) => ("refreshed", Some(from)),
                     Ok(Fetched::Stale { failure, .. }) => ("stale", failure.map(|by| by.from)),
                     Ok(Fetched::Nothing) => ("nothing", None),
+                    Ok(Fetched::NoRoom) => ("no room", None),
                     Ok(Fetched::NotStored(_) | Fetched::Unanswered | Fetched::OfOtherValues)
                     | Err(_) => ("something else", None),
                 };
                 assert_eq!(got, expected, "{before}, purged: {is_cut}");
-                let expected = (got != "nothing").then_some(&from);
+                let has_none = matches!(got, "nothing" | "no room");
+                let expected = (!has_none).then_some(&from);
                 assert_eq!(named.as_ref(), expected, "{before}, purged: {is_cut}");
             }
         }
@@ -2275,6 +2305,7 @@ mod tests {
                         Ok(Fetched::Unanswered) => "unanswered",
                         Ok(Fetched::OfOtherValues) => "of other values",
                         Ok(Fetched::Nothing) => "nothing",
+                        Ok(Fetched::NoRoom) => "no room",
                         Err(NoResponse::NotInTime) => "no response",
                         Err(_) => "another reason",
                     },
@@ -2722,7 +2753,7 @@ mod tests {
     async fn add_brotli(store: &Store, id: &ObjectId, now: SystemTime) {
         let object = store.read(id).await.unwrap().unwrap();
         let body = object.body_number().unwrap();
-        let mut form = store.write_form(Coding::Brotli).await.unwrap();
+        let mut form = store.write_form(Coding::Brotli, id, 0).await.unwrap();
         form.write("brotli".into()).await.unwrap();
         let added = store.add_form(id, body, form, now, |_| true).await;
         assert_eq!(added.unwrap(), Addition::Added);

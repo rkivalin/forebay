@@ -40,6 +40,7 @@ use crate::{
     handler::Handler,
     metrics,
     policy::Coding,
+    room::{Disk, Room, SystemDisk},
     route,
     store::{Head, Store},
     token::Token,
@@ -153,17 +154,30 @@ pub async fn start(
     clock: Clock,
     encoder: encoder::Start,
 ) -> io::Result<Server> {
+    start_on_disk(config, socket, clock, encoder, Arc::new(SystemDisk)).await
+}
+
+/// The same with a disk that is not that of the system, such as one that refuses
+/// what a test says.
+pub async fn start_on_disk(
+    config: Config,
+    socket: Option<net::TcpListener>,
+    clock: Clock,
+    encoder: encoder::Start,
+    disk: Arc<dyn Disk>,
+) -> io::Result<Server> {
     let place = Place::new(config.listen, socket).map_err(io::Error::other)?;
     let purge_token = purge_token(&config)?;
     let now = clock();
     let of_start = OfStart::new(&config);
     let cache = config.cache;
+    let room = Room::new(cache.size, cache.min_free, clock.clone(), disk);
     let routes = config.routes.clone();
     let open = move || {
         let order =
             |key: &str| route::find_of_key(&routes, key).map(|at| routes[at].eviction_order);
         let coding = |head: &Head| Coding::of_body(&head.headers);
-        Store::open(&cache.dir, cache.size, now, order, coding, forms::next_form)
+        Store::open(&cache.dir, room, now, order, coding, forms::next_form)
     };
     let (store, without_form) = spawn_blocking(open)
         .await

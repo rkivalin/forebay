@@ -164,7 +164,7 @@ fn check_buckets(text: &str, name: &str, labels: &str, count: f64) {
 }
 
 /// `routes` with metrics on a free port.
-fn with_metrics(routes: &str) -> String {
+pub fn with_metrics(routes: &str) -> String {
     format!("metrics = {{ listen = \"127.0.0.1:0\" }}\n{routes}")
 }
 
@@ -179,7 +179,7 @@ async fn metrics(forebay: &Forebay) -> Metrics {
 }
 
 /// Checks the values of these series.
-async fn check(forebay: &Forebay, expected: &[(&str, f64)]) {
+pub async fn check(forebay: &Forebay, expected: &[(&str, f64)]) {
     let metrics = metrics(forebay).await;
     for (series, value) in expected {
         assert_eq!(metrics.get(series), Some(*value), "{series}");
@@ -754,6 +754,7 @@ async fn the_store_says_what_it_has_and_what_it_removed_for_room() {
             ("store_bytes", 0.0),
             ("store_size_bytes", 20_000_000.0),
             ("store_evicted_objects_total", 0.0),
+            ("store_refused_responses_total", 0.0),
             (r#"store_errors_total{kind="read"}"#, 0.0),
             (r#"store_errors_total{kind="write"}"#, 0.0),
         ],

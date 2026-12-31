@@ -79,6 +79,7 @@ token     the token of a purge: its file, and whether a request has it
 policy    the rules of RFC 9111 as functions: no I/O, the time is an argument
 store     the object files
 index     what is stored, in memory: times, sizes, variants, eviction
+room      whether there is room for a file, on the disk and next to `size` (§8)
 upstream  the addresses of the upstreams, their order, which of them are down
 resolver  the lookup of a name, and the addresses that it had last (§7)
 probe     the probes: when one is sent, and which addresses fail them
@@ -119,7 +120,8 @@ decision and never the code that acts on it. The first such settings are the
 decision on a response takes.
 
 The time comes from a clock that is handed in. A test moves it by a month
-without waiting.
+without waiting. The disk is handed in too: what is free on it, the
+reservation, the writes and the syncs. A test has it full without filling one.
 
 `server` gives `handler` a request and what it knows of the connection:
 the peer's address and whether the listener is trusted. Another kind of
@@ -260,7 +262,13 @@ late_after = "8s"
   directory.
 - `size` bounds the sum of the sizes of the object files, and has no
   default. 1 GB is 1000000000 bytes, and `GiB` is accepted too. A response
-  whose body is larger than a tenth of `size` is not stored (§6).
+  whose body is larger than a tenth of `size` is not stored (§6). While files
+  are written, all of them may have about a fifth more (§8).
+- `min_free` is how much of the file system that has `dir` forebay leaves
+  free, whoever uses the rest (§8). It is written as `size` is and is 500 MB
+  unless the file says otherwise, and `"0"` turns it off. What counts as
+  free is what a process without privileges can still use (`f_bavail` of
+  `statvfs`), and not the blocks that the file system keeps for root.
 - Without `[purge]` nothing can be purged. The token is what the file
   holds, without a newline at its end.
 - `listen` of `[metrics]` is the address where forebay tells its metrics
@@ -641,6 +649,10 @@ When the head of the response has arrived, the fetch is one of these:
   response: that the response to one reader may not be stored, as one with
   `Set-Cookie`, says nothing about what the others were sent. What the
   fetch was for is remembered (below).
+
+  A response that may be stored and that there is no room for (§8) goes the
+  same way, and the object that was there is removed for the same reason.
+  Only that is not remembered: the room says nothing about the URL.
 - **Failed.** No response came: the connection did not open, broke or
   timed out. A 500, 502, 503 or 504 is a failure too. The object that was
   there stays in every case. Who waits gets the object if its if-error time
@@ -760,8 +772,8 @@ another's response and then for that of their own.
   validator and gets a 304 forgets nothing. An origin that names the `Vary` on
   both kinds of response has none of this.
 - A response is not remembered whose head may be stored and of which nothing
-  is in the store all the same: its body grew too large (below), or the store
-  did not take it.
+  is in the store all the same: its body grew too large (below), there was no
+  room for it, or the store did not take it.
 
 It goes by the values and not by the key alone for a page with `Vary: Cookie`
 that is stored for the reader without a cookie and not for one who is signed
@@ -786,7 +798,9 @@ there are.
 A fetch that fails after the body began removes its temporary file, and
 the clients that read it lose their connection: the response that they
 were promised cannot be completed. It is a failure like the others, and
-the object that was there stays.
+the object that was there stays. A write that fails, as on a full disk, ends a
+fetch in the same way, and then nothing is stored for a while (§8), so that the
+next requests get their responses.
 
 A body without a `Content-Length` that grows larger than a tenth of `size`
 is still written to its end, for those who read it. Then its file is removed
@@ -1087,9 +1101,10 @@ Those who wait for the fetch do not wait for the copy. They read the old file,
 which is whole, with the new head and the forms that stay. The copy takes the
 name by the rule for the job (below): only if the object did not change
 meanwhile, in up to three tries. If it cannot be written, that is logged, and
-the object stays as it was. The name of the new file is not synced. So a
-power failure just after may bring the old file back with its times, as it
-may when a new response takes the place of an object or one is removed (§9).
+the object stays as it was, also where there is no room for it (below). The
+name of the new file is not synced. So a power failure just after may bring the
+old file back with its times, as it may when a new response takes the place of
+an object or one is removed (§9).
 
 What a fetch stored last decides whether a key has an object without names
 or variants, and by which list (§2). When the object that a fetch wrote gets
@@ -1173,6 +1188,94 @@ object gets that of the route that takes its key, and goes before all
 others when no route does. So after a configuration that was read again
 (§10), an object that no request asks for keeps the number that it had
 until the next start.
+
+**No response is promised from a file that has no place.** Before a file is
+made under `tmp/`, and so before a client gets the head of a response from it,
+`room` looks whether there is room. Where there is none, nothing is stored:
+the response goes to its clients as one that may not be stored (§7), and no
+connection breaks. There is room when all of this holds:
+
+- No write has failed in the last 10 seconds (below).
+- The object files, together with what the files under `tmp/` have or have
+  reserved, are no more than a tenth above `size`. The new file is not
+  counted. As a body with a length is at most a tenth of `size` (§6), all files
+  together stay below about 1.2 times `size`, but for bodies without a length,
+  which count as they grow, and the copy of an object with several forms, which
+  may be longer than that. Without this bound many responses at once outrun
+  the eviction, which begins only when one has ended.
+- The file with its whole length fits on the disk and leaves `min_free` (§4)
+  free. forebay asks what is free, evicts where that is too little (below), and
+  then reserves the length with `fallocate`, so that no other program can take
+  the room while the body arrives. When the file is complete, or is given up,
+  it gives back what it did not use. A file system without `fallocate` has the
+  look alone: glibc's way around it, which writes the whole file with zeros, is
+  not used. Where the system does not say what is free, that is logged at the
+  start, and the reservation alone decides.
+
+Where `min_free` is not below the size of the whole file system, nothing can be
+stored and a start removes all objects, as the floor asks for. The start logs
+that, with both numbers.
+
+A body without a `Content-Length` has nothing to reserve. It needs `min_free`
+and room for its head at the start, and may use up the room of `min_free` while
+it is written. **Not done**: a bound for such a body. A very long one is
+written to its end (§7), so it can use up the floor and then fill the disk.
+
+**When a write fails all the same**, or a sync, that of an attribute too, a
+rename or a new file as the disk is full or the quota is used up, forebay
+stores nothing for 10 seconds. The clients that read the file lose their
+connection, as the response cannot be completed. The requests after them are
+passed and get theirs, where each would otherwise break in the same way.
+
+A disk may be full whatever is free on it, as when the file system can have no
+more files, when a quota is used up, or when a body without a length needs more
+than there is. So after `ENOSPC` or `EDQUOT` the first file that is to be
+written after the 10 seconds has forebay remove objects first, in the order
+above: a tenth of them, by their number and by their sizes, and at least as
+much as the file had that failed with the part that was refused. That is done
+once for a failure. Where nothing was stored since the last time, that was no
+help, and it is a hundredth in place of a tenth. Nothing is removed for a body
+that is longer than one that is stored: it would not be stored with that room
+either.
+
+**Eviction for `min_free`** removes objects in the order above until enough is
+free. forebay does so when a new file needs the room, and looks at the floor
+after each object that is stored and at the start. If something else fills the
+disk, the cache shrinks to what fits, down to nothing, and goes on with what is
+left. Nothing polls the disk, and a hit does not ask. Free space is not only
+forebay's, and what a removal brings may come late or never, so an eviction is
+bounded:
+
+- It removes no more than what is missing, by the sizes of the files, and a
+  hundredth of the cache. That is so that not every response has the whole
+  index read. It ends sooner when the disk shows that there is enough.
+- A file that was removed and that a client of forebay still reads is counted
+  as free that comes back, for 10 seconds from its removal: nothing more is
+  removed for that room, and until it is there the new response is not stored.
+  After that the room counts as used by someone else. So a client that stands
+  still costs the cache as much as the files have that it holds, once, and not
+  more however long it stays. Where the next to go is such a file too, its 10
+  seconds follow: responses that need the room may not be stored for that long
+  for each of them.
+- When an eviction brought no more than a quarter of what it removed, as the
+  file system frees later or others write as fast, there is no other one for
+  free space in the next 10 seconds. The files that would need one are not
+  stored meanwhile.
+- Where even an empty cache would leave too little for a file, nothing is
+  removed for it, but only for the floor.
+
+An empty cache has nothing to remove, and each response then costs a few calls
+of `statvfs`. The look, the eviction and the reservation are one step, so that
+no two responses take the same room, and a client may wait for them before it
+gets its head. Hits do not wait: of the threads of tokio in which files are
+opened and read, those that make a file take no more than 64 at once. Where the
+reservation is refused though the disk has the room, as for a quota, forebay
+evicts as much as the file needs and tries once more.
+
+The files that forebay writes on its own keep to the same rules: a form that a
+job makes, and the copy of an object that gets one or that a 304 has copied.
+The object that is copied is not evicted for its own copy. Without room there is
+no copy, and the object stays as it is.
 
 forebay gives an object an identity form when the origin's form has a
 coding and the `Cache-Control` has no `no-transform`, whatever the status,
@@ -1264,8 +1367,10 @@ again from the refreshed object, up to three times in all, and then gives it
 up: the 304 has queued it again. A response that replaced the object, and
 any removal of it, whatever removed it, wins at any time since the job read
 the body, and so does a 304 after which the object is not to have the form:
-the form is dropped. A job that fails, as on a full disk, is logged, and the
-object waits until something queues it again (below).
+the form is dropped. A job that fails is logged, unless that is for lack of
+room (§10), and the object waits until something queues it again (below). So a
+form that had no room is made when a request asks for it once there is some. A
+job tries it once for each time that the object is queued, and never by itself.
 
 The Brotli form is kept whatever its size. One that is not smaller than the
 identity form is never sent (§5), and as it is there, the object is not
@@ -1337,7 +1442,11 @@ one that came during the fetch (§7). An object that came during a fetch that
 then failed or is late has `detail=stale-if-error` as the one before it
 would, also where it is fresh. A request that is passed for what forebay
 remembers of a response that was not stored (§7) has `fwd=bypass` with
-`detail=remembered`, and the log says a pass. A response that forebay makes
+`detail=remembered`, and the log says a pass. A response that is not stored for
+lack of room (§8) has the `fwd` of a miss or of a stale object with
+`detail=no-room`, and so has that of each request that waited for it and is
+passed, unless its own response has another reason not to be stored. The log
+says a pass for all of these. A response that forebay makes
 itself, such as the 404 without a route, has none.
 
 forebay logs one line for each request on standard error: the method,
@@ -1400,6 +1509,13 @@ nothing more of that until it has sent one. When a name cannot be looked up
 (§7) it logs why and whether the last addresses are used, and nothing more of
 that until a lookup ends in its time again, which gives a line too.
 
+When something is not stored for lack of room (§8) forebay logs that once, with
+the reason: too little would be free, the files are a tenth above `size`, or a
+write failed, with the error of the system. A form or a copy that has no room
+counts here too. It logs that storing goes on with the first file that has room
+10 seconds or more after the last one that had none. So small files that fit
+among large ones that do not give no line each.
+
 With `[metrics]` (§4) forebay answers a GET for `/metrics` on a listener of its
 own, in the text format of Prometheus, version 0.0.4, and any other request
 there with a 404. Whoever reaches that listener reads the metrics, which name
@@ -1420,12 +1536,13 @@ are all the metrics:
 | `forebay_store_bytes` | gauge | The sizes of their files together. |
 | `forebay_store_size_bytes` | gauge | The `size` that they may have. |
 | `forebay_store_evicted_objects_total` | counter | The objects that were removed to make room (§8), those past their keep time among them. |
+| `forebay_store_refused_responses_total` | counter | The responses that were not stored for lack of room (§8). The requests that are passed as they waited for one are not counted, nor are forms and copies. One whose write failed is an error below. |
 | `forebay_store_errors_total{kind}` | counter | What the system did not do with a file of the store: `read` for an object that could not be read or whose file is damaged (§8), and `write` for a file that could not be written or get its name and for an object that could not be removed. A file that is no object any more and could not be removed is only in the log, such as that of a variant that a new object displaced or one that a start was to remove. |
 | `forebay_fetches` | gauge | The fetches that run, but for those that a purge cut off. |
 | `forebay_websockets` | gauge | The connections of clients that carry a WebSocket. |
 | `forebay_forms_queued` | gauge | The objects that wait for a form (§8). |
 | `forebay_forms_made_total{coding}` | counter | The forms that forebay made, by `identity` and `br`. |
-| `forebay_forms_failed_total` | counter | The forms that could not be made. |
+| `forebay_forms_failed_total` | counter | The forms that could not be made, also for lack of room. |
 | `forebay_unstored_entries` | gauge | What forebay remembers of the responses that were not stored (§7). |
 | `forebay_build_info{version}` | gauge | Always 1. |
 
@@ -1539,7 +1656,8 @@ and the next start refuses it.
   out.
 - `store` is tested in a temporary directory: write, follow, replace,
   refresh, also where the attribute is refused or damaged, remove, start
-  again, and files that are cut short or damaged.
+  again, and files that are cut short or damaged. What it does without room is
+  tested with a disk whose free space and refusals the test says.
 - The jobs of `forms` are tested with an object in, for each coding of the
   origin's form, and a file with the forms that it lacked out, with a body
   that gives no identity form, with a process that ends in the middle of a
@@ -1665,12 +1783,12 @@ Each says where it would meet the code that the prototype has.
   revalidation or an error; by tag, with the time each tag was last
   purged, compared at the lookup; by prefix, by host and of everything, in
   the same way; a listener of its own.
-- **The store**: a journal of the index, so that a start reads no directory,
-  or a start that listens at once and reads the directory behind; the heads
-  and the small bodies of what is used most in memory; reads that take no
-  thread when the page is in memory; a floor of free space; another order of
-  eviction, such as SIEVE; the most variants of a key as a setting; parts of
-  an object stored without the whole.
+- **The store**: a journal of the index, so that a start reads no directory, or
+  a start that listens at once and reads the directory behind; the heads and
+  the small bodies of what is used most in memory; reads that take no thread
+  when the page is in memory; a bound for a body without a length that uses up
+  the floor of free space; another order of eviction, such as SIEVE; the most
+  variants of a key as a setting; parts of an object stored without the whole.
 - **HTTP**: more statuses; several ranges in one request; a `Range` with an
   `If-Match` or an `If-Unmodified-Since` answered from an object that has
   that very validator; an object made stale by a POST to its URL;

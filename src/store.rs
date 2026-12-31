@@ -8,13 +8,10 @@ use std::{
     fmt::{self, Display, Formatter},
     fs::{self, File, FileType, TryLockError},
     hash::{BuildHasher, RandomState},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Seek, SeekFrom},
     mem,
     ops::{Deref, Range},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{FileExt, OpenOptionsExt},
-    },
+    os::{fd::AsRawFd, unix::fs::FileExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -32,16 +29,17 @@ use hyper::{
 use sha2::{Digest, Sha256};
 use tokio::{
     runtime::Handle,
-    sync::{self, oneshot, watch},
+    sync::{self, Semaphore, oneshot, watch},
     task::spawn_blocking,
 };
 
 use crate::{
-    index::{Index, Object, Place, Version},
+    index::{Index, Object, Place, Use, Version},
     metrics::{Counter, StoreCounts},
     policy::{
         self, Coding, Form, Key, MAX_VARIANTS, Names, ObjectId, ObjectState, Part, Times, Variant,
     },
+    room::{Lack, Room, Shortage, State, Taken, is_no_room, is_of_a_full_disk},
     trouble::Trouble,
 };
 
@@ -114,6 +112,11 @@ const MAX_PART_LENGTH: u64 = 64 << 10;
 /// The most that a writer copies at once.
 const MAX_COPY_LENGTH: u64 = 1 << 20;
 
+/// How many files are made at once. It is much less than the threads that tokio has
+/// for work that blocks, 512, so that a hit gets one while all of these wait for an
+/// eviction.
+const MAX_CREATING: usize = 64;
+
 /// The file that marks a directory as a cache of forebay. A store holds the
 /// lock on it as long as it is open.
 const MARK: &str = "forebay_marker";
@@ -151,10 +154,12 @@ pub struct Store {
 impl Store {
     /// Opens the store in `dir`, and makes the directory if there is none.
     ///
-    /// When the sizes of the objects together pass `size` in bytes, the store
+    /// When the sizes of the objects together pass the size of `room`, the store
     /// removes objects until they are at nine tenths of it: first those past
     /// their keep time, then those with the lowest `eviction_order`, and among
-    /// these the ones that were used longest ago. It logs how much it removed.
+    /// these the ones that were used longest ago. It does so in the same order when
+    /// less than the `min_free` of `room` is free on the disk, until there is that
+    /// and a hundredth of the objects more. It logs how much it removed.
     /// A file that the system does not let it remove is logged and stays, and
     /// the next object goes in its place.
     ///
@@ -183,11 +188,11 @@ impl Store {
     /// of more than [`MAX_VARIANTS`] of a key it removes those that were born
     /// first. A file that the system does not let it read or remove is
     /// logged and left alone, and is not in the store. Then it logs what it
-    /// found, and makes room when that passes `size`. It blocks until all of
+    /// found, and makes room when there is too little. It blocks until all of
     /// this is done.
     pub fn open<T>(
         dir: &Path,
-        size: u64,
+        room: impl Into<Room>,
         now: SystemTime,
         eviction_order: impl Fn(&str) -> Option<i32>,
         origin_coding: impl Fn(&Head) -> Option<Coding>,
@@ -195,11 +200,12 @@ impl Store {
     ) -> io::Result<(Self, Vec<(ObjectId, T)>)> {
         let lock = lock(dir)?;
         let (changes, changed) = mpsc::channel();
+        let room = Arc::new(room.into().in_dir(dir.to_owned()));
         let files = Files {
             objects: dir.join("objects"),
             tmp: dir.join("tmp"),
-            size,
-            index: Index::default(),
+            index: Index::new(room.clock()),
+            room,
             #[cfg(test)]
             before_opening: Mutex::default(),
             #[cfg(test)]
@@ -213,6 +219,8 @@ impl Store {
             names: sync::Mutex::default(),
             syncs: AtomicUsize::new(0),
             eviction: Mutex::default(),
+            removing: Mutex::default(),
+            creating: Arc::new(Semaphore::new(MAX_CREATING)),
             counts: Arc::default(),
             changes: Mutex::new(Some(changes)),
             lock: Mutex::new(Some((lock, changed))),
@@ -220,6 +228,7 @@ impl Store {
         for dir in [&files.objects, &files.tmp] {
             fs::create_dir_all(dir).map_err(|error| about("make", dir, error))?;
         }
+        files.room.check();
         let left_over = files.empty_tmp()?;
         let mut chosen = Vec::new();
         let choose = |object: &ObjectFile| {
@@ -269,7 +278,7 @@ impl Store {
 
     /// The size in bytes that the objects together may have.
     pub fn size(&self) -> u64 {
-        self.files.size
+        self.files.room.size()
     }
 
     /// How many objects are there, and the sizes of their files together.
@@ -382,8 +391,9 @@ impl Store {
         let wanted = id.clone();
         let id = id_of(id);
         // Before the file is opened, so that it is not the number of a newer
-        // body than the one that is read.
-        let Some(version) = self.files.index.version(id) else {
+        // body than the one that is read, and one that is removed before that
+        // counts as open.
+        let Some((version, in_use)) = self.files.index.version_and_use(id) else {
             return Ok(None);
         };
         let files = self.files.clone();
@@ -401,7 +411,7 @@ impl Store {
                 version,
             };
             match opened {
-                Ok(object) => Ok(object.map(|object| object.reader(named))),
+                Ok(object) => Ok(object.map(|object| object.reader(named, in_use))),
                 Err(error) => {
                     named.note(&error);
                     if is_of_a_damaged_file(&error)
@@ -423,14 +433,25 @@ impl Store {
     /// came. It is not compared with the headers, but the next
     /// [`open`](Self::open) removes an object where the two differ.
     ///
+    /// Where the head has a `Content-Length`, the whole file gets its place on the
+    /// disk before this returns, and more than so much is not to be written. It may
+    /// remove other objects to make room.
+    ///
     /// The error is of the kind `InvalidInput` when the key, the names, the values
-    /// and the headers are too large to be stored.
+    /// and the headers are too large to be stored, and is one that
+    /// [`is_no_room`] knows where there is no room. That is counted, and the log
+    /// has it once for all that is not stored at that time.
     pub async fn write(&self, id: &ObjectId, head: Head, coding: Coding) -> io::Result<Writer> {
         let form = Form {
             coding,
             length: None,
         };
-        self.create(id, head, vec![form]).await
+        let length = policy::content_length(&head.headers);
+        let writer = self.create(id, head, vec![form], length, None).await;
+        if writer.as_ref().is_err_and(is_no_room) {
+            self.files.counts.refused.add(1);
+        }
+        writer
     }
 
     /// Gives an object another head, as a 304 does, and leaves its bodies as they
@@ -532,7 +553,11 @@ impl Store {
             };
             let refreshed = current.with_head(new_head.clone(), &kept);
             let refreshed = refreshed.map_err(CopyError::NotWritten)?;
-            let writer = self.create(id, head.clone(), refreshed.forms()).await;
+            let forms = refreshed.forms();
+            let length = Some(known_length(&forms));
+            let copied = Some(id_of(id));
+            let writer = self.create(id, head.clone(), forms, length, copied);
+            let writer = writer.await;
             let mut writer = writer.map_err(CopyError::NotWritten)?;
             writer.copy_all(&refreshed).await?;
             let (id, times) = (id_of(id), head.times);
@@ -567,16 +592,25 @@ impl Store {
     }
 
     /// Starts to write a form with this coding, which is no object's yet:
-    /// [`add_form`](Self::add_form) adds it to one.
-    pub async fn write_form(&self, coding: Coding) -> io::Result<FormWriter> {
+    /// [`add_form`](Self::add_form) adds it to one, of which `size` is the
+    /// [size](Reader::size). As that takes at least as much room, this gives the
+    /// error of a lack of room where there is not as much.
+    pub async fn write_form(
+        &self,
+        coding: Coding,
+        id: &ObjectId,
+        size: u64,
+    ) -> io::Result<FormWriter> {
+        let copied = Some(id_of(id));
         let files = self.files.clone();
-        blocking(move || {
+        self.creating(move || {
             let _change = files.begin_change()?;
-            let (path, file) = noted(files.create_tmp(), &files.counts.not_written)?;
+            let (path, file, taken) = files.create_tmp(size, None, copied)?;
             Ok(FormWriter {
                 coding,
                 path: Some(path),
-                file: OpenFile::new(file, &files.counts),
+                file: OpenFile::new(file, &files, Use::default()),
+                taken,
                 length: 0,
                 is_broken: false,
             })
@@ -639,7 +673,9 @@ impl Store {
                 return Ok(Addition::CannotHave);
             }
             let head = object.head().clone();
-            let mut writer = self.create(id, head, forms).await?;
+            let length = Some(known_length(&forms));
+            let copied = Some(id_of(id));
+            let mut writer = self.create(id, head, forms, length, copied).await?;
             writer.copy_all(&object).await?;
             writer.copy_form(form).await?;
             let finish = move |file: UnfinishedFile| file.finish_copy(version, |_| ());
@@ -653,8 +689,16 @@ impl Store {
     }
 
     /// Starts to write an object with these forms. Only one that is alone may
-    /// have no length yet.
-    async fn create(&self, id: &ObjectId, head: Head, forms: Vec<Form>) -> io::Result<Writer> {
+    /// have no length yet. `length` is that of all of them together, where it is
+    /// known. `copied` is the object that they are copied from, if any.
+    async fn create(
+        &self,
+        id: &ObjectId,
+        head: Head,
+        forms: Vec<Form>,
+        length: Option<u64>,
+        copied: Option<u128>,
+    ) -> io::Result<Writer> {
         if !may_have(&forms) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -670,12 +714,28 @@ impl Store {
         };
         let id = id.clone();
         let files = self.files.clone();
-        let create = move || UnfinishedFile::create(files, id, head, forms, &meta);
-        let file = blocking(create).await?;
+        let create = move || UnfinishedFile::create(files, id, head, forms, &meta, length, copied);
+        let file = self.creating(create).await?;
         Ok(Writer {
             file,
             is_broken: false,
         })
+    }
+
+    /// Does `work`, which makes a file, in a thread where it may block. It may wait
+    /// for an eviction there, and only [`MAX_CREATING`] do so at once.
+    async fn creating<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let creating = self.files.creating.clone().acquire_owned().await;
+        let creating = creating.map_err(io::Error::other)?;
+        blocking(move || {
+            // Until the work is done, also where nobody waits for it any more.
+            let _creating = creating;
+            work()
+        })
+        .await
     }
 
     /// Removes one object, if it is there. Every other object of its key stays.
@@ -826,6 +886,10 @@ impl Writer {
         self.file.progress.send_modify(|progress| {
             progress.written += length;
         });
+        let written = self.file.progress.borrow().written;
+        self.file
+            .taken
+            .reaches(self.file.source.body_start + written);
     }
 
     /// Ends the body, and puts the object into the store, in place of the one
@@ -875,9 +939,17 @@ impl Writer {
         self.show_end();
         let change = change?;
         let files = self.file.files.clone();
+        let length = self.file.taken.bytes();
         let (ended, is_ended) = oneshot::channel();
         spawn_blocking(move || {
             let result = noted(finish(self.file), &files.counts.not_written);
+            match &result {
+                Ok(_) => files.room.has_stored(),
+                Err(error) if is_of_a_full_disk(error) => {
+                    files.room.has_failed(error, Some(length))
+                }
+                Err(_) => {}
+            }
             let is_finished = result.is_ok();
             let _ = ended.send(result);
             if is_finished {
@@ -934,6 +1006,7 @@ pub struct FormWriter {
     /// `None` once the file is removed.
     path: Option<PathBuf>,
     file: Arc<OpenFile>,
+    taken: Taken,
     length: u64,
     /// Whether a part was given and is not written, or may not be.
     is_broken: bool,
@@ -959,6 +1032,7 @@ impl FormWriter {
             let length = part.len() as u64;
             blocking(move || file.write_part(&part, position)).await?;
             self.length += length;
+            self.taken.reaches(self.length);
             self.is_broken = false;
             Ok(())
         }
@@ -1094,16 +1168,20 @@ struct OpenFile {
     offset: Mutex<()>,
     /// Those of the store, for what fails here.
     counts: Arc<StoreCounts>,
+    room: Arc<Room>,
+    in_use: Use,
     /// Which file of an object it is, once it has the name of one.
     named: OnceLock<NamedFile>,
 }
 
 impl OpenFile {
-    fn new(file: File, counts: &Arc<StoreCounts>) -> Arc<Self> {
+    fn new(file: File, files: &Files, in_use: Use) -> Arc<Self> {
         Arc::new(Self {
             file: Some(file),
             offset: Mutex::default(),
-            counts: counts.clone(),
+            counts: files.counts.clone(),
+            room: files.room.clone(),
+            in_use,
             named: OnceLock::new(),
         })
     }
@@ -1126,7 +1204,16 @@ impl OpenFile {
 
     /// Writes all of `part` from this position on.
     fn write_part(&self, part: &[u8], position: u64) -> io::Result<()> {
-        noted(self.write_all_at(part, position), &self.counts.not_written)
+        let written = self.room.disk().write(self, part, position);
+        written.inspect_err(|error| self.is_not_written(error, position + part.len() as u64))
+    }
+
+    /// Notes that it could not be written up to this length.
+    fn is_not_written(&self, error: &io::Error, length: u64) {
+        self.counts.not_written.add(1);
+        let longest = policy::largest_body(self.room.size()) + MAX_META_LENGTH as u64;
+        self.room
+            .has_failed(error, (length <= longest).then_some(length));
     }
 }
 
@@ -1140,8 +1227,11 @@ impl Deref for OpenFile {
 
 impl Drop for OpenFile {
     fn drop(&mut self) {
-        let file = self.file.take();
-        in_background(move || drop(file));
+        let (file, in_use) = (self.file.take(), self.in_use.clone());
+        in_background(move || {
+            drop(file);
+            drop(in_use);
+        });
     }
 }
 
@@ -1230,6 +1320,11 @@ impl Reader {
             ..*form
         });
         forms.collect()
+    }
+
+    /// How many bytes the file has by now.
+    pub fn size(&self) -> u64 {
+        self.source.body_start + self.source.progress.borrow().written
     }
 
     /// The number of the body that the origin sent, of which every form of the
@@ -1439,7 +1534,7 @@ fn copy(
         let mut part = vec![0; length as usize];
         match source.read_part(&mut part, start) {
             Ok(()) => {
-                target.counts.not_written.add(1);
+                target.is_not_written(&error, position + length);
                 CopyError::NotWritten(error)
             }
             Err(error) => CopyError::NotRead(error),
@@ -1455,11 +1550,11 @@ fn copy_range(
     length: u64,
 ) -> io::Result<()> {
     let _offset = source.offset.lock().unwrap_or_else(PoisonError::into_inner);
+    let disk = target.room.disk();
     let (mut source, mut target) = (&**source, &**target);
     source.seek(SeekFrom::Start(start))?;
     target.seek(SeekFrom::Start(position))?;
-    // Between two files it is `copy_file_range`, where they allow it.
-    let copied = io::copy(&mut source.take(length), &mut target)?;
+    let copied = disk.copy(source, target, length)?;
     if copied < length {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
@@ -1478,8 +1573,7 @@ type BeforeSync = Box<dyn FnMut() -> io::Result<()> + Send>;
 struct Files {
     objects: PathBuf,
     tmp: PathBuf,
-    /// What the sizes of the objects together may not pass.
-    size: u64,
+    room: Arc<Room>,
     index: Index,
     /// What a test has done just before the file of an object that is read is
     /// opened, one at each opening.
@@ -1508,6 +1602,10 @@ struct Files {
     /// while the names are locked.
     syncs: AtomicUsize,
     eviction: Mutex<Eviction>,
+    /// Held while objects are removed in their order, which one does at a time.
+    removing: Mutex<()>,
+    /// A permit for each file that may be made at once.
+    creating: Arc<Semaphore>,
     counts: Arc<StoreCounts>,
     /// Gives each change its clone, and is `None` once the store is closed.
     changes: Mutex<Option<mpsc::Sender<()>>>,
@@ -1574,11 +1672,20 @@ impl Files {
     /// Has what a file has got since it was made, its attribute too, written to the
     /// disk.
     fn sync_attribute(&self, file: &File) -> io::Result<()> {
+        let synced = noted(self.sync_all(file), &self.counts.not_written);
+        synced.inspect_err(|error| {
+            if is_of_a_full_disk(error) {
+                self.room.has_failed(error, Some(0));
+            }
+        })
+    }
+
+    fn sync_all(&self, file: &File) -> io::Result<()> {
         #[cfg(test)]
         if let Some(work) = &mut *self.before_sync.lock().unwrap() {
-            noted(work(), &self.counts.not_written)?;
+            work()?;
         }
-        noted(file.sync_all(), &self.counts.not_written)
+        file.sync_all()
     }
 
     fn path(&self, id: u128) -> PathBuf {
@@ -1668,7 +1775,7 @@ impl Files {
                         objects += 1;
                         found(&file);
                         if place.names.is_empty() {
-                            self.index.insert_with(&place, || object);
+                            self.index.insert_with(&place, &Use::default(), || object);
                         } else {
                             let of_key = variants.entry(place.key).or_default();
                             of_key.push((place, object));
@@ -1745,23 +1852,103 @@ impl Files {
                 too_many -= 1;
                 lost.push(place.id);
             } else {
-                self.index.insert_with(&place, || object);
+                self.index.insert_with(&place, &Use::default(), || object);
             }
         }
         lost
     }
 
-    /// Makes a file under `tmp/`, for one who holds a change. Only forebay's own
-    /// user can read it, as it may have the values of a variant.
-    fn create_tmp(&self) -> io::Result<(PathBuf, File)> {
+    /// Makes a file under `tmp/` where there is room for one of `size` bytes, for one
+    /// who holds a change. `reserved` is what it has of the disk from then on, if its
+    /// length is known. `copied` is an object that makes no room for it, as the file
+    /// is for a copy of that. The file is in `tmp/` as long as what this gives of the
+    /// room is taken, or longer.
+    fn create_tmp(
+        self: &Arc<Self>,
+        size: u64,
+        reserved: Option<u64>,
+        copied: Option<u128>,
+    ) -> io::Result<(PathBuf, File, Taken)> {
+        let mut state = self.room.lock();
+        let created = self.try_to_create(&mut state, size, reserved, copied);
+        match created {
+            Ok(Ok((path, file))) => {
+                self.room.goes_on(&mut state);
+                let taken = Taken::new(self.room.clone(), reserved.unwrap_or_default());
+                Ok((path, file, taken))
+            }
+            Ok(Err(lack)) => Err(self.room.refuse(&mut state, lack)),
+            Err(error) => {
+                self.counts.not_written.add(1);
+                if !is_of_a_full_disk(&error) {
+                    return Err(error);
+                }
+                drop(state);
+                self.room.has_failed(&error, Some(size));
+                Err(self.room.refuse(&mut self.room.lock(), Lack::Failed))
+            }
+        }
+    }
+
+    /// The same, or why there is no room for the file.
+    fn try_to_create(
+        self: &Arc<Self>,
+        state: &mut State,
+        size: u64,
+        reserved: Option<u64>,
+        copied: Option<u128>,
+    ) -> io::Result<Result<(PathBuf, File), Lack>> {
+        if self.room.is_paused(state) {
+            return Ok(Err(Lack::Failed));
+        }
+        if let Some(shortage) = self.room.take_shortage(state) {
+            self.evict_for_shortage(shortage, copied);
+        }
+        let stored = self.index.size();
+        if self.room.is_exceeded(stored) {
+            // Nothing that ends may be left to have this done.
+            if stored > self.room.size() {
+                self.evict_in_background();
+            }
+            return Ok(Err(Lack::Size));
+        }
+        if !self.has_free(state, size, copied) {
+            return Ok(Err(Lack::Free));
+        }
+        let (path, file) = self.create_file()?;
+        let Some(length) = reserved else {
+            return Ok(Ok((path, file)));
+        };
+        let reserved = self.room.disk().reserve(&file, length).or_else(|error| {
+            // Such as for a quota, which the free space does not show.
+            if !is_of_a_full_disk(&error) || self.removable(copied) < length {
+                return Err(error);
+            }
+            let removed = self.evict_for_free(state, length, copied, || false);
+            if removed.is_none() {
+                return Err(error);
+            }
+            let reserved = self.room.disk().reserve(&file, length);
+            state.has_evicted(reserved.is_ok(), self.room.now());
+            reserved
+        });
+        match reserved {
+            Err(error) if error.kind() != io::ErrorKind::Unsupported => {
+                log_if_left(&path, fs::remove_file(&path));
+                if is_of_a_full_disk(&error) {
+                    return Ok(Err(Lack::Free));
+                }
+                Err(error)
+            }
+            _ => Ok(Ok((path, file))),
+        }
+    }
+
+    /// Makes a file under `tmp/`.
+    fn create_file(&self) -> io::Result<(PathBuf, File)> {
         let name = RandomState::new().hash_one(());
         let path = self.tmp.join(format!("{name:016x}"));
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
+        let file = self.room.disk().create(&path)?;
         Ok((path, file))
     }
 
@@ -1850,9 +2037,9 @@ impl Files {
         }
     }
 
-    /// Makes room when the objects pass the size. When another does so
-    /// already, that one goes on until there is room for these too. Whoever
-    /// calls this holds a change, once there are any.
+    /// Makes room when the objects pass the size or too little of the disk is free.
+    /// When another does so already, that one goes on until there is room for these
+    /// too. Whoever calls this holds a change, once there are any.
     fn evict(&self, now: SystemTime) {
         let mut eviction = self.lock_eviction();
         eviction.asked = eviction.asked.max(Some(now));
@@ -1872,40 +2059,162 @@ impl Files {
         self.eviction.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Has room made for the size without waiting for it.
+    fn evict_in_background(self: &Arc<Self>) {
+        if let Ok(change) = self.begin_change() {
+            let files = self.clone();
+            in_background(move || {
+                files.evict(files.room.now());
+                drop(change);
+            });
+        }
+    }
+
     fn make_room(&self, now: SystemTime) {
+        let size = self.room.size();
+        let nine_tenths = size - size.div_ceil(10);
+        self.remove_in_order(
+            now,
+            || self.index.size() > size,
+            |_| self.index.size() <= nine_tenths,
+            None,
+        );
+        self.has_free(&mut self.room.lock(), 0, None);
+    }
+
+    /// Whether so many bytes more can be used and `min_free` is still free, once
+    /// objects are removed where it is not. This removes none where those that were
+    /// just removed and are still read will leave enough, and none for the bytes
+    /// where all of the objects would not be enough. The one that is `kept` is not
+    /// removed. It is so, too, where the system does not say what is free.
+    fn has_free(&self, state: &mut State, bytes: u64, kept: Option<u128>) -> bool {
+        let min_free = self.room.min_free();
+        let needed = min_free.saturating_add(bytes);
+        if needed == 0 {
+            return true;
+        }
+        let expected = |free: u64| free.saturating_add(self.index.leaving(self.room.recent()));
+        let found = self.room.free();
+        if found >= needed {
+            return true;
+        }
+        let stored = self.removable(kept);
+        let coming = expected(found);
+        let target = if coming.saturating_add(stored) >= needed {
+            needed
+        } else {
+            min_free
+        };
+        if coming >= target {
+            return false;
+        }
+        // Without it each response would have the whole index read.
+        let more = stored / 100;
+        let is_enough = || self.room.free() >= target.saturating_add(more);
+        let removed = self.evict_for_free(state, target - coming + more, kept, is_enough);
+        let Some(removed) = removed else {
+            return false;
+        };
+        let found = self.room.free();
+        // Others may have used some of it meanwhile.
+        let has_brought = expected(found).saturating_sub(coming) > removed / 4;
+        state.has_evicted(has_brought, self.room.now());
+        found >= needed
+    }
+
+    /// The sum of the sizes of all objects but the one that is `kept`.
+    fn removable(&self, kept: Option<u128>) -> u64 {
+        let of_kept = kept.and_then(|id| self.index.get(id));
+        let of_kept = of_kept.map_or(0, |object| object.size);
+        self.index.size().saturating_sub(of_kept)
+    }
+
+    /// Removes objects of `bytes` together, or fewer where that `is_enough`, and gives
+    /// the sum of their sizes. It does not, and gives `None`, where that was in vain
+    /// just before.
+    fn evict_for_free(
+        &self,
+        state: &State,
+        bytes: u64,
+        kept: Option<u128>,
+        is_enough: impl Fn() -> bool,
+    ) -> Option<u64> {
+        if self.room.was_in_vain(state) {
+            return None;
+        }
+        let is_done = |removed: &Removed| removed.bytes >= bytes || is_enough();
+        let removed = self.remove_in_order(self.room.now(), || true, is_done, kept);
+        Some(removed.bytes)
+    }
+
+    /// Removes objects as the disk was full whatever is free on it: a tenth of them,
+    /// by their number and by their sizes, or a hundredth where nothing was stored
+    /// since that was last done, and as much as the file was to have in each case.
+    fn evict_for_shortage(&self, shortage: Shortage, kept: Option<u128>) {
+        let part = if shortage.is_new { 10 } else { 100 };
+        let (objects, bytes) = self.index.count_and_size();
+        let objects = (objects as u64).div_ceil(part);
+        let bytes = shortage.length.max(bytes.div_ceil(part));
+        let is_done = |removed: &Removed| removed.objects >= objects && removed.bytes >= bytes;
+        self.remove_in_order(self.room.now(), || true, is_done, kept);
+    }
+
+    /// Removes objects in the order in which they are to go, where that `is_needed`
+    /// and until it `is_done`, which gets what was removed. The one that is `kept`
+    /// stays.
+    fn remove_in_order(
+        &self,
+        now: SystemTime,
+        is_needed: impl Fn() -> bool,
+        is_done: impl Fn(&Removed) -> bool,
+        kept: Option<u128>,
+    ) -> Removed {
+        let removing = self.removing.lock();
+        let _removing = removing.unwrap_or_else(PoisonError::into_inner);
         // A change to the index that waited for the ranks would have every
         // lookup wait behind it.
         let names = self.lock_names();
-        if self.index.size() <= self.size {
-            return;
+        if !is_needed() {
+            return Removed::default();
         }
         let ranks = self.index.ranks(now);
         drop(names);
         let mut queue = ranks.queue();
-        let nine_tenths = self.size - self.size.div_ceil(10);
-        let (mut objects, mut bytes) = (0_u64, 0);
+        let mut removed = Removed::default();
         loop {
             let _names = self.lock_names();
-            if self.index.size() <= nine_tenths {
+            if is_done(&removed) {
                 break;
             }
             let Some((id, size)) = queue.pop() else {
                 break;
             };
+            if kept == Some(id) {
+                continue;
+            }
             match self.take_name(id) {
                 Ok(()) => {
-                    objects += 1;
-                    bytes += size;
+                    removed.objects += 1;
+                    removed.bytes += size;
                 }
                 Err(error) => tracing::warn!("{}", about("remove", &self.path(id), error)),
             }
         }
+        let Removed { objects, bytes } = removed;
         if objects > 0 {
             self.counts.evicted.add(objects);
             let left = self.index.size();
             tracing::info!(objects, bytes, left, "made room in the store");
         }
+        removed
     }
+}
+
+/// What an eviction has removed: how many objects, and the sum of their sizes.
+#[derive(Default)]
+struct Removed {
+    objects: u64,
+    bytes: u64,
 }
 
 /// A file under `tmp/`. It is removed when this is dropped, and the readers
@@ -1920,6 +2229,7 @@ struct UnfinishedFile {
     is_in_tmp: bool,
     source: Source,
     progress: watch::Sender<Progress>,
+    taken: Taken,
 }
 
 impl UnfinishedFile {
@@ -1929,15 +2239,20 @@ impl UnfinishedFile {
         head: Head,
         forms: Vec<Form>,
         meta: &[u8],
+        length: Option<u64>,
+        copied: Option<u128>,
     ) -> io::Result<Self> {
         let _change = files.begin_change()?;
-        let (tmp_path, file) = noted(files.create_tmp(), &files.counts.not_written)?;
-        let file = OpenFile::new(file, &files.counts);
+        let start = [&encode_header(meta.len(), &forms)[..], meta].concat();
+        let start_length = start.len() as u64;
+        let whole = length.map(|length| start_length.saturating_add(length));
+        let (tmp_path, file, taken) =
+            files.create_tmp(whole.unwrap_or(start_length), whole, copied)?;
+        let file = OpenFile::new(file, &files, Use::default());
         let (progress, receiver) = watch::channel(Progress {
             written: 0,
             is_complete: false,
         });
-        let start = [&encode_header(meta.len(), &forms)[..], meta].concat();
         let unfinished = Self {
             files,
             place: place(id.key.as_str().as_bytes(), &id.variant),
@@ -1947,15 +2262,22 @@ impl UnfinishedFile {
             source: Source {
                 file,
                 head: Arc::new(head),
-                body_start: start.len() as u64,
+                body_start: start_length,
                 forms: forms.into(),
                 version: None,
                 progress: receiver,
             },
             progress,
+            taken,
         };
-        unfinished.source.file.write_part(&start, 0)?;
-        Ok(unfinished)
+        let written = unfinished.source.file.write_part(&start, 0);
+        match written {
+            Err(error) if is_of_a_full_disk(&error) => {
+                let room = &unfinished.files.room;
+                Err(room.refuse(&mut room.lock(), Lack::Failed))
+            }
+            written => written.map(|()| unfinished),
+        }
     }
 
     /// Gives the file its name in the store, within a change, and removes what the
@@ -1965,15 +2287,17 @@ impl UnfinishedFile {
         let files = self.files.clone();
         let _names = files.lock_names();
         self.rename()?;
-        let displaced = files.index.insert_with(&self.place, || Object {
-            size,
-            state: ObjectState {
-                times: self.source.head.times,
-                failed: None,
-            },
-            last_used: now,
-            eviction_order: Some(eviction_order()),
-        });
+        let displaced = files
+            .index
+            .insert_with(&self.place, &self.source.file.in_use, || Object {
+                size,
+                state: ObjectState {
+                    times: self.source.head.times,
+                    failed: None,
+                },
+                last_used: now,
+                eviction_order: Some(eviction_order()),
+            });
         self.note_name();
         for id in displaced {
             let path = files.path(id);
@@ -1999,7 +2323,8 @@ impl UnfinishedFile {
                     work();
                 }
                 self.rename()?;
-                files.index.resize(self.place.id, size);
+                let file = &self.source.file.in_use;
+                files.index.resize(self.place.id, file, size);
                 note(&files.index);
                 return Ok(Named::Yes);
             }
@@ -2025,11 +2350,15 @@ impl UnfinishedFile {
         if forms[0].length.is_none() {
             file.write_all_at(&written.to_le_bytes(), FIRST_LENGTH_AT)?;
         }
-        file.sync_data()?;
+        let size = body_start + written;
+        if self.taken.bytes() > size {
+            file.set_len(size)?;
+        }
+        self.files.room.disk().sync(file)?;
         if let Some(dir) = self.files.path(self.place.id).parent() {
             fs::create_dir_all(dir)?;
         }
-        Ok(body_start + written)
+        Ok(size)
     }
 
     /// Gives the file its name for one who holds the lock of the names.
@@ -2061,9 +2390,12 @@ impl Drop for UnfinishedFile {
         }
         let path = mem::take(&mut self.tmp_path);
         let progress = self.progress.clone();
+        let (files, in_use) = (self.files.clone(), self.source.file.in_use.clone());
+        let taken = self.taken.take();
         in_background(move || {
             log_if_left(&path, fs::remove_file(&path));
-            drop(progress);
+            files.index.leaves(&in_use, taken.bytes());
+            drop((progress, taken));
         });
     }
 }
@@ -2131,11 +2463,12 @@ impl ObjectFile {
         self.key == id.key.as_str().as_bytes() && self.variant == id.variant
     }
 
-    /// `named` has the version of the object before this was opened.
-    fn reader(self, named: NamedFile) -> Reader {
+    /// `named` has the version of the object before this was opened, and `in_use` is
+    /// that of its file then.
+    fn reader(self, named: NamedFile, in_use: Use) -> Reader {
         let progress = whole(self.size - self.body_start);
         let version = named.version;
-        let file = OpenFile::new(self.file, &named.files.counts);
+        let file = OpenFile::new(self.file, &named.files, in_use);
         let _ = file.named.set(named);
         Source {
             file,
@@ -2597,6 +2930,8 @@ mod tests {
         time::timeout,
     };
 
+    use crate::room::script::Script;
+
     use super::*;
 
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -2803,7 +3138,10 @@ mod tests {
         let id = by_cookie("/", "session=secret");
         let writer = store.write(&id, head(), Coding::Identity).await.unwrap();
         check(&store.files.tmp, 1);
-        let form = store.write_form(Coding::Brotli).await.unwrap();
+        let form = store
+            .write_form(Coding::Brotli, &key("/"), 0)
+            .await
+            .unwrap();
         check(&store.files.tmp, 2);
         writer.end(*NOW, || 0).await.unwrap();
         check(&store.files.objects, 1);
@@ -3401,7 +3739,7 @@ mod tests {
             .await
             .unwrap();
         let full = File::options().write(true).open("/dev/full").unwrap();
-        writer.file.source.file = OpenFile::new(full, &store.files.counts);
+        writer.file.source.file = OpenFile::new(full, &store.files, Use::default());
         let Err(CopyError::NotWritten(error)) = writer.copy(&mut old).await else {
             panic!("the copy cannot be written");
         };
@@ -3438,7 +3776,7 @@ mod tests {
         writer.write("new".into()).await.unwrap();
         let source = writer.source();
         let full = File::options().write(true).open("/dev/full").unwrap();
-        writer.file.source.file = OpenFile::new(full, &store.files.counts);
+        writer.file.source.file = OpenFile::new(full, &store.files, Use::default());
         let error = writer.write("more".into()).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         writer.file.source.file = source.file.clone();
@@ -3712,8 +4050,9 @@ mod tests {
         let object = store.read(&id).await.unwrap().unwrap();
         let first = File::options().write(true).open("/dev/full").unwrap();
         let mut writer = store.write(&id, head(), Coding::Identity).await.unwrap();
-        writer.file.source.file = OpenFile::new(first, &store.files.counts);
+        writer.file.source.file = OpenFile::new(first, &store.files, Use::default());
         writer.write("more".into()).await.unwrap_err();
+        store.files.room.forget();
         // It is not the system that refuses these.
         writer.write("more".into()).await.unwrap_err();
         writer.end(*NOW, || 0).await.unwrap_err();
@@ -3726,8 +4065,9 @@ mod tests {
         // A copy that finds out which side it was.
         let full = File::options().write(true).open("/dev/full").unwrap();
         let (mut writer, mut bodies) = copying(&store, &id, head(), &object).await;
-        writer.file.source.file = OpenFile::new(full, &store.files.counts);
+        writer.file.source.file = OpenFile::new(full, &store.files, Use::default());
         writer.copy(&mut bodies).await.unwrap_err();
+        store.files.room.forget();
         assert_eq!(failures(&store), (0, 2), "a copy to a full disk");
         let (mut writer, mut bodies) = copying(&store, &id, head(), &object).await;
         File::options()
@@ -3757,7 +4097,12 @@ mod tests {
 
         fs::remove_dir_all(&store.files.tmp).unwrap();
         assert!(store.write(&id, head(), Coding::Identity).await.is_err());
-        assert!(store.write_form(Coding::Brotli).await.is_err());
+        assert!(
+            store
+                .write_form(Coding::Brotli, &key("/"), 0)
+                .await
+                .is_err()
+        );
         assert_eq!(failures(&store), (3, 6), "files that cannot be made");
     }
 
@@ -3868,7 +4213,7 @@ mod tests {
 
     /// A form with this coding and this body, which is no object's yet.
     async fn form_in(store: &Store, coding: Coding, body: &[u8]) -> FormWriter {
-        let mut form = store.write_form(coding).await.unwrap();
+        let mut form = store.write_form(coding, &key("/"), 0).await.unwrap();
         for part in body.chunks(50_000) {
             form.write(Bytes::copy_from_slice(part)).await.unwrap();
         }
@@ -5002,7 +5347,7 @@ mod tests {
         assert!(cut.write("more".into()).await.is_err());
         let mut full = brotli_form(&store, b"brotli").await;
         let device = File::options().write(true).open("/dev/full").unwrap();
-        full.file = OpenFile::new(device, &store.files.counts);
+        full.file = OpenFile::new(device, &store.files, Use::default());
         let error = full.write("more".into()).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         for form in [cut, full] {
@@ -5046,7 +5391,7 @@ mod tests {
             .await;
         let error = added.unwrap_err();
         assert_eq!(error.to_string(), "the store is closed");
-        let written = store.write_form(Coding::Brotli).await;
+        let written = store.write_form(Coding::Brotli, &key("/"), 0).await;
         assert!(written.is_err());
         assert!(tree(dir.path()) == before);
     }
@@ -5108,7 +5453,10 @@ mod tests {
         head: Head,
         object: &Reader,
     ) -> (Writer, Reader) {
-        let writer = store.create(key, head, object.forms()).await.unwrap();
+        let writer = store
+            .create(key, head, object.forms(), None, None)
+            .await
+            .unwrap();
         (
             writer,
             object.source.reader_of(0..object.source.forms.len()),
@@ -6696,7 +7044,7 @@ mod tests {
                 eviction_order: None,
             };
             let place = place(id.key.as_str().as_bytes(), &id.variant);
-            files.index.insert_with(&place, || object);
+            files.index.insert_with(&place, &Use::default(), || object);
         };
         add(&ids[0]);
         let removal = Waiter::default();
@@ -6933,7 +7281,7 @@ mod tests {
             let ending = thread::spawn(move || {
                 runtime_with_one_thread().block_on(put_small(&ending, "/a", head(), after(10)));
             });
-            spin_until(|| files.index.size() > files.size);
+            spin_until(|| files.index.size() > files.room.size());
             let closing = thread::spawn(move || {
                 runtime_with_one_thread().block_on(store.close());
                 store
@@ -7028,14 +7376,21 @@ mod tests {
         let size = 10 * small_size();
         for round in 0..100 {
             let store = open_sized(&dir, size);
-            let mut ends = JoinSet::new();
-            let barrier = Arc::new(Barrier::new(WRITERS));
+            let mut writers = Vec::new();
             for i in 0..WRITERS {
-                let mut writer = store
+                let writer = store
                     .write(&key(&format!("/{i}")), head(), Coding::Identity)
-                    .await
-                    .unwrap();
+                    .await;
+                let Ok(mut writer) = writer else {
+                    // Those before it and what is there have taken the room.
+                    break;
+                };
                 writer.write("body".into()).await.unwrap();
+                writers.push(writer);
+            }
+            let barrier = Arc::new(Barrier::new(writers.len()));
+            let mut ends = JoinSet::new();
+            for writer in writers {
                 let barrier = barrier.clone();
                 ends.spawn(async move {
                     barrier.wait().await;
@@ -7949,5 +8304,640 @@ mod tests {
         put(&store, &fits, head(), &[b"body"]).await;
         drop(store);
         check_objects(&open(&dir), &[fits]);
+    }
+
+    /// A store on a disk that is scripted, with a clock that stands still.
+    struct Scripted {
+        store: Store,
+        disk: Arc<Script>,
+        clock: Arc<Mutex<SystemTime>>,
+        _dir: TempDir,
+    }
+
+    /// The length of the body of one that `Scripted` puts.
+    const LENGTH: u64 = 1000;
+
+    /// The head of an object with a body of this length.
+    fn sized(length: u64) -> Head {
+        let mut head = head();
+        head.headers.insert(header::CONTENT_LENGTH, length.into());
+        head
+    }
+
+    /// The size of the file of one that `Scripted` puts.
+    fn unit() -> u64 {
+        let meta = encode_meta(&key(SMALL[0]), &sized(LENGTH)).unwrap();
+        (HEADER_LENGTH + meta.len()) as u64 + LENGTH
+    }
+
+    impl Scripted {
+        /// The numbers are of files that `put` stores. The first `there` of `SMALL`
+        /// are stored.
+        async fn new(size: u64, min_free: u64, place: u64, there: usize) -> Self {
+            let dir = TempDir::new().unwrap();
+            let disk = Script::new(place * unit());
+            let clock = Arc::new(Mutex::new(after(100)));
+            let time = clock.clone();
+            let room = Room::new(
+                size * unit(),
+                min_free * unit(),
+                Arc::new(move || *time.lock().unwrap()),
+                disk.clone(),
+            );
+            let (store, _) = Store::open(
+                dir.path(),
+                room,
+                *NOW,
+                |_| None,
+                coding_by_header,
+                |_, _| None::<()>,
+            )
+            .unwrap();
+            let scripted = Self {
+                store,
+                disk,
+                clock,
+                _dir: dir,
+            };
+            for i in 0..there {
+                scripted.put(i).await.unwrap();
+            }
+            assert_eq!(scripted.left(), SMALL[..there]);
+            scripted
+        }
+
+        /// Stores the one of `SMALL` with this number, used later than those before.
+        async fn put(&self, i: usize) -> io::Result<()> {
+            let holders = || Arc::strong_count(&self.store.files);
+            let before = holders();
+            let mut writer = self.start(i).await?;
+            writer.write(vec![b'a'; LENGTH as usize].into()).await?;
+            writer.end(after(i), || 0).await?;
+            // The eviction begins only after the end is told.
+            spin_until(|| holders() <= before);
+            Ok(())
+        }
+
+        async fn start(&self, i: usize) -> io::Result<Writer> {
+            self.start_with(SMALL[i], sized(LENGTH)).await
+        }
+
+        async fn start_with(&self, name: &str, head: Head) -> io::Result<Writer> {
+            let id = key(name);
+            self.store.write(&id, head, Coding::Identity).await
+        }
+
+        fn advance(&self, seconds: u64) {
+            *self.clock.lock().unwrap() += Duration::from_secs(seconds);
+        }
+
+        fn left(&self) -> Vec<&'static str> {
+            let is_there = |name: &&str| self.store.state(&key(name)).is_some();
+            let left: Vec<_> = SMALL.into_iter().filter(is_there).collect();
+            assert_eq!(files_in(&self.store.files.objects).len(), left.len());
+            left
+        }
+
+        /// The same for the one with this number, while what was removed has its place.
+        async fn is_refused_while_read(&self, i: usize, left: &[&str]) {
+            self.disk.lock().keeps_removed = true;
+            let result = self.put(i).await;
+            self.disk.lock().keeps_removed = false;
+            self.is_refused(result, left);
+        }
+
+        /// Checks that the next is not stored for lack of room, and that these are left.
+        #[track_caller]
+        fn is_refused(&self, result: io::Result<()>, left: &[&str]) {
+            assert!(is_no_room(&result.unwrap_err()));
+            assert_eq!(self.left(), left);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_floor_is_kept_by_a_removal_in_the_usual_order() {
+        let full = Scripted::new(100, 3, 10, 7).await;
+        full.store.mark_used(&key(SMALL[0]), after(20), 0);
+        full.put(7).await.unwrap();
+        // One for its place, and one so that the next needs no removal.
+        assert_eq!(full.left(), ["/0", "/3", "/4", "/5", "/6", "/7"]);
+        full.put(8).await.unwrap();
+        assert_eq!(full.left(), ["/0", "/3", "/4", "/5", "/6", "/7", "/8"]);
+        assert_eq!(full.store.counts().evicted.get(), 2);
+        assert_eq!(full.store.counts().refused.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_removed_for_a_body_that_could_not_have_its_place_then_either() {
+        let full = Scripted::new(100, 3, 10, 5).await;
+        let write = |length| full.start_with("/large", sized(length));
+        let refused = write(7 * unit()).await.map(drop);
+        full.is_refused(refused, &SMALL[..5]);
+        assert_eq!(full.store.counts().refused.get(), 1);
+        drop(write(6 * unit()).await.unwrap());
+        assert_eq!(full.left(), [] as [&str; 0]);
+    }
+
+    #[tokio::test]
+    async fn the_store_shrinks_to_what_others_leave_and_grows_again() {
+        let full = Scripted::new(100, 3, 100, 7).await;
+        full.disk.lock().place = 7 * unit();
+        full.put(7).await.unwrap();
+        assert_eq!(full.left(), ["/5", "/6", "/7"]);
+        // Not even the floor is there.
+        full.disk.lock().place = 2 * unit();
+        full.is_refused(full.put(8).await, &[]);
+        let evicted = full.store.counts().evicted.get();
+        full.disk.lock().asked = 0;
+        for _ in 0..5 {
+            full.advance(10);
+            full.is_refused(full.put(8).await, &[]);
+        }
+        assert!(full.disk.lock().asked <= 15, "it does not spin");
+        assert_eq!(full.store.counts().evicted.get(), evicted);
+        full.disk.lock().place = 4 * unit();
+        full.put(8).await.unwrap();
+        assert_eq!(full.left(), ["/8"]);
+    }
+
+    #[tokio::test]
+    async fn no_more_is_removed_for_a_while_when_the_disk_does_not_show_it() {
+        let full = Scripted::new(100, 3, 10, 7).await;
+        full.disk.lock().keeps_removed = true;
+        for _ in 0..3 {
+            full.is_refused(full.put(7).await, &SMALL[2..7]);
+        }
+        full.advance(9);
+        full.is_refused(full.put(7).await, &SMALL[2..7]);
+        full.advance(1);
+        full.is_refused(full.put(7).await, &SMALL[4..7]);
+        full.disk.lock().keeps_removed = false;
+        full.put(7).await.unwrap();
+        assert_eq!(full.left(), SMALL[4..8]);
+    }
+
+    #[tokio::test]
+    async fn others_who_use_some_of_what_was_removed_stop_no_removal() {
+        let full = Scripted::new(100, 3, 10, 7).await;
+        full.disk.lock().shrinks = 3 * unit() / 10;
+        full.is_refused(full.put(7).await, &SMALL[2..7]);
+        full.disk.lock().shrinks = 0;
+        full.put(7).await.unwrap();
+        assert_eq!(full.left(), SMALL[3..8]);
+    }
+
+    #[tokio::test]
+    async fn no_more_is_removed_while_readers_have_what_was() {
+        let full = Scripted::new(100, 3, 10, 7).await;
+        let mut readers = Vec::new();
+        for name in &SMALL[..2] {
+            readers.push(full.store.read(&key(name)).await.unwrap().unwrap());
+        }
+        full.disk.lock().keeps_removed = true;
+        for _ in 0..5 {
+            full.is_refused(full.put(7).await, &SMALL[2..7]);
+            full.advance(1);
+        }
+        drop(readers);
+        spin_until(|| full.store.files.index.leaving(|_| true) == 0);
+        full.is_refused(full.put(7).await, &SMALL[4..7]);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_read_for_long_after_its_removal_costs_its_size_once() {
+        let full = Scripted::new(100, 3, 10, 7).await;
+        let mut readers = Vec::new();
+        for name in &SMALL[..2] {
+            readers.push(full.store.read(&key(name)).await.unwrap().unwrap());
+        }
+        // What is removed and read has its place on the disk as long as it is read.
+        full.is_refused_while_read(7, &SMALL[2..7]).await;
+        full.advance(9);
+        full.is_refused_while_read(7, &SMALL[2..7]).await;
+        full.advance(1);
+        full.disk.lock().place -= 2 * unit();
+        for i in 7..11 {
+            full.put(i).await.unwrap();
+            full.advance(10);
+        }
+        assert_eq!(full.left(), SMALL[6..11], "no more than what is read");
+    }
+
+    #[tokio::test]
+    async fn a_file_without_a_name_that_is_read_is_about_to_leave_its_place() {
+        let full = Scripted::new(100, 0, 100, 0).await;
+        let writer = full.start(0).await.unwrap();
+        let reader = writer.source().reader();
+        drop(writer);
+        let index = &full.store.files.index;
+        spin_until(|| index.leaving(|_| true) == unit());
+        assert!(!full.store.files.room.is_exceeded(110 * unit()));
+        drop(reader);
+        spin_until(|| index.leaving(|_| true) == 0);
+    }
+
+    #[tokio::test]
+    async fn a_body_has_its_place_before_it_is_written_and_gives_back_the_rest() {
+        let full = Scripted::new(100, 0, 100, 0).await;
+        let mut writer = full.start(0).await.unwrap();
+        assert_eq!(full.disk.lock().reserved, BTreeSet::from([unit()]));
+        writer.write("short".into()).await.unwrap();
+        writer.end(after(0), || 0).await.unwrap();
+        assert_eq!(full.store.files.index.size(), unit() - LENGTH + 5);
+        assert_eq!(stored(&full.store, &key("/0")).await.unwrap(), b"short");
+
+        drop(full.start_with("/1", head()).await.unwrap());
+        assert_eq!(full.disk.lock().reserved.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn what_the_disk_does_not_reserve_is_not_stored() {
+        let full = Scripted::new(100, 0, 100, 7).await;
+        full.disk.lock().reserving = Some(libc::EIO);
+        assert!(!is_no_room(&full.put(7).await.unwrap_err()));
+        full.disk.lock().reserving = Some(libc::EOPNOTSUPP);
+        full.put(7).await.unwrap();
+
+        // Whatever is removed is no help, so that is not done each time.
+        full.disk.lock().reserving = Some(libc::ENOSPC);
+        for _ in 0..3 {
+            full.is_refused(full.put(8).await, &SMALL[1..8]);
+        }
+        full.advance(10);
+        full.is_refused(full.put(8).await, &SMALL[2..8]);
+        assert_eq!(files_in(&full.store.files.tmp), BTreeSet::new());
+
+        // Here it is.
+        full.advance(10);
+        full.disk.lock().reserving = None;
+        full.disk.lock().quota = Some(6 * unit());
+        full.put(8).await.unwrap();
+        full.put(9).await.unwrap();
+        assert_eq!(full.left(), SMALL[4..10]);
+    }
+
+    #[tokio::test]
+    async fn what_is_refused_after_an_eviction_does_not_put_off_the_next() {
+        let full = Scripted::new(100, 0, 1000, 10).await;
+        // An eviction takes as much as one needs, and four are missing.
+        full.disk.lock().quota = Some(7 * unit());
+        for first in 1..4 {
+            for _ in 0..10 {
+                full.is_refused(full.put(10).await, &SMALL[first..10]);
+                full.advance(1);
+            }
+        }
+        full.put(10).await.unwrap();
+        assert_eq!(full.left(), SMALL[4..11]);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_removed_for_a_file_that_does_not_fit_where_all_is_removed() {
+        let full = Scripted::new(1000, 0, 1000, 5).await;
+        full.disk.lock().quota = Some(5 * unit());
+        let large = full.start_with("/large", sized(6 * unit())).await;
+        full.is_refused(large.map(drop), &SMALL[..5]);
+
+        // The object that is copied is none that can be removed.
+        let copied = key(SMALL[0]);
+        let files = &full.store.files;
+        assert_eq!(files.removable(Some(id_of(&copied))), 4 * unit());
+        full.disk.lock().quota = None;
+        full.disk.lock().place = 5 * unit();
+        let form = full.store.write_form(Coding::Brotli, &copied, 5 * unit());
+        full.is_refused(form.await.map(drop), &SMALL[..5]);
+    }
+
+    #[test]
+    #[expect(clippy::await_holding_lock, reason = "it is what the files wait for")]
+    fn an_object_is_read_while_many_files_wait_for_an_eviction() {
+        let mut runtime = runtime::Builder::new_current_thread();
+        let runtime = runtime.max_blocking_threads(MAX_CREATING + 1).enable_time();
+        runtime.build().unwrap().block_on(async {
+            let full = Scripted::new(100, 0, 100, 1).await;
+            // An eviction holds this to its end.
+            let room = full.store.files.room.clone();
+            let evicting = room.lock();
+            let writes = (0..2 * MAX_CREATING).map(|_| Box::pin(full.start(1)));
+            let mut writes: Vec<_> = writes.collect();
+            for write in &mut writes {
+                tokio::select! {
+                    biased;
+                    _ = write => panic!("it does not wait"),
+                    () = ready(()) => {}
+                }
+            }
+            let there = key(SMALL[0]);
+            let read = full.store.read(&there);
+            let read = timeout(Duration::from_secs(10), read).await;
+            drop(evicting);
+            assert!(read.expect("it waits").unwrap().is_some());
+            for write in writes {
+                write.await.unwrap();
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn nothing_is_stored_for_ten_seconds_after_a_write_that_failed() {
+        for (what, writing, syncing, is_paused) in [
+            ("a full disk", Some(libc::ENOSPC), None, true),
+            ("a disk that is damaged", Some(libc::EIO), None, true),
+            ("a sync to a full disk", None, Some(libc::ENOSPC), true),
+            ("a sync that fails", None, Some(libc::EIO), false),
+        ] {
+            let full = Scripted::new(100, 0, 100, 2).await;
+            let mut writer = full.start(2).await.unwrap();
+            full.disk.lock().writing = writing;
+            full.disk.lock().syncing = syncing;
+            let written = writer.write("body".into()).await;
+            assert_eq!(written.is_err(), writing.is_some(), "{what}");
+            assert!(writer.end(after(2), || 0).await.is_err(), "{what}");
+            full.disk.lock().writing = None;
+            full.disk.lock().syncing = None;
+            if is_paused {
+                full.is_refused(full.put(3).await, &SMALL[..2]);
+                let form = full.store.write_form(Coding::Brotli, &key("/"), 0).await;
+                assert!(form.is_err_and(|error| is_no_room(&error)), "{what}");
+                full.advance(9);
+                full.is_refused(full.put(3).await, &SMALL[..2]);
+                full.advance(1);
+            }
+            full.put(3).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_disk_has_a_tenth_removed_whatever_is_free_on_it() {
+        let full = Scripted::new(100, 0, 100, 10).await;
+        full.disk.lock().writing = Some(libc::ENOSPC);
+        full.is_refused(full.put(10).await, &SMALL[..10]);
+        full.is_refused(full.put(10).await, &SMALL[..10]);
+        full.advance(10);
+        full.is_refused(full.put(10).await, &SMALL[1..10]);
+        full.disk.lock().writing = None;
+        full.advance(10);
+        full.put(10).await.unwrap();
+        full.put(0).await.unwrap();
+        assert_eq!(full.left(), [&SMALL[..1], &SMALL[2..11]].concat(), "once");
+    }
+
+    #[tokio::test]
+    async fn less_is_removed_while_that_is_no_help() {
+        let full = Scripted::new(1000, 0, 1000, 0).await;
+        for i in 0..30 {
+            let writer = full.start_with(&format!("/{i:02}"), head()).await.unwrap();
+            writer.end(after(i), || 0).await.unwrap();
+        }
+        let refuse = async |left| {
+            full.disk.lock().writing = Some(libc::ENOSPC);
+            assert!(full.start_with("/no", head()).await.is_err());
+            assert_eq!(full.store.files.index.count_and_size().0, left);
+            full.disk.lock().writing = None;
+            full.advance(10);
+        };
+        // A tenth of them, and then a hundredth.
+        for left in [30, 27, 26, 25] {
+            refuse(left).await;
+        }
+        full.put(0).await.unwrap();
+        refuse(25).await;
+        refuse(22).await;
+    }
+
+    #[tokio::test]
+    async fn a_tenth_of_the_files_goes_where_one_has_a_tenth_of_the_bytes() {
+        let full = Scripted::new(1000, 0, 1000, 0).await;
+        let large = full.start_with("/large", sized(20 * LENGTH));
+        let mut large = large.await.unwrap();
+        large.write(vec![b'a'; 20_000].into()).await.unwrap();
+        let before = *NOW - Duration::from_secs(1);
+        large.end(before, || 0).await.unwrap();
+        for i in 0..10 {
+            full.put(i).await.unwrap();
+        }
+        full.disk.lock().files = Some(11);
+        full.start(10).await.map(drop).unwrap_err();
+        full.advance(10);
+        full.put(10).await.unwrap();
+        assert_eq!(full.left(), SMALL[1..]);
+    }
+
+    #[tokio::test]
+    async fn as_much_is_removed_as_a_body_was_to_have_that_a_full_disk_did_not_take() {
+        for (parts, error, left) in [
+            (3, libc::ENOSPC, 3..8),
+            (3, libc::EDQUOT, 3..8),
+            (3, libc::EIO, 0..8),
+            // It is no longer to be stored.
+            (12, libc::ENOSPC, 0..8),
+        ] {
+            let full = Scripted::new(1000, 0, 1000, 8).await;
+            let holders = || Arc::strong_count(&full.store.files);
+            let before = holders();
+            let mut writer = full.start_with("/long", head()).await.unwrap();
+            let part = |length| Bytes::from(vec![b'a'; length as usize]);
+            let length = if parts == 12 { 2_000_000 } else { 2 * unit() };
+            writer.write(part(length)).await.unwrap();
+            full.disk.lock().writing = Some(error);
+            writer.write(part(unit() / 2)).await.unwrap_err();
+            drop(writer);
+            spin_until(|| holders() <= before);
+            full.disk.lock().writing = None;
+            full.advance(10);
+            full.put(8).await.unwrap();
+            let left = [&SMALL[left], &SMALL[8..9]].concat();
+            assert_eq!(full.left(), left, "{parts} {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn too_many_files_have_some_removed() {
+        let full = Scripted::new(100, 0, 100, 10).await;
+        full.disk.lock().files = Some(10);
+        full.is_refused(full.put(10).await, &SMALL[..10]);
+        full.advance(10);
+        full.put(10).await.unwrap();
+        assert_eq!(full.left(), SMALL[1..11]);
+        // It is no less when small ones go and the number is what counts.
+        full.is_refused(full.put(0).await, &SMALL[1..11]);
+        full.advance(10);
+        full.put(0).await.unwrap();
+        assert_eq!(full.store.files.index.count_and_size().0, 10);
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_a_full_disk_does_not_take_is_a_write_that_failed() {
+        let full = Scripted::new(100, 0, 100, 1).await;
+        let id = key(SMALL[0]);
+        let object = full.store.read(&id).await.unwrap().unwrap();
+        full.disk.lock().copying = Some(libc::ENOSPC);
+        let kept = |_: &[Form]| vec![Coding::Identity];
+        let new = head();
+        let copied = full
+            .store
+            .refresh_by_copy(&id, &object, &new, kept, *NOW, || 0);
+        let Err(CopyError::NotWritten(error)) = copied.await else {
+            panic!("the disk is full");
+        };
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        full.disk.lock().copying = None;
+        full.is_refused(full.put(1).await, &SMALL[..1]);
+        full.advance(10);
+        full.put(1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn nothing_is_stored_after_a_full_disk_has_not_synced_an_attribute() {
+        for (code, is_paused) in [(libc::ENOSPC, true), (libc::EIO, false)] {
+            let full = Scripted::new(100, 0, 100, 1).await;
+            let id = key(SMALL[0]);
+            let object = full.store.read(&id).await.unwrap().unwrap();
+            let mut new = object.head().clone();
+            new.times.keep -= Duration::from_secs(1);
+            let refuse = move || Err(io::Error::from_raw_os_error(code));
+            full.store.before_sync(refuse);
+            assert!(give_head(&full.store, &id, &new, &object).await.is_err());
+            assert_eq!(full.left(), [""; 0]);
+            if is_paused {
+                full.is_refused(full.put(1).await, &[]);
+                full.advance(10);
+            }
+            full.put(1).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_head_that_a_full_disk_does_not_take_is_a_lack_of_room() {
+        let full = Scripted::new(100, 0, 100, 1).await;
+        full.disk.lock().writing = Some(libc::ENOSPC);
+        full.is_refused(full.put(1).await, &SMALL[..1]);
+        full.disk.lock().writing = None;
+        full.is_refused(full.put(1).await, &SMALL[..1]);
+        full.advance(10);
+        full.put(1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_copy_without_room_leaves_the_object_as_it_is() {
+        let full = Scripted::new(100, 0, 100, 1).await;
+        let id = key(SMALL[0]);
+        let object = full.store.read(&id).await.unwrap().unwrap();
+        let number = object.body_number().unwrap();
+        let mut form = full
+            .store
+            .write_form(Coding::Brotli, &key("/"), 0)
+            .await
+            .unwrap();
+        form.write("brotli".into()).await.unwrap();
+        let before = tree(&full.store.files.objects);
+        full.disk.lock().reserving = Some(libc::ENOSPC);
+
+        let added = full.store.add_form(&id, number, form, *NOW, |_| true).await;
+        assert!(is_no_room(&added.unwrap_err()));
+        full.advance(10);
+        let kept = |_: &[Form]| vec![Coding::Identity];
+        let store = &full.store;
+        let head = head();
+        let copied = store.refresh_by_copy(&id, &object, &head, kept, *NOW, || 0);
+        let Err(CopyError::NotWritten(error)) = copied.await else {
+            panic!("there is no room for the copy");
+        };
+        assert!(is_no_room(&error));
+        assert!(tree(&full.store.files.objects) == before);
+        assert_eq!(full.store.counts().refused.get(), 0, "it is no response");
+    }
+
+    #[tokio::test]
+    async fn an_object_makes_no_room_for_its_own_copy() {
+        let full = Scripted::new(100, 1, 3, 2).await;
+        let id = key(SMALL[0]);
+        let number = full.store.read(&id).await.unwrap().unwrap();
+        let number = number.body_number().unwrap();
+        let form = full.store.write_form(Coding::Brotli, &id, unit()).await;
+        let mut form = form.unwrap();
+        assert_eq!(full.left(), SMALL[..1], "it would be the first to go");
+        form.write("br".into()).await.unwrap();
+        full.disk.lock().place = 2 * unit();
+        full.advance(10);
+        let added = full.store.add_form(&id, number, form, *NOW, |_| true).await;
+        assert!(is_no_room(&added.unwrap_err()));
+        assert_eq!(full.left(), SMALL[..1]);
+    }
+
+    #[tokio::test]
+    async fn a_form_is_not_begun_where_there_is_no_room_for_its_object_again() {
+        let full = Scripted::new(100, 1, 10, 0).await;
+        let form = full
+            .store
+            .write_form(Coding::Brotli, &key("/"), 9 * unit())
+            .await;
+        drop(form.unwrap());
+        let form = full
+            .store
+            .write_form(Coding::Brotli, &key("/"), 9 * unit() + 1)
+            .await;
+        assert!(form.is_err_and(|error| is_no_room(&error)));
+    }
+
+    #[tokio::test]
+    async fn the_floor_is_there_again_after_a_body_without_a_length() {
+        let full = Scripted::new(100, 3, 10, 6).await;
+        let mut writer = full.start_with(SMALL[6], head()).await.unwrap();
+        let body = vec![b'a'; 2 * unit() as usize];
+        writer.write(body.into()).await.unwrap();
+        assert_eq!(full.left(), SMALL[..6]);
+        writer.end(after(6), || 0).await.unwrap();
+        full.store.close().await;
+        assert_eq!(full.left(), SMALL[2..7]);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_stored_while_the_files_are_a_tenth_above_the_size() {
+        let full = Scripted::new(10, 0, 100, 10).await;
+        // Nothing makes room meanwhile.
+        full.store.files.lock_eviction().is_running = true;
+        let first = full.start(10).await.unwrap();
+        // The files are a tenth above it now, and not more.
+        let second = full.start(10).await.unwrap();
+        full.is_refused(full.start(10).await.map(drop), &SMALL[..10]);
+        drop(second);
+        let writing = || full.store.files.room.is_exceeded(10 * unit() - 1);
+        spin_until(|| !writing());
+        drop(full.start(10).await.unwrap());
+        drop(first);
+        spin_until(|| !writing());
+
+        // Without a length, a body and a form count as they grow.
+        let mut writer = full.start_with(SMALL[10], head()).await.unwrap();
+        let part = Bytes::from(vec![b'a'; unit() as usize]);
+        writer.write(part.clone()).await.unwrap();
+        full.is_refused(full.start(10).await.map(drop), &SMALL[..10]);
+        drop(writer);
+        spin_until(|| !writing());
+        let id = key(SMALL[0]);
+        let form = full.store.write_form(Coding::Brotli, &id, 0);
+        let mut form = form.await.unwrap();
+        form.write(part.clone()).await.unwrap();
+        form.write(part).await.unwrap();
+        full.is_refused(full.start(10).await.map(drop), &SMALL[..10]);
+        drop(form);
+        spin_until(|| !writing());
+
+        // Those that are there are too many by themselves, and nothing else ends
+        // that would have some removed.
+        let index = &full.store.files.index;
+        index.insert(
+            1,
+            Object {
+                size: 2 * unit(),
+                ..index.get(id_of(&key(SMALL[9]))).unwrap()
+            },
+        );
+        full.is_refused(full.start(10).await.map(drop), &SMALL[..10]);
+        full.store.files.lock_eviction().is_running = false;
+        assert!(full.start(10).await.is_err());
+        spin_until(|| index.size() <= 9 * unit());
+        full.put(10).await.unwrap();
     }
 }

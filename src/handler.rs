@@ -25,8 +25,8 @@ use crate::{
     Clock, VERSION,
     config::{Route, UpstreamHost},
     fetch::{
-        Answer, Answering, Destination, Fetched, Fetcher, Followed, Joined, LONGEST, NoResponse,
-        NotStored, Timeouts, UpstreamBody, add_date, ask_for, has_unknown_coding,
+        Answer, Answering, Destination, Fetched, Fetcher, Followed, Joined, LONGEST, NO_ROOM,
+        NoResponse, NotStored, Timeouts, UpstreamBody, add_date, ask_for, has_unknown_coding,
     },
     forms::Queue,
     metrics::{CacheResult, RouteCounts, Routes, Text},
@@ -540,6 +540,9 @@ impl Handler {
                 detail,
                 from,
             }) => {
+                if detail == Some(NO_ROOM) {
+                    log.cache = Some(CacheResult::Pass);
+                }
                 let member = Member {
                     detail,
                     ..Member::forwarded(fwd, response.status())
@@ -560,14 +563,21 @@ impl Handler {
                     && !policy::is_near(part.first, 0)
                 {
                     drop(response);
-                    return self.pass_after_a_fetch(request, to, fwd, log).await;
+                    return self.pass_after_a_fetch(request, to, fwd, detail, log).await;
                 }
                 log.upstream = Some(from);
                 return Ok((upstream_response(response, decision, now), member));
             }
             Fetched::Unanswered => return self.pass_unanswered(request, to, log).await,
+            Fetched::NoRoom => {
+                log.cache = Some(CacheResult::Pass);
+                let no_room = Some(NO_ROOM);
+                return self
+                    .pass_after_a_fetch(request, to, fwd, no_room, log)
+                    .await;
+            }
             Fetched::OfOtherValues | Fetched::Nothing => {
-                return self.pass_after_a_fetch(request, to, fwd, log).await;
+                return self.pass_after_a_fetch(request, to, fwd, None, log).await;
             }
         };
         Ok((object_response(&request, object, now, log), member))
@@ -596,16 +606,18 @@ impl Handler {
     }
 
     /// Passes a request that a fetch gave nothing to. `fwd` is why there was
-    /// one.
+    /// one, and `detail` why nothing came of it, unless the response of the pass
+    /// says that itself.
     async fn pass_after_a_fetch(
         &self,
         request: Request<Incoming>,
         to: &Destination,
         fwd: &'static str,
+        detail: Option<&'static str>,
         log: &mut LogLine,
     ) -> Result<(Response<Content>, Member), OwnResponse> {
         let answer = self.pass_looked_up(request, to, log).await?;
-        let detail = answer.detail();
+        let detail = answer.detail().or(detail);
         Ok(from_upstream(answer.response, fwd, detail))
     }
 
@@ -1400,7 +1412,7 @@ mod tests {
     /// Adds a form with this coding and this body to the object with this key.
     async fn add_form(store: &Store, key: &Key, coding: Coding, body: &'static str) {
         let object = store.read(&id(key)).await.unwrap().unwrap();
-        let mut form = store.write_form(coding).await.unwrap();
+        let mut form = store.write_form(coding, &id(key), 0).await.unwrap();
         form.write(body.into()).await.unwrap();
         let number = object.body_number().unwrap();
         let added = store.add_form(&id(key), number, form, NOW, |_| true).await;

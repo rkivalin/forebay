@@ -23,6 +23,7 @@ use crate::{
     encoder::{self, Encoders, Fault},
     metrics::FormCounts,
     policy::{self, Coding, Form, ObjectId},
+    room::is_no_room,
     store::{Addition, FormWriter, Head, Reader, Store, is_logged},
 };
 
@@ -430,7 +431,7 @@ impl Job {
                 },
                 Err(error) => {
                     counts.failed.add(1);
-                    if !is_logged(error) {
+                    if !is_logged(error) && !is_no_room(error) {
                         tracing::warn!(
                             "cannot make the {group} form of {}: {error}",
                             id.key.without_query()
@@ -479,7 +480,7 @@ impl Job {
         if self.queue.lock().failed.has(body, group) {
             return Ok(false);
         }
-        let form = match self.write_form(&object, coding).await {
+        let form = match self.write_form(id, &object, coding).await {
             Ok(form) => form,
             Err(failure) => {
                 if failure.is_of_body {
@@ -507,7 +508,12 @@ impl Job {
 
     /// Writes the form with this coding: the identity form from the origin's, and
     /// a Brotli form from the identity form.
-    async fn write_form(&mut self, object: &Reader, coding: Coding) -> Result<FormWriter, Failure> {
+    async fn write_form(
+        &mut self,
+        id: &ObjectId,
+        object: &Reader,
+        coding: Coding,
+    ) -> Result<FormWriter, Failure> {
         let is_identity = coding == Coding::Identity;
         let from = match object.forms().first() {
             Some(first) if is_identity => first.coding,
@@ -523,7 +529,7 @@ impl Job {
             #[cfg(test)]
             group: self.worker.group(),
         };
-        let mut form = self.store.write_form(coding).await?;
+        let mut form = self.store.write_form(coding, id, object.size()).await?;
         if is_identity && length == 0 {
             return Ok(form);
         }
@@ -1602,7 +1608,7 @@ mod tests {
     /// Adds a form with these bytes to an object.
     async fn add_form(store: &Store, id: &ObjectId, coding: Coding, body: &[u8]) {
         let number = read(store, id).await.body_number().unwrap();
-        let mut form = store.write_form(coding).await.unwrap();
+        let mut form = store.write_form(coding, id, 0).await.unwrap();
         form.write(Bytes::copy_from_slice(body)).await.unwrap();
         let added = store.add_form(id, number, form, NOW, |_| true).await;
         assert_eq!(added.unwrap(), Addition::Added);

@@ -16,6 +16,9 @@ use serde::{
 
 use crate::upstream::CONNECT_TIMEOUT;
 
+/// What is left free on the disk where the file does not say: 500 MB.
+const MIN_FREE: u64 = 500_000_000;
+
 /// What the configuration file says. Its `FromStr` reads the text of one.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +45,10 @@ pub struct Cache {
     /// The bound of the sizes of the object files together, in bytes.
     #[serde(deserialize_with = "size")]
     pub size: u64,
+    /// How many bytes are left free on the file system that has the directory. Zero
+    /// is no floor.
+    #[serde(default = "default_min_free", deserialize_with = "min_free")]
+    pub min_free: u64,
 }
 
 /// What a purge asks for.
@@ -258,9 +265,27 @@ fn file_path<'de, D: Deserializer<'de>>(key: &str, deserializer: D) -> Result<Pa
     Ok(path)
 }
 
+fn default_min_free() -> u64 {
+    MIN_FREE
+}
+
+fn min_free<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let size = String::deserialize(deserializer)?;
+    if size == "0" {
+        return Ok(0);
+    }
+    parse_size(&size).ok_or_else(|| {
+        de::Error::custom(format!(
+            "`min_free` is {size:?}: it must be \"0\" or a whole number with a \
+             unit, one of kB, MB, GB, TB, KiB, MiB, GiB and TiB, as in \"500MB\""
+        ))
+    })
+}
+
 fn size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
     let size = String::deserialize(deserializer)?;
-    parse_size(&size).ok_or_else(|| {
+    let parsed = parse_size(&size).filter(|&size| size > 0);
+    parsed.ok_or_else(|| {
         de::Error::custom(format!(
             "`size` is {size:?}: it must be a whole number above zero with a \
              unit, one of kB, MB, GB, TB, KiB, MiB, GiB and TiB, as in \"5GB\""
@@ -281,8 +306,7 @@ fn parse_size(size: &str) -> Option<u64> {
         "TiB" => 1024_u64.pow(4),
         _ => return None,
     };
-    let bytes = number.checked_mul(unit)?;
-    (bytes > 0).then_some(bytes)
+    number.checked_mul(unit)
 }
 
 fn lifetime<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Duration>, D::Error> {
@@ -629,6 +653,7 @@ late_after = "8s"
                 cache: Cache {
                     dir: "/var/cache/forebay".into(),
                     size: 5_000_000_000,
+                    min_free: 500_000_000,
                 },
                 purge: Some(Purge {
                     token_file: "/etc/forebay/purge-token".into(),
@@ -779,7 +804,7 @@ late_after = "8s"
             ("", None),
             ("5", None),
             ("GB", None),
-            ("0GB", None),
+            ("0GB", Some(0)),
             ("+5GB", None),
             ("5gb", None),
             ("5KB", None),
@@ -788,6 +813,33 @@ late_after = "8s"
             ("99999999999TB", None),
         ] {
             assert_eq!(parse_size(size), bytes, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn the_free_space_is_a_size_or_zero_and_has_a_default() {
+        let min_free = |line: &str| {
+            let text = EXAMPLE.replace("size = \"5GB\"", &format!("size = \"5GB\"\n{line}"));
+            let config = text.parse::<Config>();
+            config.map(|config| config.cache.min_free)
+        };
+        for (line, expected) in [
+            ("", 500_000_000),
+            ("min_free = \"2GiB\"", 2_147_483_648),
+            ("min_free = \"0\"", 0),
+            ("min_free = \"0GB\"", 0),
+        ] {
+            assert_eq!(min_free(line), Ok(expected), "{line}");
+        }
+        for (line, expected) in [
+            (
+                "min_free = \"5\"",
+                "`min_free` is \"5\": it must be \"0\" or",
+            ),
+            ("min_free = 0", "expected a string"),
+        ] {
+            let error = min_free(line).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
         }
     }
 

@@ -25,6 +25,7 @@ mod purge;
 mod range;
 mod reload;
 mod revalidation;
+mod room;
 mod shutdown;
 mod socket;
 mod stale;
@@ -444,7 +445,7 @@ fn config(listen: SocketAddr, dir: &Path, size: &str, routes: &str) -> String {
     format!(
         r#"
         listen = "{listen}"
-        cache = {{ dir = {dir:?}, size = "{size}" }}
+        cache = {{ dir = {dir:?}, size = "{size}", min_free = "0" }}
         {routes}
         "#
     )
@@ -474,7 +475,7 @@ async fn try_start_with_size(
 }
 
 /// Starts a thread that compresses, in place of a process.
-fn start_encoder(input: PipeReader, output: PipeWriter) -> io::Result<Option<Child>> {
+pub fn start_encoder(input: PipeReader, output: PipeWriter) -> io::Result<Option<Child>> {
     thread::spawn(move || encoder::serve(input, output));
     Ok(None)
 }

@@ -55,10 +55,15 @@ It is a prototype and **not ready for use**. It has the sixteen milestones of
 - It stores no response whose body is larger than a tenth of `size`. Such a
   body without a `Content-Length` is still written to the disk to its end,
   and removed then.
-- When the object files together pass `size`, it removes objects until they
-  are at nine tenths of it: first those past their keep time (§6 of the
-  design), then the ones that were used longest ago. A file that is still
-  being written does not count, so the disk needs some room above `size`.
+- When the object files together pass `size`, it removes objects until they are
+  at nine tenths of it: first those past their keep time (§6 of the design),
+  then the ones that were used longest ago. While responses are written, all
+  files together may have up to about a fifth more than `size`. A response that
+  is written counts with its whole length, so a few large, slow ones may stop
+  storing until they end.
+- It leaves 500 MB of the file system of the cache free, or what `min_free`
+  says, and removes objects for that too. A response that there is no room for
+  is passed on and not stored ([below](#when-the-disk-is-full)).
 - A route may have an `eviction_order`, a whole number, also one below 0. A
   route without the key has 0. Of the objects that are not past their keep
   time, those of the lowest number go first, however lately they were used. So
@@ -303,6 +308,26 @@ systemctl stop forebay.socket forebay
 
 When forebay fails to start several times in a row, systemd gives up on both
 units, and both have to be started again.
+
+### When the disk is full
+
+forebay keeps some of the file system that has the cache free: 500 MB, or what
+`min_free` in `[cache]` says, as in `min_free = "2GB"`. With `"0"` it leaves
+nothing free. On a small file system it has to be lower: where it is not below
+the size of the whole file system nothing is ever stored, and a start says so
+in the log. When something else fills the disk, the cache shrinks, down to
+nothing if it must, and grows again later.
+
+A response that there is no room for reaches its clients all the same. It is not
+stored, and its `Cache-Status` has `detail=no-room`. The log has a line when
+storing stops, with the reason, and one when it goes on.
+
+A response without a `Content-Length` does not say how much room it needs. A
+very long one can still use up what is kept free, and then fill the disk. When
+a write fails, the clients that read that response lose their connection, and
+forebay stores nothing for 10 seconds. After that it removes some objects, as
+the disk may be full in a way that the free space does not show, such as by the
+number of its files.
 
 ## Metrics
 
