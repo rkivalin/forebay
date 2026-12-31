@@ -691,12 +691,13 @@ strong and a weak tag count as the same departs from RFC 9111. nginx sends
 the tag of a response that it compressed weak, and that of the 304 strong.
 forebay asked with one tag, and the 304 answers it.
 
-A 304 says something of the body that the revalidation asked about, and of no
-other. The store may have another by then, as when a fetch hung while the
-object was displaced and stored anew. Then nothing is refreshed, and neither
-is anything where the object is gone. Who waits gets what the store has for
-it, where that is fresh or may be served while it is revalidated (§5), and is
-passed otherwise. A body that is there is never replaced by an older one.
+A 304 says something of the body that the revalidation asked about, and of
+no other. The store may have another by then, as when a fetch hung while the
+object was displaced and stored anew. Then nothing is refreshed, and nothing
+is removed by a 304 that may not be stored. The same holds where the object
+is gone. Who waits gets what the store has for it, where that is fresh or
+may be served while it is revalidated (§5), and is passed otherwise. A body
+that is there is never replaced by an older one.
 
 A response that is not stored answers the conditions of the request that
 started the fetch as an object does, by the same rule (§5): where it is a

@@ -1107,24 +1107,34 @@ async fn two_fetches_that_write_the_same_variant_do_not_meet() {
 #[tokio::test]
 async fn a_fetch_that_hung_leaves_a_newer_body_as_it_is() {
     let refreshed = "forebay; fwd=stale; fwd-status=304; stored";
-    let is_new = [("cache-control", "max-age=1000"), ("x-late", "1")];
-    // The `Cache-Control` of the newer body, the status that the first fetch gets,
-    // and what its client learns when it gets that body.
-    for (cache_control, status, member) in [
-        ("max-age=100", 304, Some(refreshed)),
+    let late = ("x-late", "1");
+    let longer = [("cache-control", "max-age=1000"), late];
+    // Neither of these refreshes the body that the first fetch asked about.
+    let other_tag = [("etag", "\"c\""), late];
+    let no_store = [("cache-control", "no-store"), late];
+    // The `Cache-Control` of the newer body, the status and the headers that the
+    // first fetch gets, and what its client learns when it gets that body.
+    for (cache_control, status, lines, member) in [
+        ("max-age=100", 304, longer, Some(refreshed)),
+        ("max-age=100", 304, other_tag, Some(refreshed)),
+        ("max-age=100", 304, no_store, Some(refreshed)),
         (
             "max-age=60, stale-while-revalidate=10",
             304,
+            longer,
             Some(refreshed),
         ),
-        ("max-age=60", 304, None),
+        ("max-age=60", 304, longer, None),
+        ("max-age=60", 304, other_tag, None),
+        ("max-age=60", 304, no_store, None),
         (
             "max-age=60, stale-if-error=300",
             503,
+            longer,
             Some("forebay; fwd=stale; fwd-status=503; ttl=0; detail=stale-if-error"),
         ),
     ] {
-        let name = format!("{cache_control}, {status}");
+        let name = format!("{cache_control}, {status} with {lines:?}");
         let mut origin = Origin::start().await;
         let forebay = start_with(&mut origin, &[FRESH, BY_ORIGIN, ("etag", "\"a\"")], &[A]).await;
         forebay.clock.advance(60);
@@ -1139,12 +1149,12 @@ async fn a_fetch_that_hung_leaves_a_newer_body_as_it_is() {
         let second = wait(&forebay, &[A]).await;
         let fetch = next_fetch(&mut origin, A).await;
         assert!(!is_conditional(&fetch));
-        let lines = [
+        let newer = [
             ("cache-control", cache_control),
             BY_ORIGIN,
             ("etag", "\"b\""),
         ];
-        fetch.answer(response(200, &lines, "newer"));
+        fetch.answer(response(200, &newer, "newer"));
         assert_eq!(status_and_text(second.await.unwrap()).await.1, "newer");
         in_time(async {
             while forebay.server.running_fetches() != 1 {
@@ -1163,7 +1173,7 @@ async fn a_fetch_that_hung_leaves_a_newer_body_as_it_is() {
         }
         origin.got_nothing();
 
-        hung.answer(response(status, &is_new, ""));
+        hung.answer(response(status, &lines, ""));
         if member.is_none() {
             for _ in &waiting {
                 let pass = next_pass(&mut origin).await;

@@ -653,6 +653,18 @@ impl Store {
         blocking(move || files.remove(id)).await
     }
 
+    /// Removes one object, if it still has the body with this
+    /// [number](Reader::body_number).
+    pub async fn remove_body(&self, id: &ObjectId, body: Option<u64>) -> io::Result<()> {
+        let id = id_of(id);
+        let files = self.files.clone();
+        blocking(move || {
+            let _change = files.begin_change()?;
+            files.remove_if(id, |current| Some(current.body) == body)
+        })
+        .await
+    }
+
     /// Removes all that a key has at one moment: the object without names, or
     /// every variant. An object whose writer [ends](Writer::end) later is stored
     /// all the same.
@@ -1717,9 +1729,13 @@ impl Files {
 
     /// Removes an object if it still has the file of this version, within a change.
     fn remove_version(&self, id: u128, version: Version) -> io::Result<()> {
+        self.remove_if(id, |current| current.file == version.file)
+    }
+
+    /// Removes an object if `is_meant` says so of its version, within a change.
+    fn remove_if(&self, id: u128, is_meant: impl Fn(Version) -> bool) -> io::Result<()> {
         let _names = self.lock_names();
-        let has_file = |current: Version| current.file == version.file;
-        if !self.index.version(id).is_some_and(has_file) {
+        if !self.index.version(id).is_some_and(is_meant) {
             return Ok(());
         }
         self.take_name(id)
@@ -4467,6 +4483,36 @@ mod tests {
         let entry = index_entry(&store, &id);
         assert_eq!(entry.state, state(refreshed_head().times));
         assert_eq!(entry.last_used, *NOW + DAY);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_is_removed_by_its_number_whatever_file_and_head_it_has() {
+        use Event::{NotModified, NotModifiedByCopy, Purge, Response};
+        for (events, is_left) in [
+            (&[][..], false),
+            (&[NotModified], false),
+            (&[NotModifiedByCopy], false),
+            (&[Response], true),
+            (&[Response, NotModified], true),
+            (&[Purge, Response], true),
+            (&[Purge], false),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            let id = key("/");
+            put(&store, &id, head(), &[b"old"]).await;
+            let old = store.read(&id).await.unwrap().unwrap().body_number();
+            for event in events {
+                event.happen(&store).await;
+            }
+            store.remove_body(&id, None).await.unwrap();
+            store.remove_body(&id, old).await.unwrap();
+            let left = stored(&store, &id).await;
+            let expected = is_left.then_some(&b"new"[..]);
+            assert_eq!(left.as_deref(), expected, "{events:?}");
+            let files = files_in(&store.files.objects).len();
+            assert_eq!(files, usize::from(is_left), "{events:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

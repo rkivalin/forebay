@@ -629,11 +629,18 @@ impl Fetcher {
             };
             return waiters.give(response, Outcome::Failed { failure, served });
         }
+        if decision == FetchDecision::NotRefreshed {
+            let body = object.and_then(|object| object.body_number());
+            let is_removed = self.remove_body(&place, body).await;
+            drop(place);
+            return waiters.tell(if is_removed {
+                Outcome::NotRefreshed { from }
+            } else {
+                Outcome::Nothing
+            });
+        }
         self.remove(&place).await;
         drop(place);
-        if decision == FetchDecision::NotRefreshed {
-            return waiters.tell(Outcome::Nothing);
-        }
         let response = NotStored {
             response,
             detail,
@@ -689,6 +696,20 @@ impl Fetcher {
         {
             log_not_removed(&place.id.key, &error);
         }
+    }
+
+    /// Removes the object that a fetch was started for where it still has the body
+    /// with this number, which the revalidation asked about. Says whether the store
+    /// does not have that body any more. An error is logged.
+    async fn remove_body(&self, place: &Place, body: Option<u64>) -> bool {
+        let Some(_change) = place.link.change().await else {
+            return false;
+        };
+        let removed = self.store.remove_body(&place.id, body).await;
+        if let Err(error) = &removed {
+            log_not_removed(&place.id.key, error);
+        }
+        removed.is_ok()
     }
 
     /// Ends the body of the object that `id` names, and puts the object into the
