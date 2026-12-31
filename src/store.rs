@@ -4,13 +4,17 @@ use std::{
     array,
     collections::HashMap,
     error::Error,
+    ffi::CStr,
     fmt::{self, Display, Formatter},
     fs::{self, File, FileType, TryLockError},
     hash::{BuildHasher, RandomState},
     io::{self, Read, Seek, SeekFrom},
     mem,
     ops::{Deref, Range},
-    os::unix::fs::{FileExt, OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -64,6 +68,13 @@ use crate::{
 // The forms follow the meta in the order of their places. They are one of the
 // sequences that `may_have` lets through, and the first is the one that the
 // origin sent.
+//
+// A 304 leaves all of that as it is and sets the attribute HEAD_ATTRIBUTE of the
+// file, whose times and headers count in place of those of the meta:
+//
+//   1 byte    HEAD_VERSION
+//   5 times   as in the meta
+//   strings   the name and the value of each header, up to the end
 const MAGIC: [u8; 8] = *b"forebay\0";
 const VERSION: u32 = 2;
 const HEADER_LENGTH: usize = 56;
@@ -71,10 +82,23 @@ const FIRST_LENGTH_AT: u64 = 18;
 const FORM_LENGTH: usize = 9;
 const MAX_FORMS: usize = 4;
 
+/// The attribute of a file that has the times and headers that a 304 gave its
+/// object.
+const HEAD_ATTRIBUTE: &CStr = c"user.forebay.head";
+const HEAD_VERSION: u8 = 1;
+
+/// The largest value that Linux lets an attribute have.
+const MAX_ATTRIBUTE_LENGTH: usize = 64 << 10;
+
+/// The room for a value that is read, and what is tried next where it does not
+/// fit. The system takes as much memory for itself at each try, so most values fit
+/// the first, and so does each that ext4 has.
+const ATTRIBUTE_ROOM: [usize; 2] = [4 << 10, MAX_ATTRIBUTE_LENGTH];
+
 /// The length of a form that has not ended.
 const UNKNOWN_LENGTH: u64 = u64::MAX;
 
-/// How often a form is tried to be added to an object that changes meanwhile.
+/// How often it is tried to give an object a form or a head while it changes.
 const MAX_TRIES: usize = 3;
 
 /// The largest meta. One that says it is larger is not read.
@@ -175,9 +199,11 @@ impl Store {
             #[cfg(test)]
             before_opening: Mutex::default(),
             #[cfg(test)]
-            before_addition: Mutex::default(),
+            before_change: Mutex::default(),
             #[cfg(test)]
             before_added_name: Mutex::default(),
+            #[cfg(test)]
+            refused_attributes: Mutex::default(),
             names: sync::Mutex::default(),
             eviction: Mutex::default(),
             counts: Arc::default(),
@@ -269,6 +295,13 @@ impl Store {
         Some(object.state)
     }
 
+    /// The [number](Reader::body_number) of the body that an object has now, or
+    /// `None` when it is not there. It reads no file.
+    pub fn body_number(&self, id: &ObjectId) -> Option<u64> {
+        let version = self.files.index.version(id_of(id))?;
+        Some(version.body)
+    }
+
     /// The `eviction_order` that an object has in the index.
     #[cfg(test)]
     pub fn eviction_order(&self, id: &ObjectId) -> Option<i32> {
@@ -284,11 +317,19 @@ impl Store {
         works.push_back(Box::new(work));
     }
 
-    /// Has `work` done just before each form that goes to its object from now on,
-    /// in a thread where it may block.
+    /// Has `work` done from now on just before each form or head that goes to its
+    /// object, which has been read by then, in a thread where it may block. What
+    /// goes to an object while it is done has none done.
     #[cfg(test)]
-    pub fn before_addition(&self, work: impl FnMut() + Send + 'static) {
-        *self.files.before_addition.lock().unwrap() = Some(Box::new(work));
+    pub fn before_change(&self, work: impl FnMut() + Send + 'static) {
+        *self.files.before_change.lock().unwrap() = Some(Box::new(work));
+    }
+
+    /// Has the system refuse every attribute of a file from now on, with this error,
+    /// or none any more.
+    #[cfg(test)]
+    pub fn refuse_attributes(&self, code: Option<i32>) {
+        *self.files.refused_attributes.lock().unwrap() = code;
     }
 
     /// Notes that a fetch for an object failed at `now`, if the object is there,
@@ -375,42 +416,121 @@ impl Store {
             coding,
             length: None,
         };
-        self.create(id, head, vec![form], None).await
+        self.create(id, head, vec![form]).await
     }
 
-    /// Starts to write an object like [`write`](Self::write), with those forms
-    /// of `object` that have one of `codings`, in any order. Gives a reader of
-    /// their bytes, too, from the first on, whatever form `object` reads. They
-    /// are to be [copied](Writer::copy) from it, and the writer does not end
-    /// before all of them are.
+    /// Gives an object another head, as a 304 does, and leaves its bodies as they
+    /// are. `object` reads the one that the head was made for, and what the store
+    /// has gets it only where that still has the same body. It keeps the forms that
+    /// it has by then, among them one that `object` lacks. `kept` says, by their
+    /// codings, which of its forms the object may have with the head: the first ones
+    /// of it, and the origin's in any case.
     ///
-    /// The object keeps the number of its body, whichever forms it loses.
+    /// The object counts as last used at `now` by a request whose route has the
+    /// `eviction_order` that the function of that name gives, and no fetch for it
+    /// has failed. No use of it is marked while that is called.
     ///
-    /// The error is of the kind `InvalidInput`, too, when `object` lacks one of
-    /// these forms, when its first is not among them, and when no object may
-    /// have these alone.
-    pub async fn write_again(
+    /// Where this needs a [copy](Refresh::NeedsCopy), the store is as it was.
+    pub async fn refresh(
         &self,
         id: &ObjectId,
-        head: Head,
         object: &Reader,
-        codings: &[Coding],
-    ) -> io::Result<(Writer, Reader)> {
-        let mut forms = object.forms();
-        let has = |coding: &Coding| forms.iter().any(|form| form.coding == *coding);
-        let is_copied = |form: &Form| codings.contains(&form.coding);
-        if !codings.iter().all(has) || !forms.first().is_some_and(is_copied) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the object has no such forms, or its first is left out",
-            ));
+        head: &Head,
+        kept: impl Fn(&[Form]) -> Vec<Coding>,
+        now: SystemTime,
+        eviction_order: impl FnOnce() -> i32 + Clone + Send + 'static,
+    ) -> io::Result<Refresh> {
+        let value: Arc<[u8]> = encode_attribute(head).into();
+        let new_head = Arc::new(head.clone());
+        for _ in 0..MAX_TRIES {
+            // The store has logged an error.
+            let current = self.read_body(id, object.body_number()).await;
+            let Some((current, version)) = current.unwrap_or_default() else {
+                return Ok(Refresh::OtherBody);
+            };
+            let refreshed = current.with_head(new_head.clone(), &kept)?;
+            let keeps_all = refreshed.source.forms.len() == current.source.forms.len();
+            let (files, file) = (self.files.clone(), current.source.file.clone());
+            let (id, value, times) = (id_of(id), value.clone(), head.times);
+            let eviction_order = eviction_order.clone();
+            let is_set = blocking(move || {
+                #[cfg(test)]
+                files.do_before_change();
+                let _change = files.begin_change()?;
+                let _names = files.lock_names();
+                // By its number: the file that is open is the one that has the name.
+                let has_file = |current: Version| current.file == version.file;
+                if !files.index.version(id).is_some_and(has_file) {
+                    return Ok(None);
+                }
+                let is_set = keeps_all && files.set_attribute(&file, &value).is_ok();
+                if is_set {
+                    files.index.refresh(id, times, now, eviction_order);
+                }
+                Ok(Some(is_set))
+            });
+            match is_set.await? {
+                Some(true) => return Ok(Refresh::Done(refreshed)),
+                Some(false) => return Ok(Refresh::NeedsCopy(refreshed)),
+                None => {}
+            }
         }
-        forms.retain(is_copied);
-        // Those that are let through are always the first ones of the object.
-        let copied = 0..forms.len();
-        let body = object.body_number();
-        let writer = self.create(id, head, forms, body).await?;
-        Ok((writer, object.source.reader_of(copied)))
+        Err(changed_too_often())
+    }
+
+    /// Does what [`refresh`](Self::refresh) does where that needs a copy: it writes
+    /// the object again, with the head and the forms that it keeps. An object that
+    /// has another body by the end of that stays as it is, and so does any after an
+    /// error. Room is made at `now` as after the [`end`](Writer::end) of a writer.
+    pub async fn refresh_by_copy(
+        &self,
+        id: &ObjectId,
+        object: &Reader,
+        head: &Head,
+        kept: impl Fn(&[Form]) -> Vec<Coding>,
+        now: SystemTime,
+        eviction_order: impl FnOnce() -> i32 + Clone + Send + 'static,
+    ) -> Result<(), CopyError> {
+        let new_head = Arc::new(head.clone());
+        for _ in 0..MAX_TRIES {
+            let current = self.read_body(id, object.body_number()).await;
+            let Some((current, version)) = current.map_err(CopyError::NotRead)? else {
+                return Ok(());
+            };
+            let refreshed = current.with_head(new_head.clone(), &kept);
+            let refreshed = refreshed.map_err(CopyError::NotWritten)?;
+            let writer = self.create(id, head.clone(), refreshed.forms()).await;
+            let mut writer = writer.map_err(CopyError::NotWritten)?;
+            writer.copy_all(&refreshed).await?;
+            let (id, times) = (id_of(id), head.times);
+            let eviction_order = eviction_order.clone();
+            let finish = move |file: UnfinishedFile| {
+                file.finish_copy(version, |index| {
+                    index.refresh(id, times, now, eviction_order);
+                })
+            };
+            let named = writer.end_with(now, finish).await;
+            match named.map_err(CopyError::NotWritten)? {
+                Named::Yes | Named::OtherBody => return Ok(()),
+                Named::Changed => {}
+            }
+        }
+        Err(CopyError::NotWritten(changed_too_often()))
+    }
+
+    /// Reads an object, and gives it with its version where it has the body with
+    /// this number.
+    async fn read_body(
+        &self,
+        id: &ObjectId,
+        body: Option<u64>,
+    ) -> io::Result<Option<(Reader, Version)>> {
+        let object = self.read(id).await?;
+        Ok(object.and_then(|object| {
+            let version = object.source.version;
+            let version = version.filter(|version| Some(version.body) == body)?;
+            Some((object, version))
+        }))
     }
 
     /// Starts to write a form with this coding, which is no object's yet:
@@ -471,14 +591,7 @@ impl Store {
     ) -> io::Result<Addition> {
         form.check()?;
         for _ in 0..MAX_TRIES {
-            let object = self.read(id).await?;
-            let Some((object, version)) = object.and_then(|object| {
-                let version = object
-                    .source
-                    .version
-                    .filter(|version| version.body == body)?;
-                Some((object, version))
-            }) else {
+            let Some((object, version)) = self.read_body(id, Some(body)).await? else {
                 return Ok(Addition::OtherBody);
             };
             if !is_wanted(object.head()) {
@@ -493,30 +606,22 @@ impl Store {
                 return Ok(Addition::CannotHave);
             }
             let head = object.head().clone();
-            let mut writer = self.create(id, head, forms, None).await?;
-            let every_form = 0..object.source.forms.len();
-            let mut bodies = object.source.reader_of(every_form);
-            while writer.copy(&mut bodies).await? {}
+            let mut writer = self.create(id, head, forms).await?;
+            writer.copy_all(&object).await?;
             writer.copy_form(form).await?;
-            let finish = move |file: UnfinishedFile| file.finish_addition(version);
+            let finish = move |file: UnfinishedFile| file.finish_copy(version, |_| ());
             match writer.end_with(now, finish).await? {
-                Addition::Refreshed => {}
-                addition => return Ok(addition),
+                Named::Yes => return Ok(Addition::Added),
+                Named::OtherBody => return Ok(Addition::OtherBody),
+                Named::Changed => {}
             }
         }
         Ok(Addition::Refreshed)
     }
 
     /// Starts to write an object with these forms. Only one that is alone may
-    /// have no length yet. `copied` is the number of the body that is copied, if
-    /// one is.
-    async fn create(
-        &self,
-        id: &ObjectId,
-        head: Head,
-        forms: Vec<Form>,
-        copied: Option<u64>,
-    ) -> io::Result<Writer> {
+    /// have no length yet.
+    async fn create(&self, id: &ObjectId, head: Head, forms: Vec<Form>) -> io::Result<Writer> {
         if !may_have(&forms) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -532,7 +637,7 @@ impl Store {
         };
         let id = id.clone();
         let files = self.files.clone();
-        let create = move || UnfinishedFile::create(files, id, head, forms, copied, &meta);
+        let create = move || UnfinishedFile::create(files, id, head, forms, &meta);
         let file = blocking(create).await?;
         Ok(Writer {
             file,
@@ -618,7 +723,7 @@ impl Writer {
     ///
     /// After an error, or when it is dropped in the middle, the object cannot
     /// be completed, as after a part that was not [written](Self::write).
-    pub async fn copy(&mut self, from: &mut Reader) -> Result<bool, CopyError> {
+    async fn copy(&mut self, from: &mut Reader) -> Result<bool, CopyError> {
         self.check().map_err(CopyError::NotWritten)?;
         self.is_broken = true;
         let length = from
@@ -632,6 +737,14 @@ impl Writer {
         }
         self.show(length);
         Ok(length > 0)
+    }
+
+    /// Copies every form of an object that is whole.
+    async fn copy_all(&mut self, object: &Reader) -> Result<(), CopyError> {
+        let every_form = 0..object.source.forms.len();
+        let mut bodies = object.source.reader_of(every_form);
+        while self.copy(&mut bodies).await? {}
+        Ok(())
     }
 
     /// Copies a form from its own file.
@@ -832,6 +945,31 @@ impl Drop for FormWriter {
             });
         }
     }
+}
+
+/// What has become of a head that an object was to [get](Store::refresh). A
+/// reader gives the object with that head, and the forms that it keeps, from the
+/// file that it has at that moment.
+pub enum Refresh {
+    /// The object has it.
+    Done(Reader),
+    /// Only a [copy](Store::refresh_by_copy) of the object can have it: the object
+    /// loses a form, or the system does not take the head for the file that is
+    /// there.
+    NeedsCopy(Reader),
+    /// The object has another body than the one that the head was made for, or
+    /// there is none that can be read.
+    OtherBody,
+}
+
+/// What has become of a file that was to take the place of the one of an object.
+enum Named {
+    /// It has the name of the object.
+    Yes,
+    /// The object has got another file or another head since it was read.
+    Changed,
+    /// It has another body, or there is none any more.
+    OtherBody,
 }
 
 /// What has become of a form that was to be [added](Store::add_form) to an
@@ -1060,6 +1198,33 @@ impl Reader {
         self.source.version.map(|version| version.body)
     }
 
+    /// The object with another head, and with those of its forms alone that `kept`
+    /// says. The object is whole. It is an error when those are not the first ones
+    /// that it has, or no object may have them.
+    fn with_head(
+        &self,
+        head: Arc<Head>,
+        kept: impl Fn(&[Form]) -> Vec<Coding>,
+    ) -> io::Result<Self> {
+        let mut forms = self.forms();
+        let kept = kept(&forms);
+        forms.truncate(kept.len());
+        let are_named = forms.iter().all(|form| kept.contains(&form.coding));
+        if !may_have(&forms) || forms.len() != kept.len() || !are_named {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the object has no such forms, or its first is left out",
+            ));
+        }
+        let source = Source {
+            head,
+            progress: whole(known_length(&forms)),
+            forms: forms.into(),
+            ..self.source.clone()
+        };
+        Ok(source.reader())
+    }
+
     /// A reader that starts at the beginning of the form with this coding, or
     /// `None` when the object has none.
     pub fn of_form(&self, coding: Coding) -> Option<Self> {
@@ -1184,6 +1349,15 @@ impl Span {
     }
 }
 
+/// The progress of forms that are written and have this length together.
+fn whole(length: u64) -> watch::Receiver<Progress> {
+    let (_, progress) = watch::channel(Progress {
+        written: length,
+        is_complete: true,
+    });
+    progress
+}
+
 /// The length of those forms together that have one.
 fn known_length(forms: &[Form]) -> u64 {
     forms.iter().filter_map(|form| form.length).sum()
@@ -1262,13 +1436,16 @@ struct Files {
     /// opened, one at each opening.
     #[cfg(test)]
     before_opening: Mutex<std::collections::VecDeque<Once>>,
-    /// What a test has done just before a form goes to its object.
+    /// What a test has done just before a form or a head goes to its object.
     #[cfg(test)]
-    before_addition: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    before_change: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// What a test has done once, just before the file with a form more gets the
     /// name of its object, when it is known that it may.
     #[cfg(test)]
     before_added_name: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The error with which a test has every attribute refused.
+    #[cfg(test)]
+    refused_attributes: Mutex<Option<i32>>,
     /// Held to give a file its name or to take the name away, and to tell
     /// the index, so that the index always learns of these in their order.
     /// This mutex, unlike that of `std`, serves those who wait in turn, so
@@ -1301,6 +1478,25 @@ impl Files {
         if let Some(work) = work {
             work();
         }
+    }
+
+    #[cfg(test)]
+    fn do_before_change(&self) {
+        // It may change an object itself.
+        let work = self.before_change.lock().unwrap().take();
+        if let Some(mut work) = work {
+            work();
+            *self.before_change.lock().unwrap() = Some(work);
+        }
+    }
+
+    /// Sets the [`HEAD_ATTRIBUTE`] of a file.
+    fn set_attribute(&self, file: &File, value: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(code) = *self.refused_attributes.lock().unwrap() {
+            return Err(io::Error::from_raw_os_error(code));
+        }
+        set_attribute(file, value)
     }
 
     fn path(&self, id: u128) -> PathBuf {
@@ -1390,7 +1586,7 @@ impl Files {
                         objects += 1;
                         found(&file);
                         if place.names.is_empty() {
-                            self.index.insert_with(&place, None, || object);
+                            self.index.insert_with(&place, || object);
                         } else {
                             let of_key = variants.entry(place.key).or_default();
                             of_key.push((place, object));
@@ -1467,7 +1663,7 @@ impl Files {
                 too_many -= 1;
                 lost.push(place.id);
             } else {
-                self.index.insert_with(&place, None, || object);
+                self.index.insert_with(&place, || object);
             }
         }
         lost
@@ -1519,10 +1715,11 @@ impl Files {
         self.take_name(id)
     }
 
-    /// Removes an object if it is still the one of this version, within a change.
+    /// Removes an object if it still has the file of this version, within a change.
     fn remove_version(&self, id: u128, version: Version) -> io::Result<()> {
         let _names = self.lock_names();
-        if self.index.version(id) != Some(version) {
+        let has_file = |current: Version| current.file == version.file;
+        if !self.index.version(id).is_some_and(has_file) {
             return Ok(());
         }
         self.take_name(id)
@@ -1636,8 +1833,6 @@ struct UnfinishedFile {
     /// and was not removed.
     is_in_tmp: bool,
     source: Source,
-    /// The number of the body that is copied, if one is.
-    copied: Option<u64>,
     progress: watch::Sender<Progress>,
 }
 
@@ -1647,7 +1842,6 @@ impl UnfinishedFile {
         id: ObjectId,
         head: Head,
         forms: Vec<Form>,
-        copied: Option<u64>,
         meta: &[u8],
     ) -> io::Result<Self> {
         let _change = files.begin_change()?;
@@ -1672,7 +1866,6 @@ impl UnfinishedFile {
                 version: None,
                 progress: receiver,
             },
-            copied,
             progress,
         };
         unfinished.source.file.write_part(&start, 0)?;
@@ -1686,17 +1879,15 @@ impl UnfinishedFile {
         let files = self.files.clone();
         let _names = files.lock_names();
         self.rename()?;
-        let displaced = files
-            .index
-            .insert_with(&self.place, self.copied, || Object {
-                size,
-                state: ObjectState {
-                    times: self.source.head.times,
-                    failed: None,
-                },
-                last_used: now,
-                eviction_order: Some(eviction_order()),
-            });
+        let displaced = files.index.insert_with(&self.place, || Object {
+            size,
+            state: ObjectState {
+                times: self.source.head.times,
+                failed: None,
+            },
+            last_used: now,
+            eviction_order: Some(eviction_order()),
+        });
         self.note_name();
         for id in displaced {
             let path = files.path(id);
@@ -1705,18 +1896,17 @@ impl UnfinishedFile {
         Ok(())
     }
 
-    /// Gives the file, which has a form more, the name of its object, within a
-    /// change. It does so only when that is still the one of this version, whose
-    /// forms were copied, and removes the file otherwise.
-    fn finish_addition(mut self, version: Version) -> io::Result<Addition> {
+    /// Gives the file, which has forms of an object, the name of that, within a
+    /// change, and has `note` tell the index what else is new of the object. It does
+    /// so only when that is still the one of this version, whose forms were copied,
+    /// and removes the file otherwise.
+    fn finish_copy(mut self, version: Version, note: impl FnOnce(&Index)) -> io::Result<Named> {
         let size = self.complete()?;
         #[cfg(test)]
-        if let Some(work) = &mut *self.files.before_addition.lock().unwrap() {
-            work();
-        }
+        self.files.do_before_change();
         let files = self.files.clone();
         let names = files.lock_names();
-        let addition = match files.index.version(self.place.id) {
+        let named = match files.index.version(self.place.id) {
             Some(current) if current == version => {
                 #[cfg(test)]
                 if let Some(work) = files.before_added_name.lock().unwrap().take() {
@@ -1724,15 +1914,16 @@ impl UnfinishedFile {
                 }
                 self.rename()?;
                 files.index.resize(self.place.id, size);
-                return Ok(Addition::Added);
+                note(&files.index);
+                return Ok(Named::Yes);
             }
-            Some(current) if current.body == version.body => Addition::Refreshed,
-            _ => Addition::OtherBody,
+            Some(current) if current.body == version.body => Named::Changed,
+            _ => Named::OtherBody,
         };
         drop(names);
         log_if_left(&self.tmp_path, fs::remove_file(&self.tmp_path));
         self.is_in_tmp = false;
-        Ok(addition)
+        Ok(named)
     }
 
     /// Writes the length that was not known, has the file written to the disk
@@ -1828,9 +2019,19 @@ impl ObjectFile {
         }
         let mut meta = vec![0; meta_length];
         file.read_exact_at(&mut meta, HEADER_LENGTH as u64)?;
-        Ok(decode_meta(&meta).map(|(key, variant, head)| Self {
-            file,
+        let Some((key, variant, mut head)) = decode_meta(&meta) else {
+            return Ok(None);
+        };
+        if let Some((times, headers)) = attribute(&file).and_then(|it| decode_attribute(&it)) {
+            head = Head {
+                times,
+                headers,
+                ..head
+            };
+        }
+        Ok(Some(Self {
             key: key.to_owned(),
+            file,
             variant,
             head,
             body_start,
@@ -1846,10 +2047,7 @@ impl ObjectFile {
 
     /// `named` has the version of the object before this was opened.
     fn reader(self, named: NamedFile) -> Reader {
-        let (_, progress) = watch::channel(Progress {
-            written: self.size - self.body_start,
-            is_complete: true,
-        });
+        let progress = whole(self.size - self.body_start);
         let version = named.version;
         let file = OpenFile::new(self.file, &named.files.counts);
         let _ = file.named.set(named);
@@ -1951,7 +2149,6 @@ fn decode_form(form: &[u8]) -> Option<Form> {
 /// The meta, or `None` when there are more names than it can count.
 fn encode_meta(id: &ObjectId, head: &Head) -> Option<Vec<u8>> {
     let mut meta = Vec::new();
-    let times = &head.times;
     encode_string(&mut meta, id.key.as_str().as_bytes());
     meta.extend(u16::try_from(id.variant.names().len()).ok()?.to_le_bytes());
     for (name, value) in id.variant.iter() {
@@ -1959,6 +2156,22 @@ fn encode_meta(id: &ObjectId, head: &Head) -> Option<Vec<u8>> {
         meta.push(value.is_some().into());
         encode_string(&mut meta, value.unwrap_or_default());
     }
+    encode_times(&mut meta, &head.times);
+    meta.extend(head.status.as_u16().to_le_bytes());
+    encode_headers(&mut meta, &head.headers);
+    Some(meta)
+}
+
+/// The value of the [`HEAD_ATTRIBUTE`]. It lacks the status, which a 304 does not
+/// change.
+fn encode_attribute(head: &Head) -> Vec<u8> {
+    let mut value = vec![HEAD_VERSION];
+    encode_times(&mut value, &head.times);
+    encode_headers(&mut value, &head.headers);
+    value
+}
+
+fn encode_times(meta: &mut Vec<u8>, times: &Times) {
     for time in [
         times.born,
         times.fresh,
@@ -1968,12 +2181,13 @@ fn encode_meta(id: &ObjectId, head: &Head) -> Option<Vec<u8>> {
     ] {
         meta.extend(nanoseconds(time).to_le_bytes());
     }
-    meta.extend(head.status.as_u16().to_le_bytes());
-    for (name, value) in &head.headers {
-        encode_string(&mut meta, name.as_ref());
-        encode_string(&mut meta, value.as_bytes());
+}
+
+fn encode_headers(meta: &mut Vec<u8>, headers: &HeaderMap) {
+    for (name, value) in headers {
+        encode_string(meta, name.as_ref());
+        encode_string(meta, value.as_bytes());
     }
-    Some(meta)
 }
 
 /// Adds a string, whose length does not fit only when the meta is too large
@@ -1989,26 +2203,25 @@ fn decode_meta(meta: &[u8]) -> Option<(&[u8], Variant, Head)> {
     let mut fields = Fields(meta);
     let key = fields.string()?;
     let variant = fields.variant()?;
-    let times = Times {
-        born: fields.time()?,
-        fresh: fields.time()?,
-        while_revalidate: fields.time()?,
-        if_error: fields.time()?,
-        keep: fields.time()?,
-    };
+    let times = fields.times()?;
     let status = StatusCode::from_u16(u16::from_le_bytes(fields.array()?)).ok()?;
-    let mut headers = HeaderMap::new();
-    while !fields.0.is_empty() {
-        let name = HeaderName::from_bytes(fields.string()?).ok()?;
-        let value = HeaderValue::from_bytes(fields.string()?).ok()?;
-        headers.try_append(name, value).ok()?;
-    }
     let head = Head {
         times,
         status,
-        headers,
+        headers: fields.headers()?,
     };
     Some((key, variant, head))
+}
+
+/// The times and headers in the value of the [`HEAD_ATTRIBUTE`], or `None` when it
+/// is damaged or of another version.
+fn decode_attribute(value: &[u8]) -> Option<(Times, HeaderMap)> {
+    let mut fields = Fields(value);
+    let [version] = fields.array()?;
+    if version != HEAD_VERSION {
+        return None;
+    }
+    Some((fields.times()?, fields.headers()?))
 }
 
 /// What is left to decode.
@@ -2046,6 +2259,27 @@ impl<'a> Fields<'a> {
     fn time(&mut self) -> Option<SystemTime> {
         time(i128::from_le_bytes(self.array()?))
     }
+
+    fn times(&mut self) -> Option<Times> {
+        Some(Times {
+            born: self.time()?,
+            fresh: self.time()?,
+            while_revalidate: self.time()?,
+            if_error: self.time()?,
+            keep: self.time()?,
+        })
+    }
+
+    /// All that is left, as headers.
+    fn headers(&mut self) -> Option<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        while !self.0.is_empty() {
+            let name = HeaderName::from_bytes(self.string()?).ok()?;
+            let value = HeaderValue::from_bytes(self.string()?).ok()?;
+            headers.try_append(name, value).ok()?;
+        }
+        Some(headers)
+    }
 }
 
 /// The time from 1970, below zero before it.
@@ -2066,6 +2300,59 @@ fn time(nanoseconds: i128) -> Option<SystemTime> {
     } else {
         UNIX_EPOCH.checked_add(distance)
     }
+}
+
+/// The value of the [`HEAD_ATTRIBUTE`] of a file, or `None` where it has none or
+/// the system does not give it.
+fn attribute(file: &File) -> Option<Vec<u8>> {
+    attribute_within(file, &ATTRIBUTE_ROOM)
+}
+
+/// The same, where the value fits one of these lengths, which are tried in their
+/// order.
+fn attribute_within(file: &File, room: &[usize]) -> Option<Vec<u8>> {
+    for &most in room {
+        let mut value = Vec::<u8>::with_capacity(most);
+        // SAFETY: the name ends with a zero, and the system writes no more bytes
+        // than the vector has room for.
+        let length = unsafe {
+            libc::fgetxattr(
+                file.as_raw_fd(),
+                HEAD_ATTRIBUTE.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.capacity(),
+            )
+        };
+        if let Ok(length) = usize::try_from(length) {
+            // SAFETY: the system has written as many bytes.
+            unsafe { value.set_len(length) };
+            return Some(value);
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::ERANGE) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Sets the [`HEAD_ATTRIBUTE`] of a file, whole or not at all. It needs no file
+/// that is open to be written.
+fn set_attribute(file: &File, value: &[u8]) -> io::Result<()> {
+    // SAFETY: the name ends with a zero, and the system reads as many bytes of the
+    // value as it has.
+    let result = unsafe {
+        libc::fsetxattr(
+            file.as_raw_fd(),
+            HEAD_ATTRIBUTE.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Makes `dir` if there is none, marks it if nothing is in it, and takes the
@@ -2113,6 +2400,11 @@ fn about(action: &str, path: &Path, error: io::Error) -> io::Error {
         error.kind(),
         format!("cannot {action} {}: {error}", path.display()),
     )
+}
+
+/// The error for a head that an object did not get in all tries.
+fn changed_too_often() -> io::Error {
+    io::Error::other(format!("it changed during each of {MAX_TRIES} tries"))
 }
 
 /// The error for a file that is not the one of its object.
@@ -2202,7 +2494,7 @@ mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet},
         future::ready,
-        os::unix::fs::{PermissionsExt, symlink},
+        os::unix::fs::{MetadataExt, PermissionsExt, symlink},
         pin::{Pin, pin},
         slice,
         sync::{LazyLock, OnceLock, mpsc},
@@ -3161,24 +3453,29 @@ mod tests {
                     object.of_part(last).part().await.unwrap_err()
                 }
                 "a follower" => follower.part().await.unwrap_err(),
-                "a 304" => {
-                    let written = store.write_again(&id, head(), &object, &[Coding::Identity]);
-                    let (mut writer, mut bodies) = written.await.unwrap();
-                    writer.copy(&mut bodies).await.unwrap_err().into()
-                }
                 _ => {
                     // The file is whole when the object is looked at.
                     let whole = File::options().write(true).open(path(&store, &id)).unwrap();
                     let length = whole.metadata().unwrap().len() + 1;
                     whole.set_len(length).unwrap();
-                    let form = brotli_form(&store, b"brotli").await;
-                    let cut_at = length - 1;
-                    let is_wanted = move |_: &Head| {
-                        whole.set_len(cut_at).unwrap();
-                        true
-                    };
-                    let added = store.add_form(&id, body, form, *NOW, is_wanted).await;
-                    added.unwrap_err()
+                    let cut = move || whole.set_len(length - 1).unwrap();
+                    if who == "a 304" {
+                        let kept = move |_: &[Form]| {
+                            cut();
+                            vec![Coding::Identity]
+                        };
+                        let head = head();
+                        let copied = store.refresh_by_copy(&id, &object, &head, kept, *NOW, || 0);
+                        copied.await.unwrap_err().into()
+                    } else {
+                        let form = brotli_form(&store, b"brotli").await;
+                        let is_wanted = move |_: &Head| {
+                            cut();
+                            true
+                        };
+                        let added = store.add_form(&id, body, form, *NOW, is_wanted).await;
+                        added.unwrap_err()
+                    }
                 }
             };
             assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{who}");
@@ -3190,7 +3487,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_object_that_got_another_file_stays_when_the_old_one_cannot_be_read() {
-        for event in [Event::Response, Event::NotModified] {
+        for event in [Event::Response, Event::NotModifiedByCopy] {
             let dir = TempDir::new().unwrap();
             let store = open(&dir);
             let id = key("/");
@@ -3342,13 +3639,11 @@ mod tests {
 
         // A copy that finds out which side it was.
         let full = File::options().write(true).open("/dev/full").unwrap();
-        let written = store.write_again(&id, head(), &object, &[Coding::Identity]);
-        let (mut writer, mut bodies) = written.await.unwrap();
+        let (mut writer, mut bodies) = copying(&store, &id, head(), &object).await;
         writer.file.source.file = OpenFile::new(full, &store.files.counts);
         writer.copy(&mut bodies).await.unwrap_err();
         assert_eq!(failures(&store), (0, 2), "a copy to a full disk");
-        let written = store.write_again(&id, head(), &object, &[Coding::Identity]);
-        let (mut writer, mut bodies) = written.await.unwrap();
+        let (mut writer, mut bodies) = copying(&store, &id, head(), &object).await;
         File::options()
             .write(true)
             .open(path(&store, &id))
@@ -3724,8 +4019,10 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum Event {
         Response,
-        /// The new file has every form.
+        /// The file stays.
         NotModified,
+        /// The new file has every form.
+        NotModifiedByCopy,
         /// The new file has the first form alone.
         NotModifiedWithoutTheMade,
         Purge,
@@ -3757,14 +4054,16 @@ mod tests {
             let key = key("/");
             match self {
                 Self::Response => put(store, &key, head(), &[b"new"]).await,
-                Self::NotModified => {
+                Self::NotModified => refresh(store, &key).await,
+                Self::NotModifiedByCopy => {
                     let old = store.read(&key).await.unwrap().unwrap();
-                    write_again(store, &key, refreshed(old.head()), &old, &codings(&old)).await;
+                    let head = refreshed(old.head());
+                    refresh_by_copy(store, &key, head, &old, &codings(&old)).await;
                 }
                 Self::NotModifiedWithoutTheMade => {
                     let old = store.read(&key).await.unwrap().unwrap();
                     let first = [codings(&old)[0]];
-                    write_again(store, &key, refreshed(old.head()), &old, &first).await;
+                    refresh_by_copy(store, &key, refreshed(old.head()), &old, &first).await;
                 }
                 Self::Purge => store.remove(&key).await.unwrap(),
                 Self::Eviction => {
@@ -3810,9 +4109,9 @@ mod tests {
         }
     }
 
-    /// Has each of `events` happen just before the next form goes to its object,
+    /// Has each of `events` happen just before the next form or head goes to its object,
     /// and says how many are left.
-    fn before_additions(store: &Store, events: &[Event]) -> Arc<Mutex<Vec<Event>>> {
+    fn before_changes(store: &Store, events: &[Event]) -> Arc<Mutex<Vec<Event>>> {
         let left = Arc::new(Mutex::new(events.to_vec()));
         let events = left.clone();
         let happen = happening(store);
@@ -3822,7 +4121,7 @@ mod tests {
                 happen(events.remove(0));
             }
         };
-        store.before_addition(work);
+        store.before_change(work);
         left
     }
 
@@ -3836,11 +4135,12 @@ mod tests {
             (vec![Loss], vec![]),
             (vec![Purge, Response], vec![]),
             (vec![Response, NotModified], vec![]),
+            (vec![Response, NotModifiedByCopy], vec![]),
             (vec![], vec![Response]),
             (vec![], vec![Purge]),
             (vec![], vec![Eviction]),
             (vec![], vec![Loss]),
-            (vec![NotModified], vec![NotModified, Response]),
+            (vec![NotModified], vec![NotModifiedByCopy, Response]),
             (vec![], vec![NotModified, NotModified, Purge]),
             (vec![], vec![NotModified, NotModified, Response]),
         ] {
@@ -3853,7 +4153,7 @@ mod tests {
             for event in &before {
                 event.happen(&store).await;
             }
-            let left = before_additions(&store, &during);
+            let left = before_changes(&store, &during);
             let added = store
                 .add_form(&key("/"), number, form, *NOW, |_| true)
                 .await;
@@ -3862,7 +4162,7 @@ mod tests {
             assert_eq!(files_in(&store.files.tmp), BTreeSet::new(), "{name}");
             let is_new = matches!(
                 before.iter().chain(&during).last(),
-                Some(Response | NotModified)
+                Some(Response | NotModified | NotModifiedByCopy)
             );
             let expected = is_new.then_some(&b"new"[..]);
             let object = store.read(&key("/")).await.unwrap();
@@ -3923,18 +4223,21 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_form_goes_to_the_object_that_a_304_has_refreshed() {
-        use Event::NotModified;
-        for (before, during) in [(1, 0), (2, 0), (0, 1), (0, 2), (1, 2)] {
-            let name = format!("{before} before and {during} during the tries");
+        use Event::{NotModified, NotModifiedByCopy};
+        let counts = [(1, 0), (2, 0), (0, 1), (0, 2), (1, 2)];
+        let events = [NotModified, NotModifiedByCopy];
+        let cases = events.map(|event| counts.map(|(before, during)| (event, before, during)));
+        for (event, before, during) in cases.concat() {
+            let name = format!("{event:?}, {before} before and {during} during the tries");
             let dir = TempDir::new().unwrap();
             let store = open(&dir);
             put(&store, &key("/"), head(), &[b"body"]).await;
             let number = body_number(&store, &key("/")).await;
             let form = brotli_form(&store, b"brotli").await;
             for _ in 0..before {
-                NotModified.happen(&store).await;
+                event.happen(&store).await;
             }
-            let left = before_additions(&store, &vec![NotModified; during]);
+            let left = before_changes(&store, &vec![event; during]);
             let added = store
                 .add_form(&key("/"), number, form, *NOW, |_| true)
                 .await;
@@ -3943,6 +4246,8 @@ mod tests {
             assert_eq!(files_in(&store.files.tmp), BTreeSet::new(), "{name}");
             let object = store.read(&key("/")).await.unwrap().unwrap();
             assert_eq!(*object.head(), refreshed_head(), "{name}");
+            let file = File::open(path(&store, &key("/"))).unwrap();
+            assert_eq!(attribute(&file), None, "{name}: the meta has the head");
             assert_eq!(object.body_number(), Some(number), "{name}");
             let brotli = object.of_form(Coding::Brotli).unwrap();
             assert_eq!(body(brotli).await, b"brotli", "{name}");
@@ -3953,6 +4258,381 @@ mod tests {
         }
     }
 
+    /// The number of the file of an object, and its bytes.
+    fn file_of(store: &Store, id: &ObjectId) -> (u64, Vec<u8>) {
+        let path = path(store, id);
+        (fs::metadata(&path).unwrap().ino(), fs::read(&path).unwrap())
+    }
+
+    /// The attribute of the file of an object that has its head, or `None` where
+    /// it has none.
+    fn attribute_of(store: &Store, id: &ObjectId) -> Option<Vec<u8>> {
+        attribute(&File::open(path(store, id)).unwrap())
+    }
+
+    /// Sets that attribute.
+    fn give_attribute(store: &Store, id: &ObjectId, value: &[u8]) {
+        let file = File::open(path(store, id)).unwrap();
+        set_attribute(&file, value).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_attribute_of_a_refreshed_file_has_the_format_of_version_1() {
+        let second = 1_000_000_000_i128;
+        let at = |seconds: u64| UNIX_EPOCH + Duration::from_secs(seconds);
+        let new = Head {
+            times: Times {
+                born: UNIX_EPOCH - Duration::from_secs(1),
+                fresh: at(2),
+                while_revalidate: at(3),
+                if_error: at(4),
+                keep: at(1 << 33),
+            },
+            headers: HeaderMap::from_iter([
+                (header::ETAG, HeaderValue::from_static("\"b\"")),
+                (header::AGE, HeaderValue::from_static("")),
+            ]),
+            ..head()
+        };
+        let expected = [
+            &[1][..],
+            &(-second).to_le_bytes(),
+            &(2 * second).to_le_bytes(),
+            &(3 * second).to_le_bytes(),
+            &(4 * second).to_le_bytes(),
+            &((1 << 33) * second).to_le_bytes(),
+            &[4, 0, 0, 0],
+            b"etag",
+            &[3, 0, 0, 0],
+            b"\"b\"",
+            &[3, 0, 0, 0],
+            b"age",
+            &[0, 0, 0, 0],
+        ]
+        .concat();
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"body"]).await;
+        assert_eq!(attribute_of(&store, &key("/")), None);
+        let old = store.read(&key("/")).await.unwrap().unwrap();
+        let given = give_head(&store, &key("/"), &new, &old).await;
+        assert!(matches!(given, Ok(Refresh::Done(_))));
+        assert_eq!(attribute_of(&store, &key("/")), Some(expected));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attribute_that_does_not_fit_the_first_room_is_read_with_the_next() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"body"]).await;
+        let file = File::open(path(&store, &key("/"))).unwrap();
+        assert_eq!(attribute_within(&file, &[1, 100]), None);
+        let value = [7; 100];
+        set_attribute(&file, &value).unwrap();
+        for (room, is_read) in [
+            (&[100][..], true),
+            (&[99, 100], true),
+            (&[1, 2, 200], true),
+            (&[1, 99], false),
+        ] {
+            let read = attribute_within(&file, room);
+            assert_eq!(read.as_deref(), is_read.then_some(&value[..]), "{room:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_that_is_refreshed_has_the_head_and_the_file_that_was_there() {
+        let dir = TempDir::new().unwrap();
+        let mut store = open(&dir);
+        let id = key("/");
+        put(&store, &id, head(), &[b"body"]).await;
+        add_brotli(&store, &id, b"brotli").await;
+        let before = file_of(&store, &id);
+        let number = body_number(&store, &id).await;
+        let mut slow = store.read(&id).await.unwrap().unwrap();
+        for (seconds, etag) in [(10, "\"b\""), (20, "\"c\"")] {
+            let new = Head {
+                times: times(*NOW + Duration::from_secs(seconds)),
+                headers: HeaderMap::from_iter([(header::ETAG, etag.parse().unwrap())]),
+                ..head()
+            };
+            store.mark_failed(&id, *NOW, None);
+            let old = store.read(&id).await.unwrap().unwrap();
+            let every = |forms: &[Form]| forms.iter().map(|form| form.coding).collect();
+            let used = *NOW + Duration::from_secs(seconds + 1);
+            let given = store.refresh(&id, &old, &new, every, used, move || 7).await;
+            let Ok(Refresh::Done(given)) = given else {
+                panic!("the object is not refreshed");
+            };
+            let entry = Object {
+                size: file_length(&store, &id),
+                state: state(new.times),
+                last_used: used,
+                eviction_order: Some(7),
+            };
+            assert_eq!(index_entry(&store, &id), entry);
+            let stored = store.read(&id).await.unwrap().unwrap();
+            for object in [given, stored] {
+                assert_eq!(*object.head(), new);
+                assert_eq!(object.body_number(), Some(number));
+                assert_eq!(codings(&object), [Coding::Identity, Coding::Brotli]);
+                let brotli = object.of_form(Coding::Brotli).unwrap();
+                assert_eq!(body(brotli).await, b"brotli");
+                assert_eq!(body(object).await, b"body");
+            }
+            assert!(file_of(&store, &id) == before, "it is another file");
+        }
+        assert_eq!(*slow.head(), head());
+        assert_eq!(part(&mut slow).await.unwrap(), "body");
+        let last = store.read(&id).await.unwrap().unwrap().head().clone();
+        drop(slow);
+        store.close().await;
+        drop(store);
+        store = open(&dir);
+        assert_eq!(*store.read(&id).await.unwrap().unwrap().head(), last);
+        assert_eq!(index_entry(&store, &id).state, state(last.times));
+        assert!(file_of(&store, &id) == before, "it is another file");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_head_that_the_file_does_not_take_needs_a_copy_which_has_it_in_its_meta() {
+        let long = Head {
+            headers: HeaderMap::from_iter([(
+                header::ETAG,
+                HeaderValue::from_str(&"a".repeat(MAX_ATTRIBUTE_LENGTH)).unwrap(),
+            )]),
+            ..refreshed_head()
+        };
+        for (code, new) in [
+            (Some(libc::EOPNOTSUPP), refreshed_head()),
+            (Some(libc::ENOSPC), refreshed_head()),
+            (Some(libc::EDQUOT), refreshed_head()),
+            (Some(libc::EPERM), refreshed_head()),
+            // The system itself refuses this one.
+            (None, long),
+        ] {
+            for is_refreshed in [false, true] {
+                let name = format!("{code:?}, refreshed before: {is_refreshed}");
+                let dir = TempDir::new().unwrap();
+                let store = open(&dir);
+                let id = key("/");
+                put(&store, &id, head(), &[b"body"]).await;
+                add_brotli(&store, &id, b"brotli").await;
+                if is_refreshed {
+                    refresh(&store, &id).await;
+                    assert!(attribute_of(&store, &id).is_some());
+                }
+                let old = store.read(&id).await.unwrap().unwrap();
+                let before = file_of(&store, &id);
+                let (entry, attribute) = (index_entry(&store, &id), attribute_of(&store, &id));
+                store.refuse_attributes(code);
+                let given = give_head(&store, &id, &new, &old).await;
+                let Ok(Refresh::NeedsCopy(given)) = given else {
+                    panic!("{name}: it needs no copy");
+                };
+                assert_eq!(*given.head(), new, "{name}");
+                assert_eq!(body(given).await, b"body", "{name}");
+                assert!(file_of(&store, &id) == before, "{name}");
+                assert_eq!(attribute_of(&store, &id), attribute, "{name}");
+                assert_eq!(index_entry(&store, &id), entry, "{name}");
+                assert_eq!(store.counts().not_written.get(), 0, "{name}");
+
+                let number = body_number(&store, &id).await;
+                refresh_by_copy(&store, &id, new.clone(), &old, &codings(&old)).await;
+                assert_ne!(file_of(&store, &id).0, before.0, "{name}");
+                assert_eq!(attribute_of(&store, &id), None, "{name}");
+                assert_eq!(body_number(&store, &id).await, number, "{name}");
+                store.close().await;
+                drop((old, store));
+                let object = open(&dir).read(&id).await.unwrap().unwrap();
+                assert_eq!(*object.head(), new, "{name}");
+                assert_eq!(codings(&object), [Coding::Identity, Coding::Brotli]);
+                assert_eq!(body(object).await, b"body", "{name}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attribute_that_cannot_be_read_leaves_the_head_that_the_file_has() {
+        let whole = encode_attribute(&refreshed_head());
+        let changed = |at: usize, byte: u8| {
+            let mut value = whole.clone();
+            value[at] = byte;
+            value
+        };
+        let of_times = 1 + 5 * 16;
+        for (name, value) in [
+            ("empty", Vec::new()),
+            ("of version 0", changed(0, 0)),
+            ("of version 2", changed(0, 2)),
+            ("the version alone", whole[..1].to_vec()),
+            ("cut in its times", whole[..of_times - 1].to_vec()),
+            ("cut in its headers", whole[..whole.len() - 1].to_vec()),
+            ("with more after them", [&whole[..], &[0]].concat()),
+            ("with a time that there is none of", changed(16, 0x7f)),
+            ("with a name that is too long", changed(of_times, 200)),
+            ("with a name that is none", changed(of_times + 4, b' ')),
+            ("with a value that is none", changed(whole.len() - 1, b'\n')),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            let id = key("/");
+            put(&store, &id, head(), &[b"body"]).await;
+            give_attribute(&store, &id, &value);
+            let object = store.read(&id).await.unwrap().unwrap();
+            assert_eq!(*object.head(), head(), "{name}");
+            store.close().await;
+            drop((object, store));
+
+            let store = open(&dir);
+            assert_eq!(
+                index_entry(&store, &id).state,
+                state(head().times),
+                "{name}"
+            );
+            let object = store.read(&id).await.unwrap().unwrap();
+            assert_eq!(*object.head(), head(), "{name}");
+            assert_eq!(body(object).await, b"body", "{name}");
+            // The next 304 sets one that can be read.
+            refresh(&store, &id).await;
+            let object = store.read(&id).await.unwrap().unwrap();
+            assert_eq!(*object.head(), refreshed_head(), "{name}");
+        }
+    }
+
+    /// The two ways in which an object gets the head of a 304.
+    #[derive(Clone, Copy, Debug)]
+    enum Way {
+        Attribute,
+        Copy,
+    }
+
+    impl Way {
+        /// Has the object for `/` get the head of a 304 to a fetch that has read
+        /// `old`, by which it may have every form.
+        async fn give(self, store: &Store, old: &Reader) -> io::Result<()> {
+            match self {
+                Self::Attribute => {
+                    give_head(store, &key("/"), &refreshed_head(), old).await?;
+                }
+                Self::Copy => {
+                    let every = |forms: &[Form]| forms.iter().map(|form| form.coding).collect();
+                    let head = refreshed_head();
+                    let id = key("/");
+                    let copied = store.refresh_by_copy(&id, old, &head, every, *NOW, || 0);
+                    copied.await?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_form_that_comes_before_a_304_is_kept_by_it() {
+        for way in [Way::Attribute, Way::Copy] {
+            for is_during in [false, true] {
+                let name = format!("{way:?}, during it: {is_during}");
+                let dir = TempDir::new().unwrap();
+                let store = open(&dir);
+                let id = key("/");
+                put(&store, &id, head(), &[b"body"]).await;
+                let old = store.read(&id).await.unwrap().unwrap();
+                if is_during {
+                    let mut work = Some(within(&store, async |store| {
+                        add_brotli(&store, &key("/"), b"brotli").await;
+                    }));
+                    store.before_change(move || {
+                        if let Some(work) = work.take() {
+                            work();
+                        }
+                    });
+                } else {
+                    add_brotli(&store, &id, b"brotli").await;
+                }
+                way.give(&store, &old).await.unwrap();
+                assert_eq!(files_in(&store.files.tmp), BTreeSet::new(), "{name}");
+                let object = store.read(&id).await.unwrap().unwrap();
+                assert_eq!(*object.head(), refreshed_head(), "{name}");
+                assert_eq!(object.body_number(), old.body_number(), "{name}");
+                let brotli = object.of_form(Coding::Brotli).unwrap();
+                assert_eq!(body(brotli).await, b"brotli", "{name}");
+                assert_eq!(body(object).await, b"body", "{name}");
+                let entry = index_entry(&store, &id);
+                assert_eq!(entry.size, file_length(&store, &id), "{name}");
+                assert_eq!(entry.state, state(refreshed_head().times), "{name}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_304_about_a_body_that_is_replaced_or_gone_changes_nothing() {
+        use Event::{Eviction, Loss, Purge, Response};
+        for way in [Way::Attribute, Way::Copy] {
+            for event in [Response, Purge, Eviction, Loss] {
+                for is_during in [false, true] {
+                    let name = format!("{way:?}, {event:?}, during it: {is_during}");
+                    let dir = TempDir::new().unwrap();
+                    let store = open(&dir);
+                    let id = key("/");
+                    put(&store, &id, head(), &[b"old"]).await;
+                    let old = store.read(&id).await.unwrap().unwrap();
+                    if is_during {
+                        let left = before_changes(&store, &[event]);
+                        way.give(&store, &old).await.unwrap();
+                        assert!(left.lock().unwrap().is_empty(), "{name}");
+                    } else {
+                        event.happen(&store).await;
+                        way.give(&store, &old).await.unwrap();
+                    }
+                    assert_eq!(files_in(&store.files.tmp), BTreeSet::new(), "{name}");
+                    let object = store.read(&id).await.unwrap();
+                    if matches!(event, Response) {
+                        let object = object.unwrap();
+                        assert_eq!(*object.head(), head(), "{name}");
+                        assert_eq!(attribute_of(&store, &id), None, "{name}");
+                        assert_eq!(index_entry(&store, &id).state, state(head().times));
+                        assert_eq!(body(object).await, b"new", "{name}");
+                    } else {
+                        assert!(object.is_none(), "{name}");
+                        assert_eq!(files_in(&store.files.objects), BTreeSet::new(), "{name}");
+                        assert_eq!(store.files.index.size(), 0, "{name}");
+                    }
+                    assert_eq!(body(old).await, b"old", "{name}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_head_is_given_up_when_the_object_gets_another_file_during_three_tries() {
+        for way in [Way::Attribute, Way::Copy] {
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            put(&store, &key("/"), head(), &[b"body"]).await;
+            let old = store.read(&key("/")).await.unwrap().unwrap();
+            let left = before_changes(&store, &[Event::NotModifiedByCopy; 4]);
+            let error = way.give(&store, &old).await.unwrap_err();
+            assert_eq!(error.to_string(), "it changed during each of 3 tries");
+            assert_eq!(left.lock().unwrap().len(), 1, "{way:?}");
+            assert_eq!(files_in(&store.files.tmp), BTreeSet::new(), "{way:?}");
+            let stored = stored(&store, &key("/")).await;
+            assert_eq!(stored.unwrap(), b"body", "{way:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_that_a_304_has_refreshed_is_removed_when_its_body_cannot_be_read() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let id = key("/");
+        put(&store, &id, head(), &[b"body"]).await;
+        let mut old = store.read(&id).await.unwrap().unwrap();
+        refresh(&store, &id).await;
+        cut(&store, &id);
+        old.part().await.unwrap_err();
+        assert_removed(&store, &id).await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_form_is_given_up_when_the_object_is_refreshed_during_three_tries() {
         let dir = TempDir::new().unwrap();
@@ -3960,7 +4640,7 @@ mod tests {
         put(&store, &key("/"), head(), &[b"body"]).await;
         let number = body_number(&store, &key("/")).await;
         let form = brotli_form(&store, b"brotli").await;
-        let left = before_additions(&store, &[Event::NotModified; 4]);
+        let left = before_changes(&store, &[Event::NotModified; 4]);
         let added = store
             .add_form(&key("/"), number, form, *NOW, |_| true)
             .await;
@@ -3984,7 +4664,7 @@ mod tests {
             for _ in 0..before {
                 Event::NotModified.happen(&store).await;
             }
-            before_additions(&store, &vec![Event::NotModified; during]);
+            before_changes(&store, &vec![Event::NotModified; during]);
             let is_wanted = |new: &Head| *new == head();
             let added = store
                 .add_form(&key("/"), number, form, *NOW, is_wanted)
@@ -4009,7 +4689,7 @@ mod tests {
         assert_eq!(body_number(&store, &key("/")).await, first);
         let old = store.read(&key("/")).await.unwrap().unwrap();
         for forms in [&[Coding::Identity, Coding::Brotli][..], &[Coding::Identity]] {
-            write_again(&store, &key("/"), head(), &old, forms).await;
+            refresh_by_copy(&store, &key("/"), head(), &old, forms).await;
             assert_eq!(body_number(&store, &key("/")).await, first);
         }
 
@@ -4024,14 +4704,17 @@ mod tests {
         let second = body_number(&store, &key("/")).await;
         assert_ne!(second, first);
         // A reader may say the number of the body before, when that is replaced
-        // just as it is read. A copy does not bring that number back.
+        // just as it is read. Its head goes to neither.
         old.source.version = old.source.version.map(|version| Version {
-            file: version.file,
             body: first,
+            ..version
         });
-        write_again(&store, &key("/"), head(), &old, &[Coding::Identity]).await;
-        let third = body_number(&store, &key("/")).await;
-        assert!(![first, second].contains(&third));
+        let given = give_head(&store, &key("/"), &refreshed_head(), &old).await;
+        assert!(matches!(given, Ok(Refresh::OtherBody)));
+        refresh_by_copy(&store, &key("/"), refreshed_head(), &old, &codings(&old)).await;
+        assert_eq!(body_number(&store, &key("/")).await, second);
+        let object = store.read(&key("/")).await.unwrap().unwrap();
+        assert_eq!(*object.head(), head());
     }
 
     #[tokio::test(start_paused = true)]
@@ -4116,18 +4799,53 @@ mod tests {
         assert_eq!(store.files.index.size(), 8 * small_size() + 1);
     }
 
-    /// Writes an object with this key and these forms of `object`.
-    async fn write_again(
+    /// Writes an object again with another head and with these of its forms, where
+    /// it still has the body of `object`.
+    async fn refresh_by_copy(
         store: &Store,
         key: &ObjectId,
         head: Head,
         object: &Reader,
         codings: &[Coding],
     ) {
-        let written = store.write_again(key, head, object, codings).await;
-        let (mut writer, mut bodies) = written.unwrap();
-        while writer.copy(&mut bodies).await.unwrap() {}
-        writer.end(*NOW, || 0).await.unwrap();
+        let kept = |_: &[Form]| codings.to_vec();
+        let copied = store.refresh_by_copy(key, object, &head, kept, *NOW, || 0);
+        copied.await.unwrap();
+    }
+
+    /// Refreshes an object, whose file stays.
+    async fn refresh(store: &Store, id: &ObjectId) {
+        let old = store.read(id).await.unwrap().unwrap();
+        let given = give_head(store, id, &refreshed(old.head()), &old).await;
+        assert!(matches!(given, Ok(Refresh::Done(_))));
+    }
+
+    /// Gives an object another head, with which it may keep every form, where it
+    /// still has the body of `object`.
+    async fn give_head(
+        store: &Store,
+        id: &ObjectId,
+        head: &Head,
+        object: &Reader,
+    ) -> io::Result<Refresh> {
+        let every = |forms: &[Form]| forms.iter().map(|form| form.coding).collect();
+        let given = store.refresh(id, object, head, every, *NOW, || 0);
+        given.await
+    }
+
+    /// What writes an object with this head and the forms of `object`, and what
+    /// reads all of these.
+    async fn copying(
+        store: &Store,
+        key: &ObjectId,
+        head: Head,
+        object: &Reader,
+    ) -> (Writer, Reader) {
+        let writer = store.create(key, head, object.forms()).await.unwrap();
+        (
+            writer,
+            object.source.reader_of(0..object.source.forms.len()),
+        )
     }
 
     #[tokio::test(start_paused = true)]
@@ -4152,10 +4870,7 @@ mod tests {
         };
         let old = store.read(&key("/")).await.unwrap().unwrap();
         let key = key("/");
-        let written = store
-            .write_again(&key, new_head.clone(), &old, &codings(&old))
-            .await;
-        let (mut writer, mut bodies) = written.unwrap();
+        let (mut writer, mut bodies) = copying(&store, &key, new_head.clone(), &old).await;
         let meta_length = encode_meta(&key, &new_head).unwrap().len();
         let header = fs::read(&writer.file.tmp_path).unwrap()[..HEADER_LENGTH].to_vec();
         assert_eq!(header, encode_header(meta_length, &forms));
@@ -4217,7 +4932,7 @@ mod tests {
         add_brotli(&store, &key("/"), b"brotli").await;
         let old = store.read(&key("/")).await.unwrap().unwrap();
         assert_eq!(old.forms().len(), 2);
-        write_again(&store, &key("/"), head(), &old, &[Coding::Identity]).await;
+        refresh_by_copy(&store, &key("/"), head(), &old, &[Coding::Identity]).await;
         assert!(fs::read(path(&store, &key("/"))).unwrap() == one);
         assert_eq!(index_entry(&store, &key("/")).size, one.len() as u64);
         let object = store.read(&key("/")).await.unwrap().unwrap();
@@ -4236,10 +4951,7 @@ mod tests {
         let old = store.read(&key("/")).await.unwrap().unwrap();
         for is_stored in [true, false] {
             for more in [None, Some("one byte more than that")] {
-                let written = store
-                    .write_again(&key("/"), head(), &old, &codings(&old))
-                    .await;
-                let (mut writer, _) = written.unwrap();
+                let (mut writer, _) = copying(&store, &key("/"), head(), &old).await;
                 let mut first = old.source().reader();
                 assert!(writer.copy(&mut first).await.unwrap());
                 // The first form is at its end, and nothing of the next is there.
@@ -4472,7 +5184,7 @@ mod tests {
             store.mark_used(&key("/"), *NOW + DAY, -7);
             store.mark_failed(&key("/"), *NOW, None);
             let before = index_entry(&store, &key("/"));
-            let left = before_additions(&store, &vec![NotModified; during]);
+            let left = before_changes(&store, &vec![NotModified; during]);
             let added = store
                 .add_form(&key("/"), number, form, *NOW, |_| true)
                 .await;
@@ -4508,7 +5220,7 @@ mod tests {
             for _ in 0..between {
                 NotModifiedWithoutTheMade.happen(&store).await;
             }
-            let left = before_additions(&store, &vec![NotModifiedWithoutTheMade; during]);
+            let left = before_changes(&store, &vec![NotModifiedWithoutTheMade; during]);
             let added = store
                 .add_form(&key("/"), number, form, *NOW, |_| true)
                 .await;
@@ -4552,17 +5264,19 @@ mod tests {
                     allowed.len() == named.len() && allowed.iter().all(|it| named.contains(it))
                 });
                 if let Some(copied) = copied {
-                    write_again(&store, &key("/"), new_head.clone(), &last, &named).await;
+                    refresh_by_copy(&store, &key("/"), new_head.clone(), &last, &named).await;
                     check_forms(&store, &key("/"), copied).await;
                     let new = store.read(&key("/")).await.unwrap().unwrap();
                     assert_eq!(*new.head(), new_head, "{name}");
                     assert_eq!(new.body_number(), number, "{name}");
                 } else {
                     let before = tree(dir.path());
-                    let written = store.write_again(&key("/"), new_head, &last, &named).await;
-                    let Err(error) = written else {
-                        panic!("{name} are copied");
-                    };
+                    let id = key("/");
+                    let kept = |_: &[Form]| named.clone();
+                    let given = store.refresh(&id, &last, &new_head, kept, *NOW, || 0).await;
+                    assert!(given.is_err(), "{name} are kept");
+                    let copied = store.refresh_by_copy(&id, &last, &new_head, kept, *NOW, || 0);
+                    let error = io::Error::from(copied.await.unwrap_err());
                     assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}");
                     assert!(tree(dir.path()) == before, "{name}");
                 }
@@ -4592,10 +5306,7 @@ mod tests {
         }
 
         let old = store.read(&key).await.unwrap().unwrap();
-        let written = store
-            .write_again(&key, old.head().clone(), &old, &codings(&old))
-            .await;
-        let (mut writer, mut bodies) = written.unwrap();
+        let (mut writer, mut bodies) = copying(&store, &key, old.head().clone(), &old).await;
         let object = writer.source().reader();
         assert_eq!(object.forms(), old.forms());
         let readers = [Coding::Gzip, Coding::Identity, Coding::Brotli]
@@ -5718,7 +6429,7 @@ mod tests {
                 eviction_order: None,
             };
             let place = place(id.key.as_str().as_bytes(), &id.variant);
-            files.index.insert_with(&place, None, || object);
+            files.index.insert_with(&place, || object);
         };
         add(&ids[0]);
         let removal = Waiter::default();
@@ -6210,12 +6921,6 @@ mod tests {
         }
     }
 
-    /// Stores an object again as it is, as a 304 does.
-    async fn refresh(store: &Store, id: &ObjectId) {
-        let old = store.read(id).await.unwrap().unwrap();
-        write_again(store, id, refreshed(old.head()), &old, &codings(&old)).await;
-    }
-
     #[tokio::test(start_paused = true)]
     async fn what_was_stored_last_decides_by_which_names_a_key_has_its_objects() {
         let both = variant("/", &[("cookie", Some("a")), ("origin", None)]);
@@ -6250,7 +6955,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_304_that_comes_after_a_response_by_another_list_decides_too() {
+    async fn a_304_that_comes_after_a_response_by_another_list_changes_nothing() {
         let (a, b) = (by_cookie("/", "a"), by_cookie("/", "b"));
         for (refreshed, stored) in [
             (a.clone(), vec![key("/")]),
@@ -6265,14 +6970,17 @@ mod tests {
                 put(&store, id, head(), &[b"new"]).await;
             }
             check_objects(&store, &stored);
-            write_again(&store, &refreshed, refreshed_head(), &old, &codings(&old)).await;
-            check_objects(&store, slice::from_ref(&refreshed));
-            assert_eq!(self::stored(&store, &refreshed).await.unwrap(), b"old");
+            let before = tree(dir.path());
+            let given = give_head(&store, &refreshed, &refreshed_head(), &old).await;
+            assert!(matches!(given, Ok(Refresh::OtherBody)));
+            refresh_by_copy(&store, &refreshed, refreshed_head(), &old, &codings(&old)).await;
+            check_objects(&store, &stored);
+            assert!(tree(dir.path()) == before);
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_304_writes_one_variant_again_and_leaves_the_others() {
+    async fn a_304_refreshes_one_variant_and_leaves_the_others() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         let ids = ["a", "b", "c"].map(|value| by_cookie("/", value));
@@ -6914,7 +7622,7 @@ mod tests {
             let form = brotli_form(&store, b"of a").await;
             let changed = other.clone();
             let mut work = Some(within(&store, move |store| change(store, changed)));
-            store.before_addition(move || {
+            store.before_change(move || {
                 work.take().unwrap()();
             });
             let added = store.add_form(&id, number, form, *NOW, |_| true).await;
@@ -6940,7 +7648,7 @@ mod tests {
             let mut work = Some(within(&store, async move |store| {
                 put(&store, &stored, head(), &[b"new"]).await;
             }));
-            store.before_addition(move || work.take().unwrap()());
+            store.before_change(move || work.take().unwrap()());
             let added = store.add_form(&id, number, form, *NOW, |_| true).await;
             assert_eq!(added.unwrap(), Addition::OtherBody);
             check_objects(&store, &[new]);

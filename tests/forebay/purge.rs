@@ -696,7 +696,7 @@ async fn a_purge_removes_what_is_stored_just_then_and_nothing_starts_before_it_i
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_body_that_a_304_writes_back_just_then_is_removed_by_the_purge() {
+async fn an_object_that_a_304_refreshes_just_then_is_removed_by_the_purge() {
     let mut origin = Origin::start().await;
     let forebay = start_with_token(origin.address()).await;
     let times = "max-age=60, stale-while-revalidate=60";

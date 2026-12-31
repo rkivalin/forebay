@@ -1364,50 +1364,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_form_that_is_not_copied_yet_has_its_own_length() {
-        let dir = TempDir::new().unwrap();
-        let (store, _) = Store::open(
-            dir.path(),
-            u64::MAX,
-            NOW,
-            |_| None,
-            |_| Some(Coding::Identity),
-            |_, _| None::<()>,
-        )
-        .unwrap();
-        let key = Key::new("www.example.com", "/");
-        let mut writer = store
-            .write(&id(&key), head(), Coding::Identity)
-            .await
-            .unwrap();
-        writer.write("some text".into()).await.unwrap();
-        writer.end(NOW, || 0).await.unwrap();
-        add_form(&store, &key, Coding::Brotli, "short").await;
-
-        // As after a 304, before the first byte is copied.
-        let object = store.read(&id(&key)).await.unwrap().unwrap();
-        let both = [Coding::Identity, Coding::Brotli];
-        let written = store.write_again(&id(&key), head(), &object, &both).await;
-        let (writer, _bodies) = written.unwrap();
-        for (accepted, coding, length, etag) in [
-            ("br", Some("br"), "5", "W/\"a\""),
-            ("gzip", None, "9", "\"a\""),
-        ] {
-            let request = Request::get("/").header(header::ACCEPT_ENCODING, accepted);
-            let request = request.body(()).unwrap();
-            let reader = writer.source().reader();
-            let forms = Queue::default();
-            let answering = Answering::of(reader, &id(&key), request.headers(), &forms).unwrap();
-            let response = object_response(&request, answering, NOW, &mut log());
-            let headers = response.headers();
-            let sent = headers.get(header::CONTENT_ENCODING);
-            assert_eq!(sent.map(|coding| coding.to_str().unwrap()), coding);
-            assert_eq!(headers[header::CONTENT_LENGTH], length, "{accepted}");
-            assert_eq!(headers[header::ETAG], etag, "{accepted}");
-        }
-    }
-
-    #[tokio::test]
     async fn a_file_that_is_not_written_to_its_end_is_an_error_of_the_store() {
         let dir = TempDir::new().unwrap();
         let coding = |_: &Head| Some(Coding::Identity);

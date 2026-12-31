@@ -1,7 +1,7 @@
 //! Responses whose `Vary` names a header of the request, each of which is for
 //! the requests with the same value.
 
-use std::{io::Read, panic::Location, time::Duration};
+use std::{fs, io::Read, panic::Location, time::Duration};
 
 use brotli::Decompressor;
 use forebay::{
@@ -1101,6 +1101,101 @@ async fn two_fetches_that_write_the_same_variant_do_not_meet() {
         }
         assert_eq!(count(&forebay), 1);
         origin.got_nothing();
+    }
+}
+
+#[tokio::test]
+async fn a_fetch_that_hung_leaves_a_newer_body_as_it_is() {
+    let refreshed = "forebay; fwd=stale; fwd-status=304; stored";
+    let is_new = [("cache-control", "max-age=1000"), ("x-late", "1")];
+    // The `Cache-Control` of the newer body, the status that the first fetch gets,
+    // and what its client learns when it gets that body.
+    for (cache_control, status, member) in [
+        ("max-age=100", 304, Some(refreshed)),
+        (
+            "max-age=60, stale-while-revalidate=10",
+            304,
+            Some(refreshed),
+        ),
+        ("max-age=60", 304, None),
+        (
+            "max-age=60, stale-if-error=300",
+            503,
+            Some("forebay; fwd=stale; fwd-status=503; ttl=0; detail=stale-if-error"),
+        ),
+    ] {
+        let name = format!("{cache_control}, {status}");
+        let mut origin = Origin::start().await;
+        let forebay = start_with(&mut origin, &[FRESH, BY_ORIGIN, ("etag", "\"a\"")], &[A]).await;
+        forebay.clock.advance(60);
+        let first = wait(&forebay, &[A]).await;
+        let hung = next_fetch(&mut origin, A).await;
+        assert!(is_conditional(&hung));
+        // A response without names for another value takes the variant away.
+        let over = [("cache-control", "max-age=0, stale-while-revalidate=5")];
+        fetch_beside(&forebay, &mut origin, B, &over).await;
+        assert_eq!(count(&forebay), 1);
+        forebay.clock.advance(5);
+        let second = wait(&forebay, &[A]).await;
+        let fetch = next_fetch(&mut origin, A).await;
+        assert!(!is_conditional(&fetch));
+        let lines = [
+            ("cache-control", cache_control),
+            BY_ORIGIN,
+            ("etag", "\"b\""),
+        ];
+        fetch.answer(response(200, &lines, "newer"));
+        assert_eq!(status_and_text(second.await.unwrap()).await.1, "newer");
+        in_time(async {
+            while forebay.server.running_fetches() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let file = object_files(forebay.dir.path()).remove(0);
+        let before = fs::read(&file).unwrap();
+        forebay.clock.advance(60);
+        // One that still needs a fetch joins the one that hangs.
+        let is_over = member.is_none() || status == 503;
+        let mut waiting = vec![first];
+        if is_over {
+            waiting.push(wait(&forebay, &[A]).await);
+        }
+        origin.got_nothing();
+
+        hung.answer(response(status, &is_new, ""));
+        if member.is_none() {
+            for _ in &waiting {
+                let pass = next_pass(&mut origin).await;
+                pass.answer(response(200, &[], "passed"));
+            }
+        }
+        for (at, waiting) in waiting.into_iter().enumerate() {
+            let got = waiting.await.unwrap();
+            if let Some(member) = member {
+                let joined = if at == 0 { "" } else { "; collapsed" };
+                let member = member.replace("; ttl", &format!("{joined}; ttl"));
+                check(got, &member, "newer").await;
+            } else {
+                assert_eq!(status_and_text(got).await.1, "passed", "{name}");
+            }
+        }
+        forebay.no_fetch_runs().await;
+        assert!(fs::read(&file).unwrap() == before, "{name}");
+        assert_eq!(count(&forebay), 1, "{name}");
+        if is_over && status == 304 {
+            // The next one asks about the body that is there.
+            let next = wait(&forebay, &[A]).await;
+            let fetch = next_fetch(&mut origin, A).await;
+            assert_eq!(fetch.request.headers["if-none-match"], "\"b\"");
+            fetch.answer(response(304, &[], ""));
+            check(next.await.unwrap(), refreshed, "newer").await;
+        } else {
+            let hit = send(&forebay, asks(&[A])).await;
+            assert!(!hit.headers().contains_key("x-late"), "{name}");
+            assert!(cache_status(&hit).starts_with("forebay; hit"), "{name}");
+            assert_eq!(status_and_text(hit).await.1, "newer", "{name}");
+        }
     }
 }
 

@@ -34,11 +34,11 @@ use crate::{
     Clock,
     forms::Queue,
     policy::{
-        self, Asked, AskedCodings, CONDITIONS, CONNECTION_HEADERS, Coding, FetchDecision, Key,
-        MemoryDecision, Names, NotStoredReason, ObjectId, ObjectState, Revalidated, RouteTimes,
-        Times, Variant,
+        self, Asked, AskedCodings, CONDITIONS, CONNECTION_HEADERS, Coding, FetchDecision, Form,
+        Key, MemoryDecision, Names, NotStoredReason, ObjectDecision, ObjectId, ObjectState,
+        Revalidated, RouteTimes, Times, Variant,
     },
-    store::{CopyError, Head, Reader, Source, Store, Writer},
+    store::{CopyError, Head, Reader, Refresh, Source, Store, Writer},
     trouble::Trouble,
     unstored::{Recalled, Unstored},
     upstream::{Connector, Listed, Upstream},
@@ -234,7 +234,8 @@ pub enum Fetched {
         detail: Option<&'static str>,
         from: Authority,
     },
-    /// The object that a 304 refreshed, which may still be written.
+    /// The object that the store has after a 304: the one that this refreshed, or
+    /// one that has come since the fetch began and may be served as it is.
     Refreshed { object: Answering, from: Authority },
     /// The stale object that may be served although the fetch failed or is
     /// late.
@@ -608,9 +609,6 @@ impl Fetcher {
         if let FetchDecision::Refreshed(times) = decision
             && let Some(object) = object
         {
-            if place.link.is_cut() {
-                return waiters.tell(Outcome::Nothing);
-            }
             let headers = response.into_parts().0.headers;
             return self
                 .refresh(place, object, times, &headers, from, waiters)
@@ -704,8 +702,6 @@ impl Fetcher {
                 let object = writer.source().reader();
                 let ended = writer.end((self.clock)(), order).await;
                 if ended.is_ok() {
-                    // Those of this file. The object before may have got one
-                    // more while a 304 was waited for.
                     self.forms.add(id, &object);
                 }
                 ended
@@ -717,11 +713,11 @@ impl Fetcher {
         }
     }
 
-    /// Stores an object again, with new times and with the headers of a 304 laid
-    /// over its own, unless the fetch is cut off. It keeps the forms that it may
-    /// have by these headers. Its head says how long the origin's form is while
-    /// that is still copied. When it cannot be stored, the store stays as it was,
-    /// but for an object that cannot be read, which the store removes itself.
+    /// Gives the object that the store has new times and the headers of a 304 laid
+    /// over those of `object`, which the revalidation asked about, unless the fetch
+    /// is cut off or the store has another body by now. The object keeps the forms
+    /// that it may have by these headers. Those who wait learn of it before it is
+    /// copied, where it has to be, and read the file that is there.
     async fn refresh(
         &self,
         place: Place,
@@ -741,39 +737,44 @@ impl Fetcher {
             status: object.head().status,
             headers,
         };
-        let codings = policy::decide_kept_forms(head.status, &head.headers, &object.forms());
-        let written = self
-            .store
-            .write_again(&place.id, head, &object, &codings)
-            .await;
-        let (mut writer, mut bodies) = match written {
-            Ok(written) => written,
-            Err(error) => {
-                log_not_stored(&place.id.key, &error);
-                drop(place);
-                return waiters.tell(Outcome::Nothing);
-            }
+        let kept = |forms: &[Form]| policy::decide_kept_forms(head.status, &head.headers, forms);
+        let link = place.link.clone();
+        let order = move || link.eviction_order.load(Ordering::Relaxed);
+        let Some(change) = place.link.change().await else {
+            return waiters.tell(Outcome::Nothing);
         };
-        waiters.tell(Outcome::Refreshed {
-            object: writer.source(),
-            from,
+        let now = (self.clock)();
+        let (id, store) = (&place.id, &self.store);
+        let refreshed = store.refresh(id, &object, &head, kept, now, order.clone());
+        let refreshed = refreshed.await.unwrap_or_else(|error| {
+            log_not_stored(&id.key, &error);
+            Refresh::OtherBody
         });
-        loop {
-            match writer.copy(&mut bodies).await {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(error) => {
-                    // The store sees to an object that cannot be read.
-                    if let CopyError::NotWritten(error) = error {
-                        log_not_stored(&place.id.key, &error);
-                    }
-                    // A request that comes now is not to join.
-                    drop(place);
-                    return;
-                }
+        drop(change);
+        let tell = |object: &Reader| {
+            waiters.tell(Outcome::Refreshed {
+                object: object.source(),
+                from: from.clone(),
+            });
+        };
+        match refreshed {
+            Refresh::Done(refreshed) => {
+                tell(&refreshed);
+                self.forms.add(id, &refreshed);
             }
+            Refresh::NeedsCopy(refreshed) => {
+                tell(&refreshed);
+                // One that is purged meanwhile is gone, and the copy of it too.
+                let copied = store.refresh_by_copy(id, &object, &head, kept, now, order);
+                match copied.await {
+                    // The store sees to an object that cannot be read.
+                    Ok(()) | Err(CopyError::NotRead(_)) => {}
+                    Err(CopyError::NotWritten(error)) => log_not_stored(&id.key, &error),
+                }
+                self.forms.add(id, &refreshed);
+            }
+            Refresh::OtherBody => waiters.tell(Outcome::NotRefreshed { from }),
         }
-        self.end(&place, &place.id, writer).await;
     }
 
     /// Starts to store a response whose body has this coding, or gives `None`
@@ -1133,7 +1134,7 @@ impl Fetch {
     fn has_file(&self) -> bool {
         matches!(
             *self.outcome.borrow(),
-            Some(Outcome::Stored { .. } | Outcome::TooLarge { .. } | Outcome::Refreshed { .. })
+            Some(Outcome::Stored { .. } | Outcome::TooLarge { .. })
         )
     }
 }
@@ -1445,8 +1446,11 @@ enum Outcome {
         variant: Variant,
         from: Authority,
     },
-    /// The object that a 304 refreshed is written, or it was.
+    /// A 304 has refreshed the object. This is the one that the store had then, with
+    /// its new head.
     Refreshed { object: Source, from: Authority },
+    /// A 304 has come for a body that the store does not have any more.
+    NotRefreshed { from: Authority },
     /// The fetch is late, and still runs. `served` are the times of the object
     /// that was there when that was known, if it could be served then. It may be
     /// served from then on, and any other that the store has by its own times.
@@ -1522,7 +1526,9 @@ impl Waiting {
     /// An object that the fetch stores is given to a request that has the values
     /// of it. Any other object is the one that all who wait have asked for. When
     /// the fetch has failed or is late, that is the one that the store has at that
-    /// moment, whatever it had when the fetch began.
+    /// moment, whatever it had when the fetch began. So it is after a 304. Where the
+    /// store has another body by then than the one that this was for, that is given
+    /// where it may be served without a fetch, and nothing otherwise.
     ///
     /// Where no form of an object answers the request, that one is given
     /// nothing if the fetch stored or refreshed the object. After a failure and
@@ -1535,8 +1541,6 @@ impl Waiting {
                 return Err(NoResponse::Broken);
             };
             let is_purged = self.link.is_cut();
-            let answering =
-                |object: Source| Answering::of(object.reader(), &self.id, request, &self.forms);
             let stored = |object: Source, variant: Variant, detail, from| {
                 let id = ObjectId::of_request(self.id.key.clone(), variant.names(), request);
                 if id.variant != variant {
@@ -1563,14 +1567,19 @@ impl Waiting {
                     let detail = Some(NotStoredReason::TooLarge.token());
                     stored(object, variant, detail, from)
                 }
-                Outcome::Refreshed { .. } if is_purged => Fetched::Nothing,
                 Outcome::Refreshed { object, from } => {
-                    answering(object).map_or(Fetched::Unanswered, |object| Fetched::Refreshed {
-                        object,
-                        from,
-                    })
+                    let reader = object.reader();
+                    let found = if self.store.body_number(&self.id) == reader.body_number() {
+                        self.answered(reader, request)
+                    } else {
+                        self.found_without_a_fetch(request).await
+                    };
+                    Self::refreshed(found, from)
                 }
-                Outcome::Late { served } => match self.found(served, request).await {
+                Outcome::NotRefreshed { from } => {
+                    Self::refreshed(self.found_without_a_fetch(request).await, from)
+                }
+                Outcome::Late { served } => match self.found_on_failure(served, request).await {
                     // What the fetch gives goes before what it brought into the
                     // store meanwhile.
                     _ if !self.is_late() => continue,
@@ -1586,7 +1595,7 @@ impl Waiting {
                     }
                 },
                 Outcome::Failed { failure, served } => {
-                    match (self.found(served, request).await, self.own) {
+                    match (self.found_on_failure(served, request).await, self.own) {
                         (Found::Object(object), _) => Fetched::Stale {
                             object,
                             failure: Some(failure),
@@ -1597,14 +1606,16 @@ impl Waiting {
                         (Found::Nothing, None) => Fetched::Nothing,
                     }
                 }
-                Outcome::NoResponse { why, served } => match self.found(served, request).await {
-                    Found::Object(object) => Fetched::Stale {
-                        object,
-                        failure: None,
-                        trouble: Some(why.into()),
-                    },
-                    Found::Unanswered | Found::Nothing => return Err(why),
-                },
+                Outcome::NoResponse { why, served } => {
+                    match self.found_on_failure(served, request).await {
+                        Found::Object(object) => Fetched::Stale {
+                            object,
+                            failure: None,
+                            trouble: Some(why.into()),
+                        },
+                        Found::Unanswered | Found::Nothing => return Err(why),
+                    }
+                }
                 Outcome::NotStored => match self.own {
                     Some(own) => Self::own_response(own).await?,
                     None => Fetched::Nothing,
@@ -1622,19 +1633,49 @@ impl Waiting {
     /// The object that the store has now for the request, where that may be served
     /// as the fetch has failed or is late: the one with the times `served`, and one
     /// that may be served by its own.
-    async fn found(&self, served: Option<Times>, request: &HeaderMap) -> Found {
+    async fn found_on_failure(&self, served: Option<Times>, request: &HeaderMap) -> Found {
+        let is_served =
+            |times: Times| Some(times) == served || times.is_served_on_failure((self.clock)());
+        self.found(is_served, request).await
+    }
+
+    /// The object that the store has now for the request, where one that is looked
+    /// up may be served without waiting for a fetch.
+    async fn found_without_a_fetch(&self, request: &HeaderMap) -> Found {
+        let failed = self.store.state(&self.id).and_then(|state| state.failed);
+        let is_served = |times: Times| {
+            let state = ObjectState { times, failed };
+            policy::decide_object(&state, (self.clock)()) != ObjectDecision::NeedsFetch
+        };
+        self.found(is_served, request).await
+    }
+
+    /// The object that the store has now for the request, where one with its times
+    /// is served.
+    async fn found(&self, is_served: impl Fn(Times) -> bool, request: &HeaderMap) -> Found {
         // The store has logged an error.
         let reader = self.store.read(&self.id).await.unwrap_or_default();
-        let is_served = |reader: &Reader| {
-            let times = reader.head().times;
-            Some(times) == served || times.is_served_on_failure((self.clock)())
-        };
-        // Once it is read: a purge cuts the fetch off before it removes the object.
-        let Some(reader) = reader.filter(|_| !self.link.is_cut()).filter(is_served) else {
+        let reader = reader.filter(|reader| is_served(reader.head().times));
+        reader.map_or(Found::Nothing, |reader| self.answered(reader, request))
+    }
+
+    /// An object for the request, unless it was purged. That is looked at once the
+    /// object is there: a purge cuts the fetch off before it removes the object.
+    fn answered(&self, reader: Reader, request: &HeaderMap) -> Found {
+        if self.link.is_cut() {
             return Found::Nothing;
-        };
+        }
         Answering::of(reader, &self.id, request, &self.forms)
             .map_or(Found::Unanswered, Found::Object)
+    }
+
+    /// What a request gets after a 304 from this address.
+    fn refreshed(found: Found, from: Authority) -> Fetched {
+        match found {
+            Found::Object(object) => Fetched::Refreshed { object, from },
+            Found::Unanswered => Fetched::Unanswered,
+            Found::Nothing => Fetched::Nothing,
+        }
     }
 
     async fn own_response(own: oneshot::Receiver<NotStored>) -> Result<Fetched, NoResponse> {
@@ -1905,7 +1946,6 @@ fn remove_connection_headers(headers: &mut HeaderMap) {
 #[cfg(test)]
 mod tests {
     use std::{
-        fs::{self, File},
         future::{pending, ready},
         sync::mpsc,
         time::SystemTime,
@@ -1919,7 +1959,7 @@ mod tests {
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex},
         net::TcpListener,
         runtime,
-        task::{self, spawn_blocking},
+        task::{self, spawn_blocking, yield_now},
         time,
     };
 
@@ -2040,6 +2080,7 @@ mod tests {
             .await
             .unwrap();
         let object = writer.source();
+        let refreshed = store.read(&id).await.unwrap().unwrap().source();
         let from = Authority::from_static("192.0.2.10:8080");
         let failure = Failure {
             status: StatusCode::BAD_GATEWAY,
@@ -2066,7 +2107,7 @@ mod tests {
             ),
             (
                 Outcome::Refreshed {
-                    object: object.clone(),
+                    object: refreshed,
                     from: from.clone(),
                 },
                 "refreshed",
@@ -2160,7 +2201,7 @@ mod tests {
             from: from.clone(),
         };
         let refreshed = Outcome::Refreshed {
-            object: object.clone(),
+            object: store.read(&id).await.unwrap().unwrap().source(),
             from,
         };
         let failed = Outcome::Failed {
@@ -2361,7 +2402,7 @@ mod tests {
                 },
                 true,
             ),
-            (Outcome::Refreshed { object, from }, true),
+            (Outcome::Refreshed { object, from }, false),
             (Outcome::Late { served: None }, false),
             (Outcome::NotStored, false),
             (Outcome::Nothing, false),
@@ -2421,68 +2462,118 @@ mod tests {
         reader.part().await.unwrap()
     }
 
-    /// Has a 304 refresh an object whose body is `old`, or cannot be read,
-    /// after another with the body `new` has taken its place. Gives the body
-    /// that is stored then. `is_cut` says whether the fetch is cut off once it
-    /// has begun to write.
-    async fn refresh(is_readable: bool, is_cut: bool) -> Option<Bytes> {
-        let dir = TempDir::new().unwrap();
-        let now = SystemTime::now();
-        let store = open(&dir, now);
-        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
-        let id = id("/");
-        let times = over_at(now);
-        put(&store, &id, times, "old").await;
-        let object = store.read(&id).await.unwrap().unwrap();
-        if !is_readable {
-            let objects = fs::read_dir(dir.path().join("objects")).unwrap();
-            let files = objects.flat_map(|dir| fs::read_dir(dir.unwrap().path()).unwrap());
-            for file in files {
-                let file = File::options().write(true).open(file.unwrap().path());
-                file.unwrap().set_len(0).unwrap();
-            }
-        }
-        put(&store, &id, times, "new").await;
-
-        let link = Arc::new(Link::default());
-        let place = Place {
-            id: id.clone(),
-            link: link.clone(),
-            running: fetcher.running.clone(),
-        };
-        let (outcome, mut told) = watch::channel(None);
+    /// Has a 304 with these headers come at the time of `times` to a fetch that has
+    /// read `object`. Gives what those who wait learn.
+    async fn not_modified(
+        fetcher: &Fetcher,
+        place: Place,
+        object: Reader,
+        times: Times,
+        headers: &HeaderMap,
+    ) -> watch::Receiver<Option<Outcome>> {
+        let (outcome, told) = watch::channel(None);
         let (own, _) = oneshot::channel();
         let waiters = Waiters { outcome, own };
-        let headers = HeaderMap::new();
-        // The refresh changes nothing before it is known whether it is cut.
-        let changing = link.changing.lock().await;
         let from = Authority::from_static("192.0.2.10:8080");
-        let refresh = fetcher.refresh(place, object, times, &headers, from, waiters);
-        let cut = async {
-            // They learn it just before the copy begins.
-            let outcome = told.wait_for(Option::is_some).await.unwrap().clone();
-            assert!(matches!(outcome, Some(Outcome::Refreshed { .. })));
-            if is_cut {
-                link.cut();
-            }
-            drop(changing);
-        };
-        tokio::join!(refresh, cut);
-        stored(&store, &id).await
+        let refresh = fetcher.refresh(place, object, times, headers, from, waiters);
+        refresh.await;
+        told
     }
 
     #[tokio::test]
-    async fn a_304_whose_fetch_is_cut_off_while_the_body_is_copied_changes_nothing() {
-        for (is_readable, is_cut, expected) in [
-            (true, false, Some("old")),
-            (true, true, Some("new")),
-            // The one that cannot be read has been replaced.
-            (false, false, Some("new")),
-            (false, true, Some("new")),
+    async fn a_304_refreshes_only_the_body_that_the_fetch_asked_about() {
+        let now = SystemTime::now();
+        let fresh = |from: SystemTime| Times {
+            fresh: from + Duration::from_secs(60),
+            ..over_at(from)
+        };
+        let new_times = fresh(now + Duration::from_secs(1));
+        // What becomes of the object while the fetch runs, the body and the times
+        // that it has in the end, and the body that those who wait get. Those of a
+        // purge that has not removed it yet get none.
+        for refuses in [false, true] {
+            for (change, stored_then, given) in [
+                ("nothing", Some(("old", new_times)), Some("old")),
+                ("a new one", Some(("new", fresh(now))), Some("new")),
+                ("a new one that is stale", Some(("new", over_at(now))), None),
+                ("its removal", None, None),
+                ("a purge", Some(("old", over_at(now))), None),
+            ] {
+                let name = format!("{change}, refused: {refuses}");
+                let dir = TempDir::new().unwrap();
+                let store = open(&dir, now);
+                store.refuse_attributes(refuses.then_some(libc::EOPNOTSUPP));
+                let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
+                let id = id("/");
+                put(&store, &id, over_at(now), "old").await;
+                let object = store.read(&id).await.unwrap().unwrap();
+                let link = Arc::new(Link::default());
+                let place = running_with(&fetcher, &id, link.clone(), 0);
+                match change {
+                    "a new one" => put(&store, &id, fresh(now), "new").await,
+                    "a new one that is stale" => put(&store, &id, over_at(now), "new").await,
+                    "its removal" => store.remove(&id).await.unwrap(),
+                    "a purge" => link.cut(),
+                    _ => {}
+                }
+                let headers = HeaderMap::new();
+                let told = not_modified(&fetcher, place, object, new_times, &headers).await;
+                assert_eq!(fetcher.running(), 0, "{name}");
+                let times = store.state(&id).map(|state| state.times);
+                assert_eq!(times, stored_then.map(|(_, times)| times), "{name}");
+                let body = stored(&store, &id).await;
+                assert_eq!(body, stored_then.map(|(body, _)| body.into()), "{name}");
+                let waiting = waiting(&store, now, &id, told, link);
+                let fetched = waiting.fetched(&HeaderMap::new()).await;
+                let got = match fetched {
+                    Ok(Fetched::Refreshed { mut object, .. }) => {
+                        object.reader.part().await.unwrap()
+                    }
+                    Ok(Fetched::Nothing) => None,
+                    _ => panic!("{name}: it gets something else"),
+                };
+                assert_eq!(got, given.map(Bytes::from), "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn who_waits_after_a_304_gets_what_the_store_has_by_then() {
+        let now = SystemTime::now();
+        for (change, expected) in [
+            ("nothing", Some("old")),
+            ("a new one", Some("new")),
+            ("its removal", None),
         ] {
-            let stored = refresh(is_readable, is_cut).await;
-            let expected = expected.map(Bytes::from);
-            assert_eq!(stored, expected, "readable: {is_readable}, cut: {is_cut}");
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir, now);
+            let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
+            let id = id("/");
+            put(&store, &id, over_at(now), "old").await;
+            let object = store.read(&id).await.unwrap().unwrap();
+            let place = running_with(&fetcher, &id, Arc::default(), 0);
+            // It is to be revalidated each time, and is given all the same.
+            let headers = HeaderMap::new();
+            let told = not_modified(&fetcher, place, object, over_at(now), &headers).await;
+            match change {
+                "a new one" => {
+                    let fresh = now + Duration::from_secs(60);
+                    let times = Times {
+                        fresh,
+                        ..over_at(now)
+                    };
+                    put(&store, &id, times, "new").await;
+                }
+                "its removal" => store.remove(&id).await.unwrap(),
+                _ => {}
+            }
+            let waiting = waiting(&store, now, &id, told, Arc::default());
+            let got = match waiting.fetched(&HeaderMap::new()).await {
+                Ok(Fetched::Refreshed { mut object, .. }) => object.reader.part().await.unwrap(),
+                Ok(Fetched::Nothing) => None,
+                _ => panic!("{change}: it gets something else"),
+            };
+            assert_eq!(got, expected.map(Bytes::from), "{change}");
         }
     }
 
@@ -2524,13 +2615,8 @@ mod tests {
         let object = store.read(&id).await.unwrap().unwrap();
         let body = object.body_number();
         let place = running_with(&fetcher, &id, Arc::default(), 0);
-        let (outcome, mut told) = watch::channel(None);
-        let (own, _) = oneshot::channel();
-        let waiters = Waiters { outcome, own };
         let times = over_at(now + Duration::from_secs(1));
-        let from = Authority::from_static("192.0.2.10:8080");
-        let refresh = fetcher.refresh(place, object, times, &headers, from, waiters);
-        refresh.await;
+        let mut told = not_modified(&fetcher, place, object, times, &headers).await;
         let Some(Outcome::Refreshed { object, .. }) = told.borrow_and_update().clone() else {
             panic!("the object is not refreshed");
         };
@@ -2588,15 +2674,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_304_queues_the_object_where_the_file_that_it_wrote_needs_a_form() {
+    async fn a_304_queues_the_object_where_it_needs_a_form() {
         // Whether the object has the Brotli form when the fetch opens it, and
         // whether it gets it while the fetch waits for the 304.
         for (is_there, comes, header, is_queued) in [
             (false, false, ("etag", "\"b\""), true),
-            (false, true, ("etag", "\"b\""), true),
+            (false, true, ("etag", "\"b\""), false),
             (true, false, ("etag", "\"b\""), false),
             (false, false, ("cache-control", "no-transform"), false),
             (true, false, ("cache-control", "no-transform"), false),
+            (false, true, ("cache-control", "no-transform"), false),
         ] {
             let dir = TempDir::new().unwrap();
             let now = SystemTime::now();
@@ -2618,19 +2705,14 @@ mod tests {
                 add_brotli(&store, &id, now).await;
             }
             let place = running_with(&fetcher, &id, Arc::default(), 0);
-            let (outcome, _told) = watch::channel(None);
-            let (own, _) = oneshot::channel();
-            let waiters = Waiters { outcome, own };
-            let from = Authority::from_static("192.0.2.10:8080");
             let headers = header_map(&[header]);
-            let refresh = fetcher.refresh(place, object, over_at(now), &headers, from, waiters);
-            refresh.await;
+            not_modified(&fetcher, place, object, over_at(now), &headers).await;
             let name = format!("{header:?}, there: {is_there}, comes: {comes}");
             let object = store.read(&id).await.unwrap().unwrap();
             let is_compressed = header.0 == "etag";
             assert_eq!(
                 object.forms().len() == 2,
-                is_there && is_compressed,
+                (is_there || comes) && is_compressed,
                 "{name}"
             );
             let expected = if is_queued { vec![id] } else { Vec::new() };
@@ -2662,45 +2744,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refreshed_object_says_how_long_its_body_is_before_that_is_copied() {
+    async fn a_refreshed_object_says_how_long_its_body_is() {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
         let store = open(&dir, now);
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
         let id = id("/");
-        let times = over_at(now);
         // Its head has no length.
-        put(&store, &id, times, "old").await;
+        put(&store, &id, over_at(now), "old").await;
         let object = store.read(&id).await.unwrap().unwrap();
         assert_eq!(object.head().headers, HeaderMap::new());
-
-        let link = Arc::new(Link::default());
-        let place = Place {
-            id: id.clone(),
-            link: link.clone(),
-            running: fetcher.running.clone(),
-        };
-        let (outcome, mut told) = watch::channel(None);
-        let (own, _) = oneshot::channel();
-        let waiters = Waiters { outcome, own };
+        let place = running_with(&fetcher, &id, Arc::default(), 0);
         let headers = HeaderMap::new();
-        // The body does not end before this is dropped.
-        let changing = link.changing.lock().await;
-        let from = Authority::from_static("192.0.2.10:8080");
-        let refresh = fetcher.refresh(place, object, times, &headers, from, waiters);
-        let look = async {
-            let outcome = told.wait_for(Option::is_some).await.unwrap().clone();
-            let Some(Outcome::Refreshed { object, .. }) = outcome else {
-                panic!("the object is not refreshed");
-            };
-            let reader = object.reader();
-            assert_eq!(reader.body_length(), None, "the body has not ended");
-            let length = reader.head().headers.get(header::CONTENT_LENGTH);
-            assert_eq!(length, Some(&HeaderValue::from_static("3")));
-            drop(changing);
-        };
-        tokio::join!(refresh, look);
-        assert_eq!(stored(&store, &id).await, Some("old".into()));
+        not_modified(&fetcher, place, object, over_at(now), &headers).await;
+        let refreshed = store.read(&id).await.unwrap().unwrap();
+        assert_eq!(refreshed.head().headers[header::CONTENT_LENGTH], "3");
     }
 
     /// Where a request goes whose route has this `eviction_order`.
@@ -3239,7 +3297,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_goes_by_the_list_of_the_store_while_a_304_is_written() {
+    async fn a_request_goes_by_the_list_of_the_store_when_a_304_comes() {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
         let store = open(&dir, now);
@@ -3252,17 +3310,12 @@ mod tests {
 
         let link = Arc::new(Link::default());
         let place = running_with(&fetcher, &a, link.clone(), 0);
-        let (outcome, mut told) = watch::channel(None);
-        let (own, _) = oneshot::channel();
-        let waiters = Waiters { outcome, own };
         let headers = HeaderMap::new();
         // The refresh does not end before this is dropped.
         let changing = link.changing.lock().await;
-        let from = Authority::from_static("192.0.2.10:8080");
-        let refresh = fetcher.refresh(place, object, over_at(now), &headers, from, waiters);
+        let refresh = not_modified(&fetcher, place, object, over_at(now), &headers);
         let look = async {
-            let outcome = told.wait_for(Option::is_some).await.unwrap().clone();
-            assert!(matches!(outcome, Some(Outcome::Refreshed { .. })));
+            yield_now().await;
             assert_eq!(fetcher.names(&a.key), Names::default(), "it brings a list");
             let to = to_with(0);
             let started = fetcher.join(&new, store.state(&new), &Request::new(()), &to);
@@ -3270,7 +3323,8 @@ mod tests {
             drop(changing);
         };
         tokio::join!(refresh, look);
-        assert_eq!(fetcher.names(&a.key), *a.variant.names());
+        assert_eq!(fetcher.names(&a.key), Names::default());
+        assert_eq!(stored(&store, &new).await, Some("new".into()));
     }
 
     #[tokio::test]

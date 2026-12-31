@@ -170,6 +170,9 @@ under `objects/` and `tmp/` there. A start removes everything under `tmp/`,
 and every file under `objects/` that is not an object or is one past its
 keep time.
 
+Put the directory on a file system with extended attributes, such as ext4 or
+XFS: a 304 is then stored without a copy of the body.
+
 So that a wrong `dir` costs no other program its files, forebay does not
 start on a directory that has anything in it and no file `forebay_marker`,
 and leaves it as it is. When it is the right one, such as a file system of

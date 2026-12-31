@@ -2,15 +2,15 @@ use std::fs;
 
 use hyper::{
     Response, StatusCode,
-    header::{ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, ETAG, HeaderValue},
+    header::{ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, ETAG, HeaderValue, IF_NONE_MATCH},
 };
 use tempfile::TempDir;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, task::yield_now};
 
 use crate::{
     Body, Forebay, TestClock, cache_status,
-    client::{self, Client},
-    config, exchange, get, object_files,
+    client::{self, Client, status_and_text},
+    config, exchange, get, in_time, object_files,
     origin::Origin,
     route_to, send_all, try_start_with_size, whole,
 };
@@ -106,6 +106,51 @@ async fn an_object_that_was_hit_stays_when_others_make_room() {
         let uri = format!("/{number}");
         assert_eq!(is_hit(&forebay, &mut origin, &uri).await, expected, "{uri}");
     }
+}
+
+#[tokio::test]
+async fn a_304_brings_no_object_back_that_made_room_while_its_fetch_ran() {
+    let mut origin = Origin::start().await;
+    let forebay = start(TempDir::new().unwrap(), TestClock::new(), "100kB", &origin).await;
+    let mut answer = lasting(&BODY);
+    let etag = HeaderValue::from_static("\"a\"");
+    answer.headers_mut().insert(ETAG, etag);
+    let mut client = Client::connect(forebay.address()).await;
+    let stored = exchange(&mut client, &mut origin, get("/old"), answer).await;
+    client::body(stored).await.unwrap();
+    forebay.no_fetch_runs().await;
+    forebay.clock.advance(3600);
+    let waiting = send_all(&forebay, [get("/old")]).await.remove(0);
+    let revalidation = origin.request().await;
+    assert!(revalidation.request.headers.contains_key(IF_NONE_MATCH));
+    for number in 0..9 {
+        forebay.clock.advance(1);
+        let uri = format!("/{number}");
+        let stored = exchange(&mut client, &mut origin, get(&uri), lasting(&BODY)).await;
+        client::body(stored).await.unwrap();
+        in_time(async {
+            while forebay.server.running_fetches() > 1 {
+                yield_now().await;
+            }
+        })
+        .await;
+    }
+    in_time(async {
+        while forebay.server.stored_objects() == 10 {
+            yield_now().await;
+        }
+    })
+    .await;
+    let mut not_modified = Response::new(whole(""));
+    *not_modified.status_mut() = StatusCode::NOT_MODIFIED;
+    revalidation.answer(not_modified);
+    let pass = origin.request().await;
+    assert!(!pass.request.headers.contains_key(IF_NONE_MATCH));
+    pass.answer(Response::new(whole("passed")));
+    assert_eq!(status_and_text(waiting.await.unwrap()).await.1, "passed");
+    forebay.no_fetch_runs().await;
+    let status = status_of(&forebay, &mut origin, "/old").await;
+    assert!(status.starts_with("forebay; fwd=uri-miss"), "{status}");
 }
 
 #[tokio::test]

@@ -959,8 +959,7 @@ pub enum FetchDecision {
         /// As [`ResponseDecision::Stored`] has them.
         names: Names,
     },
-    /// It is a 304, and the object is stored again with the
-    /// [`refreshed_headers`] and these times.
+    /// It is a 304, and the object gets the [`refreshed_headers`] and these times.
     Refreshed(Times),
     /// It is a 304, and the object is removed all the same.
     NotRefreshed,

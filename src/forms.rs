@@ -862,6 +862,7 @@ mod tests {
     use crate::{
         fetch::Answering,
         policy::{Key, Names, Times},
+        store::Refresh,
     };
 
     use super::*;
@@ -996,8 +997,8 @@ mod tests {
         writer.end(NOW, || 0).await.unwrap();
     }
 
-    /// Stores an object again with another head, as a 304 does.
-    /// Gives the reader that its fetch has.
+    /// Gives an object another head, as a 304 does. Gives the reader that its fetch
+    /// has.
     async fn refresh(store: &Store, id: &ObjectId, head: Head) -> Reader {
         let object = read(store, id).await;
         refresh_from(store, id, head, &object).await
@@ -1005,13 +1006,17 @@ mod tests {
 
     /// The same for a fetch that has read the object before.
     async fn refresh_from(store: &Store, id: &ObjectId, head: Head, object: &Reader) -> Reader {
-        let kept = policy::decide_kept_forms(head.status, &head.headers, &object.forms());
-        let written = store.write_again(id, head, object, &kept).await;
-        let (mut writer, mut bodies) = written.unwrap();
-        while writer.copy(&mut bodies).await.unwrap() {}
-        let object = writer.source().reader();
-        writer.end(NOW, || 0).await.unwrap();
-        object
+        let kept = |forms: &[Form]| policy::decide_kept_forms(head.status, &head.headers, forms);
+        let refreshed = store.refresh(id, object, &head, kept, NOW, || 0).await;
+        match refreshed.unwrap() {
+            Refresh::Done(refreshed) => refreshed,
+            Refresh::NeedsCopy(refreshed) => {
+                let copied = store.refresh_by_copy(id, object, &head, kept, NOW, || 0);
+                copied.await.unwrap();
+                refreshed
+            }
+            Refresh::OtherBody => panic!("the object has another body"),
+        }
     }
 
     /// Adds an object to the queue as a fetch does.
@@ -2068,15 +2073,10 @@ mod tests {
         add(&queue, &store, &id("/a")).await;
         assert_eq!(queue.waiting(), [], "it is known when it is added");
 
-        // The reader of a fetch does not know the number of the body.
         let head = in_coding(Coding::Gzip, head_with(ETAG, "\"b\""));
         let refreshed = refresh(&store, &id("/a"), head).await;
         queue.add(&id("/a"), &refreshed);
-        assert_eq!(queue.waiting(), [id("/a")]);
-        in_time(queue.is_done()).await;
-        add(&queue, &store, &id("/a")).await;
-        assert_eq!(queue.waiting(), []);
-        assert_eq!(log.lines(), expected, "it was tried after a 304");
+        assert_eq!(queue.waiting(), [], "it is known after a 304");
 
         // The same bytes in a new response.
         put_coded(&store, &id("/a"), Coding::Gzip, bad).await;
@@ -2339,7 +2339,7 @@ mod tests {
                 if is_added {
                     let (runtime, own) = (Handle::current(), store.clone());
                     let mut event = Some(event);
-                    store.before_addition(move || {
+                    store.before_change(move || {
                         if let Some(event) = event.take() {
                             runtime.block_on(event.happen(&own));
                         }
@@ -2352,7 +2352,7 @@ mod tests {
                 // Not queued again, so that it is this form that the object gets.
                 in_time(forms.queue().is_done()).await;
                 tmp_is_empty(&dir).await;
-                store.before_addition(|| ());
+                store.before_change(|| ());
                 let Some(object) = store.read(&id("/")).await.unwrap() else {
                     assert_eq!(event, Event::Purge, "{name}");
                     assert_eq!(object_files(dir.path()), BTreeMap::new(), "{name}");
@@ -2383,7 +2383,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_brotli_form_is_dropped_when_a_304_has_taken_its_identity_form_away() {
+    async fn a_304_keeps_the_identity_form_that_the_object_got_while_the_fetch_ran() {
         let (log, _logged) = log();
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
@@ -2397,20 +2397,16 @@ mod tests {
         add(&queue, &store, &id("/")).await;
         let release = queue.hold_job().await;
         let head = in_coding(Coding::Gzip, head_with(ETAG, "\"b\""));
-        let refreshed = refresh_from(&store, &id("/"), head, &old).await;
+        let refreshed = refresh_from(&store, &id("/"), head.clone(), &old).await;
+        assert_eq!(codings(&refreshed), [Coding::Gzip, Coding::Identity]);
         drop(release);
-        in_time(queue.is_done()).await;
-        let object = read(&store, &id("/")).await;
-        assert_eq!(codings(&object), [Coding::Gzip]);
-        assert_eq!(tmp_files(dir.path()), 0);
-        assert_eq!(log.lines(), [""; 0], "it is no failure");
-
-        // The 304 queues the object.
-        queue.add(&id("/"), &refreshed);
         in_time(queue.is_done()).await;
         let object = read(&store, &id("/")).await;
         let all = [Coding::Gzip, Coding::Identity, Coding::Brotli];
         assert_eq!(codings(&object), all);
+        assert_eq!(*object.head(), head);
+        assert_eq!(tmp_files(dir.path()), 0);
+        assert_eq!(log.lines(), [""; 0]);
     }
 
     #[tokio::test]

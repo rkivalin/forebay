@@ -31,12 +31,14 @@ pub struct Object {
     pub eviction_order: Option<i32>,
 }
 
-/// Which file and which body an object has. All these numbers are different, so
-/// that an object that has changed is known by them.
+/// Which file, which head and which body an object has. All these numbers are
+/// different, so that an object that has changed is known by them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Version {
     /// Another one whenever the object has got another file.
     pub file: u64,
+    /// Another one whenever the object has got another head without a new body.
+    pub head: u64,
     /// That of the body that the origin sent. A copy of the object keeps it.
     pub body: u64,
 }
@@ -82,7 +84,7 @@ struct Objects {
     /// By the key of their [`Place`]. Only keys that have variants are here.
     variants: HashMap<u128, Variants>,
     size: u64,
-    /// The last number that a file or a body got.
+    /// The last number that a file, a head or a body got.
     last_number: u64,
 }
 
@@ -218,7 +220,7 @@ impl Index {
     /// Adds an object without names, in place of the one that `id` has.
     #[cfg(test)]
     pub fn insert(&self, id: u128, object: Object) {
-        self.insert_with(&Place::without_names(id), None, || object);
+        self.insert_with(&Place::without_names(id), || object);
     }
 
     /// Adds the object that `object` gives, in place of the one that has its id,
@@ -230,26 +232,13 @@ impl Index {
     ///
     /// No use is marked while `object` is called. So it sees what was written
     /// before a use was marked, or that use is marked on the new object.
-    ///
-    /// `copied` is the number of the body that the object is a copy of, if it is
-    /// one. It keeps the number when the object that it replaces has that body.
-    /// Otherwise it gets another, like an object with a new body: the one who
-    /// copied may have read the number just before the body was replaced.
-    pub fn insert_with(
-        &self,
-        place: &Place,
-        copied: Option<u64>,
-        object: impl FnOnce() -> Object,
-    ) -> Vec<u128> {
+    pub fn insert_with(&self, place: &Place, object: impl FnOnce() -> Object) -> Vec<u128> {
         let id = place.id;
         let mut objects = self.write();
-        let replaced = objects.entries.get(&id).map(|entry| entry.version.body);
         let version = Version {
             file: objects.next_number(),
-            body: match replaced {
-                Some(body) if copied == replaced => body,
-                _ => objects.next_number(),
-            },
+            head: objects.next_number(),
+            body: objects.next_number(),
         };
         let object = object();
         let displaced = objects.displaced_by(place);
@@ -293,6 +282,31 @@ impl Index {
             let replaced = mem::replace(&mut entry.size, size);
             entry.version.file = file;
             objects.size = objects.size - replaced + size;
+        }
+    }
+
+    /// Gives the object that `id` has, if it has one, another head, which has these
+    /// times. It counts as last used at `now` by a request whose route has the
+    /// `eviction_order` that the function of that name gives, and no fetch for it
+    /// has failed. No use is marked while that is called. Its file and its body
+    /// stay.
+    pub fn refresh(
+        &self,
+        id: u128,
+        times: Times,
+        now: SystemTime,
+        eviction_order: impl FnOnce() -> i32,
+    ) {
+        let mut objects = self.write();
+        let head = objects.next_number();
+        if let Some(entry) = objects.entries.get_mut(&id) {
+            entry.version.head = head;
+            entry.times = times;
+            entry.failed = NEVER.into();
+            entry.trouble = Mutex::default();
+            entry.last_used = nanoseconds(now).into();
+            entry.eviction_order = i64::from(eviction_order()).into();
+            self.move_up(id);
         }
     }
 
@@ -547,7 +561,7 @@ mod tests {
     #[test]
     fn no_use_is_marked_while_an_object_is_made() {
         let index = Index::default();
-        index.insert_with(&Place::without_names(1), None, || {
+        index.insert_with(&Place::without_names(1), || {
             assert!(index.is_locked());
             object(10, 100)
         });
@@ -593,46 +607,80 @@ mod tests {
     }
 
     #[test]
-    fn an_object_has_another_file_after_each_change_and_a_copy_keeps_the_body() {
+    fn each_change_of_an_object_gives_it_another_number_for_what_is_new() {
         let index = Index::default();
         assert_eq!(index.version(1), None);
         index.insert(1, object(10, 100));
         index.insert(2, object(10, 100));
         let of_other = index.version(2).unwrap();
-        let mut numbers = vec![of_other.file, of_other.body];
-        let mut check = |body: Option<u64>| {
-            let version = index.version(1).unwrap();
-            assert!(!numbers.contains(&version.file), "{version:?}");
-            numbers.push(version.file);
-            if body.is_none() {
-                assert!(!numbers.contains(&version.body), "{version:?}");
-                numbers.push(version.body);
-            } else {
-                assert_eq!(Some(version.body), body);
+        let numbers = |of: Version| [of.file, of.head, of.body];
+        let mut last = numbers(index.version(1).unwrap());
+        let mut seen = [last, numbers(of_other)].concat();
+        let times = object(10, 100).state.times;
+        type Change<'a> = &'a dyn Fn();
+        let changes: [(Change, [bool; 3]); 6] = [
+            (&|| index.insert(1, object(10, 100)), [true; 3]),
+            (&|| index.resize(1, 20), [true, false, false]),
+            (
+                &|| index.refresh(1, times, UNIX_EPOCH, || 0),
+                [false, true, false],
+            ),
+            (&|| index.mark_used(1, UNIX_EPOCH, 1), [false; 3]),
+            (&|| index.mark_failed(1, UNIX_EPOCH, None), [false; 3]),
+            (
+                &|| {
+                    index.remove(1);
+                    assert_eq!(index.version(1), None);
+                    index.insert(1, object(10, 100));
+                },
+                [true; 3],
+            ),
+        ];
+        for (at, (change, is_new)) in changes.into_iter().enumerate() {
+            change();
+            let now = numbers(index.version(1).unwrap());
+            for place in 0..3 {
+                assert_eq!(now[place] != last[place], is_new[place], "{at}, {place}");
+                if is_new[place] {
+                    assert!(!seen.contains(&now[place]), "{at}, {place}");
+                    seen.push(now[place]);
+                }
             }
-            version.body
-        };
-        check(None);
-        index.insert(1, object(10, 100));
-        let first = check(None);
-        index.insert_with(&Place::without_names(1), Some(first), || object(10, 100));
-        check(Some(first));
-        index.resize(1, 20);
-        check(Some(first));
-        index.insert(1, object(10, 100));
-        let second = check(None);
-        index.insert_with(&Place::without_names(1), Some(first), || object(10, 100));
-        let third = check(None);
-        assert_ne!(third, second, "a copy of what was replaced is another body");
-        index.remove(1);
-        assert_eq!(index.version(1), None);
-        index.insert_with(&Place::without_names(1), Some(third), || object(10, 100));
-        check(None);
-        let version = index.version(1);
-        index.mark_used(1, UNIX_EPOCH, 1);
-        index.mark_failed(1, UNIX_EPOCH, None);
-        assert_eq!(index.version(1), version, "a mark changes nothing");
+            last = now;
+        }
         assert_eq!(index.version(2), Some(of_other));
+    }
+
+    #[test]
+    fn an_object_that_is_refreshed_has_its_times_and_the_turn_that_these_give() {
+        let index = Index::default();
+        index.insert(1, object(10, 100));
+        index.insert(2, object(20, 200));
+        index.mark_failed(2, UNIX_EPOCH, None);
+        let ranks = index.ranks(UNIX_EPOCH);
+        let mut queue = ranks.queue();
+        // One that is past its keep time goes first.
+        let times = Times {
+            keep: UNIX_EPOCH,
+            ..object(20, 200).state.times
+        };
+        let now = UNIX_EPOCH + Duration::from_secs(300);
+        index.refresh(2, times, now, || 7);
+        let expected = Object {
+            size: 20,
+            state: ObjectState {
+                times,
+                failed: None,
+            },
+            last_used: now,
+            eviction_order: Some(7),
+        };
+        assert_eq!(index.get(2), Some(expected));
+        assert_eq!(index.get(1), Some(object(10, 100)));
+        assert_eq!(queue.pop(), Some((2, 20)));
+        index.refresh(3, times, now, || 7);
+        assert_eq!(index.get(3), None);
+        assert_eq!(index.size(), 30);
     }
 
     /// The list of names that `Vary` gives with this value.
@@ -657,7 +705,7 @@ mod tests {
         let index = Index::default();
         let others = [Place::without_names(200), place(301, 300, "cookie")];
         for other in &others {
-            index.insert_with(other, None, || object(1000, 1));
+            index.insert_with(other, || object(1000, 1));
         }
         let of_100 = |id| place(id, 100, "cookie");
         for (place, displaced, left) in [
@@ -671,7 +719,7 @@ mod tests {
             (place(105, 100, "Origin, Host"), vec![], vec![104, 105]),
             (Place::without_names(100), vec![104, 105], vec![100]),
         ] {
-            let gone = index.insert_with(&place, None, || object(10, 100));
+            let gone = index.insert_with(&place, || object(10, 100));
             assert_eq!(sorted(gone), displaced, "{place:?}");
             assert_eq!(sorted(index.of_key(100)), left, "{place:?}");
             assert_eq!(index.names(100), place.names);
@@ -692,7 +740,7 @@ mod tests {
     fn a_key_whose_variants_are_all_removed_has_no_names() {
         let index = Index::default();
         for id in 101..=103 {
-            index.insert_with(&place(id, 100, "cookie"), None, || object(10, 100));
+            index.insert_with(&place(id, 100, "cookie"), || object(10, 100));
         }
         index.remove(100);
         index.remove(104);
@@ -706,7 +754,7 @@ mod tests {
         assert!(index.names(100).is_empty());
         assert!(index.read().variants.is_empty(), "nothing is kept of a key");
         let origin = place(104, 100, "origin");
-        assert_eq!(index.insert_with(&origin, None, || object(10, 100)), []);
+        assert_eq!(index.insert_with(&origin, || object(10, 100)), []);
         assert_eq!(index.names(100), origin.names);
     }
 
@@ -714,10 +762,9 @@ mod tests {
     fn a_key_has_no_more_variants_than_the_bound() {
         let index = Index::default();
         let most = MAX_VARIANTS as u128;
-        let insert = |id, seconds| {
-            index.insert_with(&place(id, 100, "cookie"), None, || object(10, seconds))
-        };
-        index.insert_with(&place(1, 0, "cookie"), None, || object(10, 0));
+        let insert =
+            |id, seconds| index.insert_with(&place(id, 100, "cookie"), || object(10, seconds));
+        index.insert_with(&place(1, 0, "cookie"), || object(10, 0));
         for id in 0..most {
             assert_eq!(insert(200 + id, 1000 - id as u64), []);
         }

@@ -328,8 +328,6 @@ async fn a_304_with_the_tag_of_another_strength_keeps_the_three_forms() {
         assert_eq!(fetch.request.headers["if-none-match"], own);
         let new = [("date", "Tue, 01 Dec 2026 10:01:00 GMT"), ("etag", other)];
         fetch.answer(response(304, &new, b""));
-        // Each gets its form from the file that the 304 has written, in which
-        // the job has made none.
         let member = "forebay; fwd=stale; fwd-status=304; stored";
         let joined = format!("{member}; collapsed");
         let last = waiting.pop().unwrap().await.unwrap();
@@ -355,6 +353,68 @@ async fn a_304_with_the_tag_of_another_strength_keeps_the_three_forms() {
             assert_eq!(text(hit).await, *TEXT);
         }
         check_gzip(send(&forebay, asks(&[GZIP])).await, HIT, &gz).await;
+        origin.got_nothing();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_form_that_is_made_while_a_fetch_runs_answers_who_waits_for_it() {
+    let lines = [
+        ("cache-control", "max-age=60, stale-if-error=300"),
+        ("content-encoding", "gzip"),
+    ];
+    for (status, member) in [
+        (304, "forebay; fwd=stale; fwd-status=304; stored; collapsed"),
+        (
+            503,
+            "forebay; fwd=stale; fwd-status=503; collapsed; ttl=0; detail=stale-if-error",
+        ),
+    ] {
+        let mut origin = Origin::start().await;
+        let forebay = start_for(origin.address()).await;
+        let mut waiting = send_all(&forebay, [asks(&[GZIP])]).await;
+        let mut head = Response::new(());
+        head.headers_mut().extend(headers(&with(HEADERS, &lines)));
+        let mut parts = origin.request().await.answer_in_parts(head);
+        parts.send_data(gzip(&TEXT).into()).await.unwrap();
+        let first = waiting.pop().unwrap().await.unwrap();
+        // The fetch asks for the time when it stores the object, and the next to
+        // ask is the job that has made the identity form and is to add it.
+        let held = forebay.clock.hold(1);
+        drop(parts);
+        body(first).await.unwrap();
+        let held = held.await;
+        forebay.no_fetch_runs().await;
+        assert_eq!(forms(&forebay), [IN_GZIP]);
+
+        forebay.clock.advance(60);
+        let mut waiting = send_all(&forebay, [asks(&[GZIP])]).await;
+        let fetch = origin.request().await;
+        assert_eq!(fetch.request.headers["if-none-match"], "\"a\"");
+        for lines in [&[][..], &[BROTLI]] {
+            // It asks for the time when it has looked for the object, and then
+            // joins the fetch.
+            let held_request = forebay.clock.hold(0);
+            let mut client = Client::connect(forebay.address()).await;
+            let request = asks(lines);
+            waiting.push(tokio::spawn(async move { client.send(request).await }));
+            held_request.await.go_on();
+        }
+        origin.got_nothing();
+        drop(held);
+        in_time(forebay.server.forms_are_made()).await;
+        let all = [IN_GZIP, IDENTITY, IN_BROTLI];
+        assert_eq!(forms(&forebay), all, "{status}");
+        fetch.answer(response(status, &[], b""));
+        for coding in [Some("br"), None] {
+            let response = waiting.pop().unwrap().await.unwrap();
+            assert_eq!(cache_status(&response), member, "{status}");
+            let got = response.headers().get("content-encoding");
+            assert_eq!(got.map(|got| got.to_str().unwrap()), coding, "{status}");
+            assert_eq!(text(response).await, *TEXT, "{status}");
+        }
+        waiting.pop().unwrap().await.unwrap();
+        assert_eq!(forms(&forebay), all, "{status}");
         origin.got_nothing();
     }
 }

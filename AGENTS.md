@@ -59,7 +59,8 @@ from them, it says so, and the design holds.
   object, the names and values of a variant, the origin's form, with or without
   a coding, and those that forebay made, the sequences of forms that a file may
   have, the one who writes an object, from a response or with some forms of
-  another, and removes what its key cannot have next to it, the one who writes
+  another, and removes what its key cannot have next to it, the refresh of an
+  object by an attribute of its file or by a copy, the one who writes
   a form and its addition to an object, those who read a form or a part of it,
   the removal of one object, of all that a key has and of an object that cannot
   be read, what a start finds and removes, also of variants that do not go
@@ -67,10 +68,10 @@ from them, it says so, and the design holds.
   and the count of the objects that it removed and of what the system refused.
 - `src/index.rs` keeps in memory what is stored: the size of each object,
   its times, its `eviction_order`, when it was last used, when a fetch for
-  it last failed and why, and the numbers of its file and of its body, which tell
-  whether it has changed, which objects are the variants of a key and by which
-  names, those that must go when another is stored, and the order in which
-  objects are evicted. It knows nothing of forms.
+  it last failed and why, and the numbers of its file, of its head and of its
+  body, which tell whether it has changed, which objects are the variants of a
+  key and by which names, those that must go when another is stored, and the
+  order in which objects are evicted. It knows nothing of forms.
 - `src/upstream.rs` has the addresses of the upstreams. It says in which order a
   request asks those of its route, by the list or in turn and then the backups,
   without those that fail the probe of the route. It keeps which of them are
@@ -95,7 +96,8 @@ from them, it says so, and the design holds.
   object that is there, stores what comes, in the coding that it came with and
   as a variant by its `Vary`, or refreshes the object, and tells all who wait.
   What each of them gets goes by whether it has the values of the object and
-  whether a form of the object answers it. It says by which names a request goes
+  whether a form of the object answers it. The object that was there they get as
+  the store has it by then. It says by which names a request goes
   that needs a fetch, whether the fetch for an object has a file to read, and
   whether a request is passed in place of waiting, by what `unstored` remembers.
   It gives `forms` what it stored and an object that has no form for a request.
