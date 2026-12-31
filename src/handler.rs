@@ -502,11 +502,19 @@ impl Handler {
                 };
                 (object, member)
             }
-            Fetched::Refreshed { object, from } => {
+            Fetched::Refreshed {
+                object,
+                is_stored,
+                from,
+            } => {
                 log.cache = Some(CacheResult::Revalidated);
                 log.upstream = Some(from);
                 let status = StatusCode::NOT_MODIFIED;
-                (object, Member::stored(fwd, status, has_joined))
+                let member = Member {
+                    is_stored,
+                    ..Member::stored(fwd, status, has_joined)
+                };
+                (object, member)
             }
             Fetched::Stale {
                 object,

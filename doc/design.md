@@ -1291,7 +1291,11 @@ fetch (§7), a request that no form answers has `fwd=vary-miss` too when it
 gets the response of the fetch that it starts or joins, with `stored` and
 `collapsed` as any request has them. Otherwise a request that gets the
 response of the fetch for a stale object has `fwd=stale`, whether or not a
-form of the object answered it. A request that is passed for what forebay
+form of the object answered it. After a 304 `stored` says that the client
+gets the object that this refreshed, and it is missing where the client gets
+one that came during the fetch (§7). An object that came during a fetch that
+then failed or is late has `detail=stale-if-error` as the one before it
+would, also where it is fresh. A request that is passed for what forebay
 remembers of a response that was not stored (§7) has `fwd=bypass` with
 `detail=remembered`, and the log says a pass. A response that forebay makes
 itself, such as the 404 without a route, has none.

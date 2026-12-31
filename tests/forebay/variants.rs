@@ -1106,7 +1106,8 @@ async fn two_fetches_that_write_the_same_variant_do_not_meet() {
 
 #[tokio::test]
 async fn a_fetch_that_hung_leaves_a_newer_body_as_it_is() {
-    let refreshed = "forebay; fwd=stale; fwd-status=304; stored";
+    // The first fetch has stored nothing.
+    let not_stored = "forebay; fwd=stale; fwd-status=304";
     let late = ("x-late", "1");
     let longer = [("cache-control", "max-age=1000"), late];
     // Neither of these refreshes the body that the first fetch asked about.
@@ -1115,14 +1116,14 @@ async fn a_fetch_that_hung_leaves_a_newer_body_as_it_is() {
     // The `Cache-Control` of the newer body, the status and the headers that the
     // first fetch gets, and what its client learns when it gets that body.
     for (cache_control, status, lines, member) in [
-        ("max-age=100", 304, longer, Some(refreshed)),
-        ("max-age=100", 304, other_tag, Some(refreshed)),
-        ("max-age=100", 304, no_store, Some(refreshed)),
+        ("max-age=100", 304, longer, Some(not_stored)),
+        ("max-age=100", 304, other_tag, Some(not_stored)),
+        ("max-age=100", 304, no_store, Some(not_stored)),
         (
             "max-age=60, stale-while-revalidate=10",
             304,
             longer,
-            Some(refreshed),
+            Some(not_stored),
         ),
         ("max-age=60", 304, longer, None),
         ("max-age=60", 304, other_tag, None),
@@ -1184,7 +1185,10 @@ async fn a_fetch_that_hung_leaves_a_newer_body_as_it_is() {
             let got = waiting.await.unwrap();
             if let Some(member) = member {
                 let joined = if at == 0 { "" } else { "; collapsed" };
-                let member = member.replace("; ttl", &format!("{joined}; ttl"));
+                let member = match member.split_once("; ttl") {
+                    Some((start, end)) => format!("{start}{joined}; ttl{end}"),
+                    None => format!("{member}{joined}"),
+                };
                 check(got, &member, "newer").await;
             } else {
                 assert_eq!(status_and_text(got).await.1, "passed", "{name}");
@@ -1199,6 +1203,7 @@ async fn a_fetch_that_hung_leaves_a_newer_body_as_it_is() {
             let fetch = next_fetch(&mut origin, A).await;
             assert_eq!(fetch.request.headers["if-none-match"], "\"b\"");
             fetch.answer(response(304, &[], ""));
+            let refreshed = "forebay; fwd=stale; fwd-status=304; stored";
             check(next.await.unwrap(), refreshed, "newer").await;
         } else {
             let hit = send(&forebay, asks(&[A])).await;

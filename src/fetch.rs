@@ -236,7 +236,12 @@ pub enum Fetched {
     },
     /// The object that the store has after a 304: the one that this refreshed, or
     /// one that has come since the fetch began and may be served as it is.
-    Refreshed { object: Answering, from: Authority },
+    Refreshed {
+        object: Answering,
+        /// Whether it is the one that this refreshed.
+        is_stored: bool,
+        from: Authority,
+    },
     /// The stale object that may be served although the fetch failed or is
     /// late.
     Stale {
@@ -1590,15 +1595,16 @@ impl Waiting {
                 }
                 Outcome::Refreshed { object, from } => {
                     let reader = object.reader();
-                    let found = if self.store.body_number(&self.id) == reader.body_number() {
+                    let is_stored = self.store.body_number(&self.id) == reader.body_number();
+                    let found = if is_stored {
                         self.answered(reader, request)
                     } else {
                         self.found_without_a_fetch(request).await
                     };
-                    Self::refreshed(found, from)
+                    Self::refreshed(found, is_stored, from)
                 }
                 Outcome::NotRefreshed { from } => {
-                    Self::refreshed(self.found_without_a_fetch(request).await, from)
+                    Self::refreshed(self.found_without_a_fetch(request).await, false, from)
                 }
                 Outcome::Late { served } => match self.found_on_failure(served, request).await {
                     // What the fetch gives goes before what it brought into the
@@ -1690,10 +1696,15 @@ impl Waiting {
             .map_or(Found::Unanswered, Found::Object)
     }
 
-    /// What a request gets after a 304 from this address.
-    fn refreshed(found: Found, from: Authority) -> Fetched {
+    /// What a request gets after a 304 from this address. `is_stored` says whether
+    /// what was found is the object that this refreshed.
+    fn refreshed(found: Found, is_stored: bool, from: Authority) -> Fetched {
         match found {
-            Found::Object(object) => Fetched::Refreshed { object, from },
+            Found::Object(object) => Fetched::Refreshed {
+                object,
+                is_stored,
+                from,
+            },
             Found::Unanswered => Fetched::Unanswered,
             Found::Nothing => Fetched::Nothing,
         }
@@ -2547,7 +2558,12 @@ mod tests {
                 let waiting = waiting(&store, now, &id, told, link);
                 let fetched = waiting.fetched(&HeaderMap::new()).await;
                 let got = match fetched {
-                    Ok(Fetched::Refreshed { mut object, .. }) => {
+                    Ok(Fetched::Refreshed {
+                        mut object,
+                        is_stored,
+                        ..
+                    }) => {
+                        assert_eq!(is_stored, change == "nothing", "{name}");
                         object.reader.part().await.unwrap()
                     }
                     Ok(Fetched::Nothing) => None,
@@ -2590,7 +2606,14 @@ mod tests {
             }
             let waiting = waiting(&store, now, &id, told, Arc::default());
             let got = match waiting.fetched(&HeaderMap::new()).await {
-                Ok(Fetched::Refreshed { mut object, .. }) => object.reader.part().await.unwrap(),
+                Ok(Fetched::Refreshed {
+                    mut object,
+                    is_stored,
+                    ..
+                }) => {
+                    assert_eq!(is_stored, change == "nothing");
+                    object.reader.part().await.unwrap()
+                }
                 Ok(Fetched::Nothing) => None,
                 _ => panic!("{change}: it gets something else"),
             };
