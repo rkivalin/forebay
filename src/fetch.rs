@@ -1979,6 +1979,7 @@ fn remove_connection_headers(headers: &mut HeaderMap) {
 mod tests {
     use std::{
         future::{pending, ready},
+        sync::atomic::AtomicUsize,
         sync::mpsc,
         time::SystemTime,
     };
@@ -2571,6 +2572,47 @@ mod tests {
                 };
                 assert_eq!(got, given.map(Bytes::from), "{name}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn who_waits_learns_of_a_304_that_shortens_a_time_once_that_is_synced() {
+        let now = SystemTime::now();
+        for is_synced in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir, now);
+            let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
+            let id = id("/");
+            put(&store, &id, served_on_failure(now), "body").await;
+            let object = store.read(&id).await.unwrap().unwrap();
+            let place = running_with(&fetcher, &id, Arc::default(), 0);
+            let (outcome, told) = watch::channel(None);
+            let (own, _) = oneshot::channel();
+            let waiters = Waiters { outcome, own };
+            let (telling, syncs) = (told.clone(), Arc::new(AtomicUsize::new(0)));
+            let count = syncs.clone();
+            store.before_sync(move || {
+                assert!(telling.borrow().is_none(), "they learn of it before");
+                count.fetch_add(1, Ordering::Relaxed);
+                if is_synced {
+                    Ok(())
+                } else {
+                    Err(io::Error::from_raw_os_error(libc::EIO))
+                }
+            });
+            let from = Authority::from_static("192.0.2.10:8080");
+            let headers = HeaderMap::new();
+            let refresh = fetcher.refresh(place, object, over_at(now), &headers, from, waiters);
+            refresh.await;
+            assert_eq!(syncs.load(Ordering::Relaxed), 1);
+            let waiting = waiting(&store, now, &id, told, Arc::default());
+            let is_refreshed = match waiting.fetched(&HeaderMap::new()).await {
+                Ok(Fetched::Refreshed { .. }) => true,
+                Ok(Fetched::Nothing) => false,
+                _ => panic!("it gets something else"),
+            };
+            assert_eq!(is_refreshed, is_synced);
+            assert_eq!(store.state(&id).is_some(), is_synced);
         }
     }
 

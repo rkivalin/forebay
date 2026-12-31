@@ -550,6 +550,15 @@ impl Times {
         }
     }
 
+    /// Whether an object is used for less long with these times than with `others`,
+    /// in one way or another.
+    pub fn end_before(&self, others: &Self) -> bool {
+        self.fresh < others.fresh
+            || self.while_revalidate < others.while_revalidate
+            || self.if_error < others.if_error
+            || self.keep < others.keep
+    }
+
     /// Whether it is served at `now` as it is.
     fn is_fresh(&self, now: SystemTime) -> bool {
         now < self.fresh

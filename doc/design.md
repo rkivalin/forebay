@@ -1051,13 +1051,22 @@ could leave a file of the right length and the wrong content.
 
 **A 304 sets an extended attribute** on the file of the object,
 `user.forebay.head`, and copies no body. The value is one byte with its
-version, 1, and then when the object was born, its four times and its headers,
-encoded as in the meta. Whoever opens the file, a start too, takes these from
-the attribute where there is one, and the rest from the meta. An attribute
-that cannot be read or decoded, or has another version, is ignored: the times
-of the meta are older, so forebay asks the origin sooner. For the same reason
-the attribute is not synced. After a power failure an object may have the
-times and headers of before.
+version, 1, and then when the object was born, its four times and its
+headers, encoded as in the meta. Whoever opens the file, a start too, takes
+these from the attribute where there is one, and the rest from the meta. An
+attribute that cannot be read or decoded, or has another version, is
+ignored: the older times and headers of the meta count then, also where they
+let the object be served for longer than the last 304 did.
+
+A power failure may take an attribute that is not synced away, and what the
+object had before is back. So the file is synced where one of the four times
+ends before the one that the object had, as when `must-revalidate` takes the
+place of a `stale-while-revalidate`, before anyone who waits learns of the
+304. The body is not written for that. Any other attribute is not synced.
+What comes back is then served for no longer than what was lost, and forebay
+asks the origin sooner. A 304 that comes while such a sync runs is synced
+too, whatever its object. When a sync fails, nobody can say what the disk
+has: that is logged, the object is removed, and those who wait are passed.
 
 The attribute is set under the lock on the names, on the file that has the
 name then, and only while the object has the body that the revalidation asked
@@ -1077,7 +1086,9 @@ Those who wait for the fetch do not wait for the copy. They read the old file,
 which is whole, with the new head and the forms that stay. The copy takes the
 name by the rule for the job (below): only if the object did not change
 meanwhile, in up to three tries. If it cannot be written, that is logged, and
-the object stays as it was.
+the object stays as it was. The name of the new file is not synced. So a
+power failure just after may bring the old file back with its times, as it
+may when a new response takes the place of an object or one is removed (§9).
 
 What a fetch stored last decides whether a key has an object without names
 or variants, and by which list (§2). When the object that a fetch wrote gets

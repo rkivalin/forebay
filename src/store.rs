@@ -16,7 +16,11 @@ use std::{
         unix::fs::{FileExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -204,7 +208,10 @@ impl Store {
             before_added_name: Mutex::default(),
             #[cfg(test)]
             refused_attributes: Mutex::default(),
+            #[cfg(test)]
+            before_sync: Mutex::default(),
             names: sync::Mutex::default(),
+            syncs: AtomicUsize::new(0),
             eviction: Mutex::default(),
             counts: Arc::default(),
             changes: Mutex::new(Some(changes)),
@@ -332,6 +339,13 @@ impl Store {
         *self.files.refused_attributes.lock().unwrap() = code;
     }
 
+    /// Has `work` done from now on just before each sync of the attribute of a file.
+    /// The sync fails with the error that it gives.
+    #[cfg(test)]
+    pub fn before_sync(&self, work: impl FnMut() -> io::Result<()> + Send + 'static) {
+        *self.files.before_sync.lock().unwrap() = Some(Box::new(work));
+    }
+
     /// Notes that a fetch for an object failed at `now`, if the object is there,
     /// for `trouble` where the log has a word for it. The note goes away when the
     /// object is replaced or removed, and with the store.
@@ -430,6 +444,11 @@ impl Store {
     /// `eviction_order` that the function of that name gives, and no fetch for it
     /// has failed. No use of it is marked while that is called.
     ///
+    /// Where the object is used for less long with the head than with the one that it
+    /// has, the head is on the disk when this is done: a power failure brings the
+    /// older one back otherwise. When the system can't say that it is, this is an
+    /// error, and the object is removed.
+    ///
     /// Where this needs a [copy](Refresh::NeedsCopy), the store is as it was.
     pub async fn refresh(
         &self,
@@ -452,22 +471,36 @@ impl Store {
             let keeps_all = refreshed.source.forms.len() == current.source.forms.len();
             let (files, file) = (self.files.clone(), current.source.file.clone());
             let (id, value, times) = (id_of(id), value.clone(), head.times);
+            let ends_before = times.end_before(&current.head().times);
             let eviction_order = eviction_order.clone();
             let is_set = blocking(move || {
                 #[cfg(test)]
                 files.do_before_change();
                 let _change = files.begin_change()?;
-                let _names = files.lock_names();
-                // By its number: the file that is open is the one that has the name.
-                let has_file = |current: Version| current.file == version.file;
-                if !files.index.version(id).is_some_and(has_file) {
+                let names = files.lock_names();
+                // By its numbers: the file that is open is the one that has the name,
+                // and the head that was read is the one that the object has.
+                if files.index.version(id) != Some(version) {
                     return Ok(None);
                 }
-                let is_set = keeps_all && files.set_attribute(&file, &value).is_ok();
-                if is_set {
-                    files.index.refresh(id, times, now, eviction_order);
+                if !keeps_all || files.set_attribute(&file, &value).is_err() {
+                    return Ok(Some(false));
                 }
-                Ok(Some(is_set))
+                files.index.refresh(id, times, now, eviction_order);
+                // While another head is synced, the disk may still have one from
+                // before that is used for longer than both.
+                let is_synced = ends_before || files.syncs.load(Ordering::Acquire) > 0;
+                let sync = is_synced.then(|| Syncing::begin(&files.syncs));
+                drop(names);
+                if sync.is_some()
+                    && let Err(error) = files.sync_attribute(&file)
+                {
+                    if let Err(error) = files.remove_version(id, version) {
+                        tracing::warn!("{}", about("remove", &files.path(id), error));
+                    }
+                    return Err(error);
+                }
+                Ok(Some(true))
             });
             match is_set.await? {
                 Some(true) => return Ok(Refresh::Done(refreshed)),
@@ -1437,6 +1470,10 @@ fn copy_range(
 #[cfg(test)]
 type Once = Box<dyn FnOnce() + Send>;
 
+/// What a test has done before each sync of an attribute.
+#[cfg(test)]
+type BeforeSync = Box<dyn FnMut() -> io::Result<()> + Send>;
+
 /// The files of a store, and the index of those that have their names.
 struct Files {
     objects: PathBuf,
@@ -1458,11 +1495,18 @@ struct Files {
     /// The error with which a test has every attribute refused.
     #[cfg(test)]
     refused_attributes: Mutex<Option<i32>>,
+    /// What a test has done just before the attribute of a file is synced. Its
+    /// error is that of the sync.
+    #[cfg(test)]
+    before_sync: Mutex<Option<BeforeSync>>,
     /// Held to give a file its name or to take the name away, and to tell
     /// the index, so that the index always learns of these in their order.
     /// This mutex, unlike that of `std`, serves those who wait in turn, so
     /// that they wait for one object while many are removed to make room.
     names: sync::Mutex<()>,
+    /// How many files have a new attribute whose sync is not over. It goes up only
+    /// while the names are locked.
+    syncs: AtomicUsize,
     eviction: Mutex<Eviction>,
     counts: Arc<StoreCounts>,
     /// Gives each change its clone, and is `None` once the store is closed.
@@ -1478,6 +1522,22 @@ struct Eviction {
     is_running: bool,
     /// The latest time of those who asked for it and were not seen to yet.
     asked: Option<SystemTime>,
+}
+
+/// A sync of an attribute that is not over before this is dropped.
+struct Syncing<'a>(&'a AtomicUsize);
+
+impl<'a> Syncing<'a> {
+    fn begin(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Syncing<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 /// A change under the directory. The store is not closed before it is dropped.
@@ -1509,6 +1569,16 @@ impl Files {
             return Err(io::Error::from_raw_os_error(code));
         }
         set_attribute(file, value)
+    }
+
+    /// Has what a file has got since it was made, its attribute too, written to the
+    /// disk.
+    fn sync_attribute(&self, file: &File) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(work) = &mut *self.before_sync.lock().unwrap() {
+            noted(work(), &self.counts.not_written)?;
+        }
+        noted(file.sync_all(), &self.counts.not_written)
     }
 
     fn path(&self, id: u128) -> PathBuf {
@@ -4512,6 +4582,140 @@ mod tests {
             assert_eq!(left.as_deref(), expected, "{events:?}");
             let files = files_in(&store.files.objects).len();
             assert_eq!(files, usize::from(is_left), "{events:?}");
+        }
+    }
+
+    /// Counts the syncs of an attribute from here on.
+    fn count_syncs(store: &Store) -> Arc<AtomicUsize> {
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = count.clone();
+        store.before_sync(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+        count
+    }
+
+    /// Those times with each moved by so many seconds: `fresh`, `while_revalidate`,
+    /// `if_error` and `keep`.
+    fn moved(times: Times, seconds: [i64; 4]) -> Times {
+        let by = |time: SystemTime, seconds: i64| {
+            let distance = Duration::from_secs(seconds.unsigned_abs());
+            if seconds < 0 {
+                time - distance
+            } else {
+                time + distance
+            }
+        };
+        Times {
+            born: times.born,
+            fresh: by(times.fresh, seconds[0]),
+            while_revalidate: by(times.while_revalidate, seconds[1]),
+            if_error: by(times.if_error, seconds[2]),
+            keep: by(times.keep, seconds[3]),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_head_with_a_time_that_ends_before_the_last_one_is_synced() {
+        for (changes, is_synced) in [
+            ([0, 0, 0, 0], false),
+            ([1, 1, 1, 1], false),
+            ([-1, 0, 0, 0], true),
+            ([0, -1, 0, 0], true),
+            ([0, 0, -1, 0], true),
+            ([0, 0, 0, -1], true),
+            ([1, -1, 1, 1], true),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            let id = key("/");
+            put(&store, &id, head(), &[b"body"]).await;
+            // Each time ends after that of the meta, and only the last one counts.
+            refresh(&store, &id).await;
+            let count = count_syncs(&store);
+            let old = store.read(&id).await.unwrap().unwrap();
+            let new = Head {
+                times: moved(refreshed_head().times, changes),
+                ..refreshed_head()
+            };
+            let given = give_head(&store, &id, &new, &old).await;
+            assert!(matches!(given, Ok(Refresh::Done(_))), "{changes:?}");
+            let synced = count.load(Ordering::Relaxed);
+            assert_eq!(synced, usize::from(is_synced), "{changes:?}");
+            let object = store.read(&id).await.unwrap().unwrap();
+            assert_eq!(*object.head(), new, "{changes:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_head_is_compared_with_the_one_that_the_object_has_by_then() {
+        // The object gets the times of `refreshed_head` while the head comes, which
+        // end after these, and these after the first ones.
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"body"]).await;
+        let old = store.read(&key("/")).await.unwrap().unwrap();
+        let new = Head {
+            times: moved(refreshed_head().times, [-1; 4]),
+            ..refreshed_head()
+        };
+        assert!(!new.times.end_before(&head().times));
+        let left = before_changes(&store, &[Event::NotModified]);
+        let count = count_syncs(&store);
+        let given = give_head(&store, &key("/"), &new, &old).await;
+        assert!(matches!(given, Ok(Refresh::Done(_))));
+        assert!(left.lock().unwrap().is_empty());
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        let object = store.read(&key("/")).await.unwrap().unwrap();
+        assert_eq!(*object.head(), new);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_head_that_comes_while_another_is_synced_is_synced_too() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        put(&store, &key("/"), head(), &[b"body"]).await;
+        let count = count_syncs(&store);
+        let other = Syncing::begin(&store.files.syncs);
+        refresh(&store, &key("/")).await;
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        drop(other);
+        refresh(&store, &key("/")).await;
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sync_holds_up_no_other_object_and_an_object_goes_when_it_fails() {
+        for is_replaced in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            let id = key("/");
+            put(&store, &id, refreshed_head(), &[b"old"]).await;
+            let old = store.read(&id).await.unwrap().unwrap();
+            let files = Arc::downgrade(&store.files);
+            let happen = happening(&store);
+            store.before_sync(move || {
+                let names = files.upgrade().unwrap();
+                assert!(names.names.try_lock().is_ok(), "the names are locked");
+                let times = names.index.get(id_of(&key("/"))).unwrap().state.times;
+                assert_eq!(times, head().times);
+                if is_replaced {
+                    happen(Event::Response);
+                }
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            });
+            let Err(error) = give_head(&store, &id, &head(), &old).await else {
+                panic!("the sync has not failed");
+            };
+            assert_eq!(error.raw_os_error(), Some(libc::EIO));
+            assert_eq!(failures(&store), (0, 1));
+            assert_eq!(store.files.syncs.load(Ordering::Relaxed), 0);
+            let left = stored(&store, &id).await;
+            let expected = is_replaced.then_some(&b"new"[..]);
+            assert_eq!(left.as_deref(), expected);
+            let files = files_in(&store.files.objects).len();
+            assert_eq!(files, usize::from(is_replaced));
         }
     }
 
