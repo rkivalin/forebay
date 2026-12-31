@@ -286,10 +286,10 @@ impl Index {
     }
 
     /// Gives the object that `id` has, if it has one, another head, which has these
-    /// times. It counts as last used at `now` by a request whose route has the
-    /// `eviction_order` that the function of that name gives, and no fetch for it
-    /// has failed. No use is marked while that is called. Its file and its body
-    /// stay.
+    /// times. It counts as last used at `now`, or later where it was, by a request
+    /// whose route has the `eviction_order` that the function of that name gives,
+    /// and no fetch for it has failed. No use is marked while that is called. Its
+    /// file and its body stay.
     pub fn refresh(
         &self,
         id: u128,
@@ -304,7 +304,9 @@ impl Index {
             entry.times = times;
             entry.failed = NEVER.into();
             entry.trouble = Mutex::default();
-            entry.last_used = nanoseconds(now).into();
+            entry
+                .last_used
+                .fetch_max(nanoseconds(now), Ordering::Relaxed);
             entry.eviction_order = i64::from(eviction_order()).into();
             self.move_up(id);
         }
@@ -678,6 +680,11 @@ mod tests {
         assert_eq!(index.get(2), Some(expected));
         assert_eq!(index.get(1), Some(object(10, 100)));
         assert_eq!(queue.pop(), Some((2, 20)));
+        // A use after the time at which the refresh began stays the last.
+        index.mark_used(2, now + Duration::from_secs(1), 7);
+        index.refresh(2, times, now, || 7);
+        let last_used = now + Duration::from_secs(1);
+        assert_eq!(index.get(2).unwrap().last_used, last_used);
         index.refresh(3, times, now, || 7);
         assert_eq!(index.get(3), None);
         assert_eq!(index.size(), 30);

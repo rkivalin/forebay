@@ -4453,6 +4453,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_object_that_is_used_while_a_304_copies_it_keeps_that_use() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let id = key("/");
+        put(&store, &id, head(), &[b"body"]).await;
+        let old = store.read(&id).await.unwrap().unwrap();
+        let mut work = Some(within(&store, async |store| {
+            store.mark_used(&key("/"), *NOW + DAY, 0);
+        }));
+        store.before_change(move || work.take().unwrap()());
+        Way::Copy.give(&store, &old).await.unwrap();
+        let entry = index_entry(&store, &id);
+        assert_eq!(entry.state, state(refreshed_head().times));
+        assert_eq!(entry.last_used, *NOW + DAY);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_attribute_that_cannot_be_read_leaves_the_head_that_the_file_has() {
         let whole = encode_attribute(&refreshed_head());
         let changed = |at: usize, byte: u8| {
