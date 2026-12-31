@@ -661,7 +661,7 @@ mod tests {
             () = ready(()) => {}
         }
         add();
-        assert_eq!(queue.waiting(), [], "the job goes on");
+        assert_eq!(queue.waiting(), [], "the jobs go on");
         shutdown.await;
     }
 

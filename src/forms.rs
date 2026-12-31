@@ -1,7 +1,7 @@
-//! The forms that the origin did not send, and the job that makes them.
+//! The forms that the origin did not send, and the jobs that make them.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt,
     io::{self, BufRead, Read},
     panic::{self, AssertUnwindSafe},
@@ -56,23 +56,25 @@ pub fn next_form(head: &Head, forms: &[Form]) -> Option<Coding> {
 /// The objects that wait for a form. A clone is the same queue. A variant waits
 /// apart from the others of its key.
 ///
-/// The objects that lack their identity form go before those that lack only the
-/// Brotli form. Of each kind, those that a fetch or a request [brings](Self::add)
-/// go first, in the order in which they came, and those that a
-/// [start](Forms::start) found go after them.
+/// The objects that lack their identity form and those that lack only the Brotli
+/// form wait for a job each. Of each kind, those that a fetch or a request
+/// [brings](Self::add) go first, in the order in which they came, and those that
+/// a [start](Forms::start) found go after them.
 #[derive(Clone, Default)]
 pub struct Queue(Arc<Shared>);
 
 #[derive(Default)]
 struct Shared {
     waiting: Mutex<Waiting>,
-    /// Told of each object that is added.
-    added: Notify,
+    /// Told of each object that is added to wait for its identity form.
+    added_for_identity: Notify,
+    /// The same for the Brotli form.
+    added_for_brotli: Notify,
     /// Told when no object waits and no form is made.
     done: Notify,
     counts: FormCounts,
     #[cfg(test)]
-    hold: Mutex<Option<tests::Hold>>,
+    holds: Mutex<BTreeMap<Group, tests::Hold>>,
 }
 
 #[derive(Default)]
@@ -82,8 +84,11 @@ struct Waiting {
     places: HashMap<Arc<ObjectId>, Place>,
     /// The number of the last place that was given.
     last_number: u64,
-    /// Whether the job makes a form.
-    is_running: bool,
+    /// The groups whose job makes a form.
+    running: BTreeSet<Group>,
+    /// How many forms of each group were made since a start that found some
+    /// missing, until none is missing any more.
+    made: Option<BTreeMap<Group, u64>>,
     is_stopped: bool,
     without_identity: Bodies,
 }
@@ -131,7 +136,7 @@ enum Side {
 }
 
 impl Waiting {
-    /// Adds an object, unless the job is stopped. One that waits already moves only
+    /// Adds an object, unless the jobs are stopped. One that waits already moves only
     /// where its group or its side becomes an earlier one.
     fn add(&mut self, new: &ObjectId, mut group: Group, mut side: Side) {
         if self.is_stopped {
@@ -158,7 +163,18 @@ impl Waiting {
     }
 
     fn is_done(&self) -> bool {
-        self.objects.is_empty() && !self.is_running
+        self.objects.is_empty() && self.running.is_empty()
+    }
+
+    /// The first place of this group.
+    fn first(&self, group: Group) -> Option<Place> {
+        let least = Place {
+            group,
+            side: Side::Brought,
+            number: 0,
+        };
+        let (&first, _) = self.objects.range(least..).next()?;
+        (first.group == group).then_some(first)
     }
 }
 
@@ -205,20 +221,30 @@ impl Queue {
     ///
     /// It reads no file, and does nothing where the object is to have no form
     /// more, where its body has given no identity form, where it waits already
-    /// and once the job is stopped. The body is known by its
+    /// and once the jobs are stopped. The body is known by its
     /// [number](Reader::body_number). For an object without one, which the writer
     /// of its file gave, the job finds out and does nothing then.
     pub fn add(&self, id: &ObjectId, object: &Reader) {
         let Some(next) = next_form(object.head(), &object.forms()) else {
             return;
         };
-        let mut waiting = self.lock();
-        let is_known = |body| waiting.without_identity.has(body);
+        let is_known = |body| self.lock().without_identity.has(body);
         if next == Coding::Identity && object.body_number().is_some_and(is_known) {
             return;
         }
-        waiting.add(id, Group::of(next), Side::Brought);
-        self.0.added.notify_one();
+        self.put(id, Group::of(next), Side::Brought);
+    }
+
+    fn put(&self, id: &ObjectId, group: Group, side: Side) {
+        self.lock().add(id, group, side);
+        self.added(group).notify_one();
+    }
+
+    fn added(&self, group: Group) -> &Notify {
+        match group {
+            Group::Identity => &self.0.added_for_identity,
+            Group::Brotli => &self.0.added_for_brotli,
+        }
     }
 
     /// How many objects wait. One that gets a form now is not among them.
@@ -226,7 +252,7 @@ impl Queue {
         self.lock().objects.len()
     }
 
-    /// What the job has counted.
+    /// What the jobs have counted.
     pub fn counts(&self) -> &FormCounts {
         &self.0.counts
     }
@@ -244,41 +270,51 @@ impl Queue {
         }
     }
 
-    /// The next object with its place, whose form is made until this is called
-    /// again.
-    async fn next(&self) -> (Place, Arc<ObjectId>) {
+    /// The next object of a group, and who had it queued. Its form is made until
+    /// [`finish`](Self::finish) is called.
+    async fn next(&self, group: Group) -> (Side, Arc<ObjectId>) {
         loop {
-            if let Some(next) = self.take() {
+            if let Some(next) = self.take(group) {
                 return next;
             }
-            self.0.added.notified().await;
+            self.added(group).notified().await;
         }
     }
 
-    fn take(&self) -> Option<(Place, Arc<ObjectId>)> {
+    fn take(&self, group: Group) -> Option<(Side, Arc<ObjectId>)> {
         let mut waiting = self.lock();
-        let next = waiting.objects.pop_first();
-        if let Some((_, id)) = &next {
-            waiting.places.remove(id);
-        }
-        waiting.is_running = next.is_some();
-        self.tell_if_done(&waiting);
-        next
+        let place = waiting.first(group)?;
+        let id = waiting.objects.remove(&place)?;
+        waiting.places.remove(&id);
+        waiting.running.insert(group);
+        Some((place.side, id))
     }
 
-    fn tell_if_done(&self, waiting: &Waiting) {
-        if waiting.is_done() {
-            self.0.done.notify_waiters();
+    /// Says that the job of a group is through with the object that it took, and
+    /// whether that got the form.
+    fn finish(&self, group: Group, is_made: bool) {
+        let mut waiting = self.lock();
+        waiting.running.remove(&group);
+        if is_made && let Some(made) = &mut waiting.made {
+            *made.entry(group).or_default() += 1;
         }
+        if !waiting.is_done() {
+            return;
+        }
+        let made = waiting.made.take();
+        drop(waiting);
+        for (group, objects) in made.into_iter().flatten() {
+            tracing::info!(objects, "made the {group} forms that were missing");
+        }
+        self.0.done.notify_waiters();
     }
 
     fn stop(&self) {
-        let mut waiting = self.lock();
-        *waiting = Waiting {
+        *self.lock() = Waiting {
             is_stopped: true,
             ..Waiting::default()
         };
-        self.tell_if_done(&waiting);
+        self.0.done.notify_waiters();
     }
 
     fn lock(&self) -> MutexGuard<'_, Waiting> {
@@ -287,36 +323,38 @@ impl Queue {
     }
 }
 
-/// The job that makes the forms that the objects in its queue lack, one at a
-/// time. It is stopped when this is dropped.
+/// The jobs that make the forms that the objects in the queue lack: one makes the
+/// identity forms and one the Brotli forms, each one at a time. They are stopped
+/// when this is dropped.
 pub struct Forms {
     queue: Queue,
-    job: JoinHandle<()>,
+    jobs: [JoinHandle<()>; 2],
 }
 
 impl Forms {
-    /// Starts the job, which adds the forms to the objects of `store`, at the
+    /// Starts the jobs, which add the forms to the objects of `store`, at the
     /// time that `clock` gives. `found` are the objects that a start has found and
     /// that need a form, each with the [next](next_form) one. It needs a tokio
     /// runtime.
     pub fn start(store: Store, clock: Clock, found: Vec<(ObjectId, Coding)>) -> Self {
         let queue = Queue::default();
-        let mut missing = BTreeMap::new();
         for (id, next) in found {
             let group = Group::of(next);
-            queue.lock().add(&id, group, Side::Found);
-            missing.insert(group, 0);
+            let mut waiting = queue.lock();
+            waiting.add(&id, group, Side::Found);
+            waiting.made.get_or_insert_default().insert(group, 0);
         }
-        let job = Job {
-            queue: queue.clone(),
-            store,
-            clock,
-            thread: FormsThread::default(),
-        };
-        Self {
-            queue,
-            job: tokio::spawn(job.run(missing)),
-        }
+        let jobs = [Group::Identity, Group::Brotli].map(|group| {
+            let job = Job {
+                group,
+                queue: queue.clone(),
+                store: store.clone(),
+                clock: clock.clone(),
+                thread: FormsThread::default(),
+            };
+            tokio::spawn(job.run())
+        });
+        Self { queue, jobs }
     }
 
     /// Where a fetch and a request add what they bring.
@@ -324,13 +362,15 @@ impl Forms {
         self.queue.clone()
     }
 
-    /// Abandons the form that is made, and makes no other. This does not wait:
-    /// the thread that makes it ends when it is through with what it was given.
-    /// The files of the form are removed unless the program ends before. Only a
+    /// Abandons the forms that are made, and makes no other. This does not wait:
+    /// a thread that makes one ends when it is through with what it was given.
+    /// The files of a form are removed unless the program ends before. Only a
     /// file that is complete may still get the name of its object.
     pub fn stop(&self) {
         self.queue.stop();
-        self.job.abort();
+        for job in &self.jobs {
+            job.abort();
+        }
     }
 }
 
@@ -340,7 +380,9 @@ impl Drop for Forms {
     }
 }
 
+/// Makes the forms of one group.
 struct Job {
+    group: Group,
     queue: Queue,
     store: Store,
     clock: Clock,
@@ -364,47 +406,36 @@ impl From<io::Error> for Failure {
 }
 
 impl Job {
-    /// `missing` has the groups of the objects that a start has found, each with
-    /// a zero.
-    async fn run(mut self, missing: BTreeMap<Group, u64>) {
-        let mut made = (!missing.is_empty()).then_some(missing);
+    async fn run(mut self) {
         loop {
-            let (place, id) = self.queue.next().await;
-            match self.make_form(&id, place).await {
+            let (side, id) = self.queue.next(self.group).await;
+            let made = self.make_form(&id, side).await;
+            let counts = self.queue.counts();
+            match &made {
                 Ok(false) => {}
-                Ok(true) => {
-                    let counts = self.queue.counts();
-                    match place.group {
-                        Group::Identity => counts.identity.add(1),
-                        Group::Brotli => counts.brotli.add(1),
-                    }
-                    if let Some(made) = &mut made {
-                        *made.entry(place.group).or_default() += 1;
-                    }
-                }
+                Ok(true) => match self.group {
+                    Group::Identity => counts.identity.add(1),
+                    Group::Brotli => counts.brotli.add(1),
+                },
                 Err(error) => {
-                    self.queue.counts().failed.add(1);
-                    if !is_logged(&error) {
+                    counts.failed.add(1);
+                    if !is_logged(error) {
                         tracing::warn!(
                             "cannot make the {} form of {}: {error}",
-                            place.group,
+                            self.group,
                             id.key.without_query()
                         );
                     }
                 }
             }
-            if self.queue.lock().objects.is_empty() {
-                for (group, objects) in made.take().into_iter().flatten() {
-                    tracing::info!(objects, "made the {group} forms that were missing");
-                }
-            }
+            self.queue.finish(self.group, made.unwrap_or_default());
         }
     }
 
-    /// Adds the form of the group of `place` to an object, which was taken from
-    /// there, and says whether the object got it. One that needs another form by
-    /// now, or one more, goes back into the queue.
-    async fn make_form(&mut self, id: &ObjectId, place: Place) -> io::Result<bool> {
+    /// Adds the form of the group to an object, which was taken from this side of
+    /// the queue, and says whether the object got it. One that needs another form
+    /// by now, or one more, goes back into the queue.
+    async fn make_form(&mut self, id: &ObjectId, side: Side) -> io::Result<bool> {
         let Some(object) = self.store.read(id).await? else {
             return Ok(false);
         };
@@ -417,8 +448,8 @@ impl Job {
         if coding == Coding::Identity && self.queue.lock().without_identity.has(body) {
             return Ok(false);
         }
-        if Group::of(coding) != place.group {
-            self.put_back(id, coding, place.side);
+        if Group::of(coding) != self.group {
+            self.queue.put(id, Group::of(coding), side);
             return Ok(false);
         }
         let form = match self.write_form(&object, coding).await {
@@ -442,13 +473,9 @@ impl Job {
             return Ok(false);
         }
         if let Some(next) = next_form(object.head(), &forms) {
-            self.put_back(id, next, place.side);
+            self.queue.put(id, Group::of(next), side);
         }
         Ok(true)
-    }
-
-    fn put_back(&self, id: &ObjectId, next: Coding, side: Side) {
-        self.queue.lock().add(id, Group::of(next), side);
     }
 
     /// Writes the form with this coding: the identity form from the origin's, and
@@ -480,7 +507,7 @@ impl Job {
             match maker.reply().await {
                 Ok(Reply::Ask) => {
                     #[cfg(test)]
-                    self.queue.wait_while_held().await;
+                    self.queue.wait_while_held(self.group).await;
                     maker.give(source.part().await?);
                 }
                 Ok(Reply::Piece(piece)) => form.write(piece).await?,
@@ -496,15 +523,15 @@ impl Job {
     }
 }
 
-/// The thread that makes the forms, one after the other. It does nothing else,
-/// and has the lowest priority.
+/// The thread that makes the forms of a job, one after the other. It does nothing
+/// else, and has the lowest priority.
 ///
 /// The work on files is left to the runtime, which starts a thread for it from
 /// the one that asks, and that would have the low priority too. The thread
 /// starts with the first form. It goes on after a panic, and ends once this is
 /// dropped.
 ///
-/// With one thread for all of them, what glibc keeps of the memory that they
+/// With one thread for all of a job, what glibc keeps of the memory that they
 /// free is in one of its arenas and not in many, and a form that is abandoned
 /// ends before the next one begins.
 #[derive(Default)]
@@ -879,15 +906,31 @@ mod tests {
             waiting.objects.values().map(|id| (**id).clone()).collect()
         }
 
-        /// Called when the thread asks for a part of a body or for its end.
-        /// Returns at once, unless a test holds the job there.
-        pub(super) async fn wait_while_held(&self) {
+        /// Returns when no object waits for its identity form and none gets it.
+        async fn has_identity_forms(&self) {
+            let is_done = || {
+                let waiting = self.lock();
+                let is_running = waiting.running.contains(&Group::Identity);
+                !is_running && waiting.first(Group::Identity).is_none()
+            };
+            while !is_done() {
+                yield_now().await;
+            }
+        }
+
+        /// Called when the job of a group is asked for a part of a body or for its
+        /// end. Returns at once, unless a test holds the job there.
+        pub(super) async fn wait_while_held(&self, group: Group) {
             let hold = {
-                let mut hold = self.0.hold.lock().unwrap();
-                if let Some(hold) = &mut *hold {
-                    hold.asks -= 1;
+                let mut holds = self.0.holds.lock().unwrap();
+                match holds.get_mut(&group) {
+                    Some(Hold { asks: 1, .. }) => holds.remove(&group),
+                    Some(hold) => {
+                        hold.asks -= 1;
+                        None
+                    }
+                    None => None,
                 }
-                hold.take_if(|hold| hold.asks == 0)
             };
             if let Some(Hold {
                 reached, released, ..
@@ -899,29 +942,30 @@ mod tests {
             }
         }
 
-        /// Has the job wait once the first part of a body is compressed or
-        /// decoded, and returns when it does, with what holds it until that is
+        /// Has the job of a group wait once the first part of a body is compressed
+        /// or decoded, and returns when it does, with what holds it until that is
         /// dropped.
-        async fn hold_job(&self) -> oneshot::Sender<()> {
-            self.hold_job_after(1).await
+        async fn hold_job(&self, group: Group) -> oneshot::Sender<()> {
+            self.hold_job_after(1, group).await
         }
 
         /// The same after so many parts.
-        async fn hold_job_after(&self, parts: usize) -> oneshot::Sender<()> {
+        async fn hold_job_after(&self, parts: usize, group: Group) -> oneshot::Sender<()> {
             let (reached, is_reached) = oneshot::channel();
             let (release, released) = oneshot::channel();
-            *self.0.hold.lock().unwrap() = Some(Hold {
+            let hold = Hold {
                 asks: parts + 1,
                 reached,
                 released,
-            });
+            };
+            self.0.holds.lock().unwrap().insert(group, hold);
             in_time(is_reached).await.unwrap();
             release
         }
     }
 
     pub(super) struct Hold {
-        /// How often the thread still asks, with the time that is held.
+        /// How often the job is still asked, with the time that is held.
         asks: usize,
         reached: oneshot::Sender<()>,
         released: oneshot::Receiver<()>,
@@ -1084,7 +1128,7 @@ mod tests {
         let text = Bytes::from(vec![b'a'; 9_000_000]);
         put(&store, &id("/"), head(), text.clone()).await;
         let forms = start(&store, vec![id("/")]);
-        let release = forms.queue().hold_job_after(137).await;
+        let release = forms.queue().hold_job_after(137, Group::Brotli).await;
         let files = fs::read_dir(dir.path().join("tmp")).unwrap();
         let lengths = files.map(|file| file.unwrap().metadata().unwrap().len());
         assert!(
@@ -1184,7 +1228,9 @@ mod tests {
             queue.add(&id(path), &object);
         }
         assert_eq!(queue.waiting(), ["/d", "/b", "/e", "/a", "/c"].map(id));
-        let taken: Vec<_> = iter::from_fn(|| queue.take()).map(|(_, id)| id).collect();
+        let taken: Vec<_> = iter::from_fn(|| queue.take(Group::Brotli))
+            .map(|(_, id)| id)
+            .collect();
         assert_eq!(taken, ["/d", "/b", "/e", "/a", "/c"].map(id).map(Arc::new));
         queue.add(&id("/d"), &object);
         assert_eq!(queue.waiting(), [id("/d")], "it does not wait any more");
@@ -1231,7 +1277,7 @@ mod tests {
         let forms = start(&store, Vec::new());
         let queue = forms.queue();
         add(&queue, &store, &id("/")).await;
-        let release = queue.hold_job().await;
+        let release = queue.hold_job(Group::Brotli).await;
         assert_eq!(queue.waiting(), []);
 
         let (new, new_text) = (head_with(ETAG, "\"b\""), text(90_000, 5000));
@@ -1250,7 +1296,7 @@ mod tests {
         let (store, _) = open(&dir);
         put(&store, &id("/"), head(), text(100_000, 0)).await;
         let forms = start(&store, vec![id("/")]);
-        let release = forms.queue().hold_job().await;
+        let release = forms.queue().hold_job(Group::Brotli).await;
         store.remove(&id("/")).await.unwrap();
         drop(release);
         in_time(forms.queue().is_done()).await;
@@ -1269,7 +1315,7 @@ mod tests {
             let (store, _) = open(&dir);
             put(&store, &id("/"), head(), text(100_000, 0)).await;
             let forms = start(&store, vec![id("/")]);
-            let release = forms.queue().hold_job().await;
+            let release = forms.queue().hold_job(Group::Brotli).await;
             // Not queued again, so that it is this form that the object gets.
             refresh(&store, &id("/"), new.clone()).await;
             drop(release);
@@ -1295,7 +1341,7 @@ mod tests {
         let before = object_files(dir.path());
         let mut forms = start(&store, vec![id("/"), id("/next")]);
         let queue = forms.queue();
-        let release = queue.hold_job().await;
+        let release = queue.hold_job(Group::Brotli).await;
         forms.stop();
         // Nothing of it is waited for: the job is still held.
         in_time(store.close()).await;
@@ -1306,8 +1352,9 @@ mod tests {
         let (store, mut found) = open(&dir);
         found.sort_by(|(a, _), (b, _)| a.key.as_str().cmp(b.key.as_str()));
         assert_eq!(found, ["/", "/next"].map(|path| (id(path), Coding::Brotli)));
-        let ended = in_time(&mut forms.job).await;
-        assert!(ended.unwrap_err().is_cancelled());
+        for job in &mut forms.jobs {
+            assert!(in_time(job).await.unwrap_err().is_cancelled());
+        }
         assert!(release.is_closed(), "the job goes on");
         assert_eq!(object_files(dir.path()), before);
         assert!(body(read(&store, &id("/")).await).await == text(100_000, 0));
@@ -1356,7 +1403,7 @@ mod tests {
         let (store, _) = open(&dir);
         put(&store, &id("/"), head(), text(100_000, 0)).await;
         let forms = start(&store, vec![id("/")]);
-        let release = forms.queue().hold_job().await;
+        let release = forms.queue().hold_job(Group::Brotli).await;
         // That of this test is among them, and has compressed a part. One of
         // another test may have just started, so they are looked at again.
         in_time(async {
@@ -1434,7 +1481,7 @@ mod tests {
         let forms = start(&store, vec![]);
         let queue = forms.queue();
         let hold = async {
-            let held = queue.hold_job().await;
+            let held = queue.hold_job(Group::Brotli).await;
             let (file, _) = object_files(dir.path()).pop_first().unwrap();
             let file = fs::File::options().write(true).open(file).unwrap();
             file.set_len(file.metadata().unwrap().len() - 10).unwrap();
@@ -1549,9 +1596,7 @@ mod tests {
             let forms = start(&store, Vec::new());
             add(&forms.queue(), &store, &id("/")).await;
             if coding == Coding::Gzip {
-                // It asks for the one part of the gzip body, for its end, and for
-                // the two parts of the identity form.
-                let release = forms.queue().hold_job_after(3).await;
+                let release = forms.queue().hold_job(Group::Brotli).await;
                 let object = read(&store, &id("/")).await;
                 assert_eq!(codings(&object), [Coding::Gzip, Coding::Identity]);
                 drop(release);
@@ -1972,20 +2017,20 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
         let mut job = Job {
+            group: Group::Brotli,
             queue: Queue::default(),
             store: store.clone(),
             clock: Arc::new(|| NOW),
             thread: FormsThread::default(),
         };
-        let place = Place {
-            group: Group::Brotli,
-            side: Side::Brought,
-            number: 0,
-        };
         let first = thread_of(&mut job.thread).await;
         for path in ["/a", "/b"] {
             put(&store, &id(path), head(), text(1000, 0)).await;
-            assert!(in_time(job.make_form(&id(path), place)).await.unwrap());
+            assert!(
+                in_time(job.make_form(&id(path), Side::Brought))
+                    .await
+                    .unwrap()
+            );
             assert_eq!(thread_of(&mut job.thread).await, first, "after {path}");
         }
 
@@ -2122,7 +2167,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_identity_form_goes_before_a_brotli_form_and_what_is_brought_before_the_rest() {
+    async fn each_job_takes_what_waits_for_its_form_and_what_is_brought_before_the_rest() {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
         put_coded(&store, &id("/gz"), Coding::Gzip, &gzip(&text(1000, 0))).await;
@@ -2165,8 +2210,15 @@ mod tests {
             assert_eq!(Arc::strong_count(id), 2);
         }
         drop(waiting);
-        let taken: Vec<_> = iter::from_fn(|| queue.take()).map(|(_, id)| id).collect();
-        assert_eq!(taken, expected.map(id).map(Arc::new));
+        for (group, expected) in [
+            (Group::Brotli, ["/8", "/5", "/1", "/3"].as_slice()),
+            (Group::Identity, &["/7", "/9", "/4", "/6", "/2"]),
+        ] {
+            let taken = iter::from_fn(|| queue.take(group));
+            let taken: Vec<_> = taken.map(|(_, id)| (*id).clone()).collect();
+            let expected: Vec<_> = expected.iter().map(|path| id(path)).collect();
+            assert_eq!(taken, expected, "{group:?}");
+        }
         assert_eq!(queue.lock().places.len(), 0);
     }
 
@@ -2206,15 +2258,10 @@ mod tests {
             if !is_found {
                 queue.add(&id("/"), &object);
             }
-            // The gzip body and its end, and the first part of the next object.
-            let release = queue.hold_job_after(3).await;
-            assert_eq!(
-                queue.waiting(),
-                expected[1..]
-                    .iter()
-                    .map(|path| id(path))
-                    .collect::<Vec<_>>()
-            );
+            // The first of them is compressed until `/` waits with them.
+            let release = queue.hold_job(Group::Brotli).await;
+            in_time(queue.has_identity_forms()).await;
+            assert_eq!(queue.waiting(), [expected[1], expected[2]].map(id));
             let object = read(&store, &id("/")).await;
             assert_eq!(codings(&object), [Coding::Gzip, Coding::Identity]);
             drop(release);
@@ -2225,17 +2272,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_that_no_form_answers_has_its_object_go_first() {
+    async fn a_request_that_no_form_answers_has_its_object_get_the_identity_form_at_once() {
         let dir = TempDir::new().unwrap();
         let (store, _) = open(&dir);
-        for path in ["/first", "/css"] {
-            put(&store, &id(path), head(), text(1000, 0)).await;
-        }
+        // It has more than one part, so the job is in the middle of its form.
+        put(&store, &id("/large"), head(), text(100_000, 0)).await;
+        put(&store, &id("/css"), head(), text(1000, 0)).await;
         put_coded(&store, &id("/gz"), Coding::Gzip, &gzip(&text(1000, 0))).await;
         let forms = start(&store, Vec::new());
         let queue = forms.queue();
-        add(&queue, &store, &id("/first")).await;
-        let release = queue.hold_job().await;
+        add(&queue, &store, &id("/large")).await;
+        let release = queue.hold_job(Group::Brotli).await;
         add(&queue, &store, &id("/css")).await;
         let mut accepts_gzip = HeaderMap::new();
         accepts_gzip.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
@@ -2250,14 +2297,14 @@ mod tests {
             let waiting: Vec<_> = waiting.iter().map(|path| id(path)).collect();
             assert_eq!(queue.waiting(), waiting);
         }
-        drop(release);
-        // The gzip body and its end, and then the job asks for the next body.
-        let release = queue.hold_job_after(2).await;
+        in_time(queue.has_identity_forms()).await;
+        assert_eq!(queue.waiting(), ["/css", "/gz"].map(id));
         let object = read(&store, &id("/gz")).await;
         assert_eq!(codings(&object), [Coding::Gzip, Coding::Identity]);
-        let object = read(&store, &id("/css")).await;
-        assert_eq!(codings(&object), [Coding::Identity]);
-        assert_eq!(queue.waiting(), [id("/gz")], "it waits for its Brotli form");
+        for path in ["/large", "/css"] {
+            let object = read(&store, &id(path)).await;
+            assert_eq!(codings(&object), [Coding::Identity], "{path}");
+        }
         drop(release);
         in_time(queue.is_done()).await;
     }
@@ -2277,10 +2324,6 @@ mod tests {
         ];
         let forms = start_with(&store, found.to_vec());
         let queue = forms.queue();
-        let release = queue.hold_job().await;
-        // It is `/next` that is decoded.
-        assert_eq!(queue.waiting(), ["/gz", "/css"].map(id));
-        drop(release);
         in_time(queue.is_done()).await;
         for (path, count) in [("/css", 2), ("/next", 3), ("/gz", 3)] {
             assert_eq!(read(&store, &id(path)).await.forms().len(), count, "{path}");
@@ -2345,7 +2388,7 @@ mod tests {
                         }
                     });
                 } else {
-                    let release = forms.queue().hold_job().await;
+                    let release = forms.queue().hold_job(Group::Identity).await;
                     event.happen(&store).await;
                     drop(release);
                 }
@@ -2395,7 +2438,7 @@ mod tests {
         let forms = start(&store, Vec::new());
         let queue = forms.queue();
         add(&queue, &store, &id("/")).await;
-        let release = queue.hold_job().await;
+        let release = queue.hold_job(Group::Brotli).await;
         let head = in_coding(Coding::Gzip, head_with(ETAG, "\"b\""));
         let refreshed = refresh_from(&store, &id("/"), head.clone(), &old).await;
         assert_eq!(codings(&refreshed), [Coding::Gzip, Coding::Identity]);
@@ -2416,12 +2459,13 @@ mod tests {
         put_coded(&store, &id("/"), Coding::Gzip, &gzip(&noise(300_000))).await;
         let before = object_files(dir.path());
         let mut forms = start(&store, vec![id("/")]);
-        let release = forms.queue().hold_job().await;
+        let release = forms.queue().hold_job(Group::Identity).await;
         forms.stop();
         in_time(store.close()).await;
         in_time(forms.queue().is_done()).await;
-        let ended = in_time(&mut forms.job).await;
-        assert!(ended.unwrap_err().is_cancelled());
+        for job in &mut forms.jobs {
+            assert!(in_time(job).await.unwrap_err().is_cancelled());
+        }
         assert!(release.is_closed(), "the job goes on");
         assert_eq!(open(&dir).1, [(id("/"), Coding::Identity)]);
         assert_eq!(object_files(dir.path()), before);

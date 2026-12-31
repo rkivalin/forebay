@@ -253,7 +253,7 @@ pub struct StoreCounts {
     pub not_written: Counter,
 }
 
-/// What the job that makes forms has counted.
+/// What the jobs that make forms have counted.
 #[derive(Default)]
 pub struct FormCounts {
     /// The identity forms that it made.

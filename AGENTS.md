@@ -32,8 +32,8 @@ from them, it says so, and the design holds.
 - `src/config.rs` reads the configuration file.
 - `src/server.rs` has the listener, on an address or on a socket that systemd
   hands over, that of the metrics, the connections of clients and the
-  shutdown. It starts the job of `forms` with what the store found, and stops
-  it. It checks a configuration, and reads that of a forebay that runs again.
+  shutdown. It starts the jobs of `forms` with what the store found, and stops
+  them. It checks a configuration, and reads that of a forebay that runs again.
   A test starts forebay with its `start`.
 - `src/route.rs` finds the route of a request, and that of the key of an
   object, and gives a route the label that the metrics have for it.
@@ -105,9 +105,9 @@ from them, it says so, and the design holds.
   remembered of it and cuts off the fetches that run for it. It logs a fetch
   that failed where no request has told of that.
 - `src/forms.rs` makes the forms that the origin did not send: the queue of the
-  objects, with those that lack their identity form first, the job that takes
-  one at a time, the thread of the lowest priority, which decodes or
-  compresses and does nothing else, the memory of the bodies that gave no
+  objects, the two jobs, one for the identity forms and one for the Brotli
+  forms, that take one at a time, the threads of the lowest priority, which
+  decode or compress and do nothing else, the memory of the bodies that gave no
   identity form, and the count of the forms.
 - `src/websocket.rs` has the connections that carry a WebSocket: it copies the
   bytes of a client to an upstream and back until both have ended or one has
