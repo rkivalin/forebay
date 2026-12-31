@@ -408,8 +408,7 @@ does not wait for a large body to arrive up to the part that it wants. So
 what is there decides:
 
 - An identity form in the store is whole, and a part of it is always read
-  from the file. So is a part of one in an object that a 304 has refreshed,
-  while it is still copied.
+  from the file.
 - A file that a fetch writes has what is written so far.
 - Where no fetch writes a file for the object, there is nothing. A part that
   begins within the first 8 MB starts a fetch or joins one, as any
@@ -603,8 +602,8 @@ it: a client that goes away stops nothing.
 
 So all who wait for the head of a response asked for the same object, and an
 object that a fetch gives without storing a response is for each of them:
-the one that a 304 refreshed, and the stale one when the fetch has failed or
-is late (below). Only a response that is stored may be for some of them and
+the one that the store has when a 304 has come, or when the fetch has failed
+or is late (below). Only a response that is stored may be for some of them and
 not for the others.
 
 When the head of the response has arrived, the fetch is one of these:
@@ -623,15 +622,13 @@ When the head of the response has arrived, the fetch is one of these:
   another coding than the origin's form has, and a digest of the 304 is
   then of other bytes. The result is judged by §6 as a response is, with
   the settings of its route, but the coding of the object may be another
-  than the fetch asked for. If it may be stored, the object is written
-  again with it and with new times, and everyone who waits and whom a form
-  of it answers (§5) reads the new file as it is written. Everyone else
-  who waits is passed. The forms that the object may still have by its new
-  headers are copied from the old file: the origin's form always, the
-  identity form that forebay made unless they have `no-transform`, and the
-  Brotli form that forebay made where forebay compresses the object (§8).
-  The lengths of the forms are known from the old file, so a reader of any
-  of them waits for its bytes. If it may not be stored, the object is
+  than the fetch asked for. If it may be stored, the object gets it and new
+  times (§8), and everyone who waits and whom a form of it answers (§5)
+  reads its file, which is whole. Everyone else who waits is passed. The
+  object keeps the forms that it may still have by its new headers: the
+  origin's form always, the identity form that forebay made unless they
+  have `no-transform`, and the Brotli form that forebay made where forebay
+  compresses the object (§8). If it may not be stored, the object is
   removed and everyone who waits asks the upstream itself, as a pass.
 - **Not stored.** The response may not be stored. It goes, as it comes but
   for what the conditions and the `Range` of the request change (below), to
@@ -645,24 +642,23 @@ When the head of the response has arrived, the fetch is one of these:
   fetch was for is remembered (below).
 - **Failed.** No response came: the connection did not open, broke or
   timed out. A 500, 502, 503 or 504 is a failure too. The object that was
-  there stays in every case. Who waits gets it if its if-error time has
-  not passed and a form of it answers the request (§5). Otherwise a 5xx
+  there stays in every case. Who waits gets the object if its if-error time
+  has not passed and a form of it answers the request (§5). Otherwise a 5xx
   goes to the request that started the fetch and the others ask the
   upstream themselves, and with no response at all everyone gets a 502, or
   a 504 after a timeout.
 
-The names of a variant are known only from the response, so a response may
-be stored by another list of names than the one that its fetch was started
-by. A 304 is no such response: a fetch that it answers stays the one for the
-object that it was started for while the copy is written, and brings no
-list. But from the head of a response that is stored, the fetch is for the
-object that it writes: the variant by the names of the response and for the
-values of the request that started the fetch, or the object without names.
-Those who wait and have other values for those names look the key up again
-(§5), find the names, and join or start the fetch of their own variant. A
-request does so at most three times, and is passed when it would do so once
-more: it would wait forever on an origin whose `Vary` changes with every
-response.
+The names of a variant are known only from the response, so a response may be
+stored by another list of names than the one that its fetch was started by. A
+304 is no such response: a fetch that it answers stays the one for the object
+that it was started for, and brings no list. But from the head of a response
+that is stored, the fetch is for the object that it writes: the variant by
+the names of the response and for the values of the request that started the
+fetch, or the object without names. Those who wait and have other values for
+those names look the key up again (§5), find the names, and join or start the
+fetch of their own variant. A request does so at most three times, and is
+passed when it would do so once more: it would wait forever on an origin
+whose `Vary` changes with every response.
 
 From that head until the fetch is over, a request that needs a fetch, be it
 one in the background, goes by the list of the response, which may be none,
@@ -694,6 +690,13 @@ the object keeps its own `ETag`: that of the 304 is not laid over it. That a
 strong and a weak tag count as the same departs from RFC 9111. nginx sends
 the tag of a response that it compressed weak, and that of the 304 strong.
 forebay asked with one tag, and the 304 answers it.
+
+A 304 says something of the body that the revalidation asked about, and of no
+other. The store may have another by then, as when a fetch hung while the
+object was displaced and stored anew. Then nothing is refreshed, and neither
+is anything where the object is gone. Who waits gets what the store has for
+it, where that is fresh or may be served while it is revalidated (§5), and is
+passed otherwise. A body that is there is never replaced by an older one.
 
 A response that is not stored answers the conditions of the request that
 started the fetch as an object does, by the same rule (§5): where it is a
@@ -797,10 +800,10 @@ counts as absent for it (§5).
 
 A fetch for an object that is there is **late** when the head of a response
 has not arrived by the `late_after` of its route, counted from when the
-fetch started: 15 seconds unless the route says otherwise (§4). If the
-object's if-error time has not passed then, everyone who waits gets the
-object, and so does every request that joins the fetch after that and before
-the head has arrived. Those that no form of it answers wait for the fetch,
+fetch started: 15 seconds unless the route says otherwise (§4). Everyone who
+waits then gets the object if its if-error time has not passed, and so does
+every request that joins the fetch after that and before the head has
+arrived. Those that no form of it answers wait for the fetch,
 as without an object (§5). A request that joins once the head is there gets
 what the list above says of that response. The fetch goes on behind the
 others, and what it gives in the end counts as above: it may store, refresh
@@ -811,11 +814,13 @@ has a shorter one. An object whose if-error time has passed is not served
 so, and its requests wait for the fetch. Neither is a fetch late that a
 purge has cut off (§9): the object is gone for those who wait.
 
-Where a fetch gives those who wait the object that was there, refreshed or
-as it failed or is late, that object has the forms that it had when the
-fetch began. So a form that the job (§8) adds while the fetch runs answers
-nobody who waits for that fetch. A 304 writes the object again without that
-form, and the job makes it once more if the object may still have it.
+Where a fetch gives those who wait the object that is there, refreshed or as
+it failed or is late, they get it as the store has it at that moment, and not
+as it was when the fetch began: with a form that the job (§8) has added since,
+and with a newer body if it has one. One that was stored or refreshed after
+the fetch had failed or was late is served by its own if-error time, at the
+moment when a request gets it. Where the store has none any more, as after an
+eviction, it counts as absent.
 
 A fetch whose connection breaks before the head of a response has arrived
 is sent once more to the same address, on a new connection. The upstream
@@ -1024,15 +1029,15 @@ that this forebay does not have, so a start removes it (below). The
 encoding is forebay's own and may change: a file of another version is not
 read, and is removed at start.
 
-**A file never changes once it has its name.** It is written under `tmp/`,
-synced, and renamed into place, and that is the only way an object comes
-to be: from a response, from a 304, which copies the forms of the old file
-into a new one with `copy_file_range`, and from the job that adds a form
-(below), which copies the forms that are there so. Removing an object
-unlinks its file. A client that reads a file keeps reading it after it is
-replaced or removed. So nothing locks a file, and no file is half an object.
-A file is made with the mode 0600, as an object file holds what a request
-sent, the values of a variant, and only forebay reads it.
+**The bytes of a file never change once it has its name.** It is written
+under `tmp/`, synced, and renamed into place, and that is the only way an
+object comes to be: from a response, from the job that adds a form, and from
+a 304 that needs a copy (both below), which copy the forms that are there
+with `copy_file_range`. Removing an object unlinks its file. A client that
+reads a file keeps reading it after it is replaced or removed. So nothing
+locks a file, and no file is half an object. A file is made with the mode
+0600, as an object file holds what a request sent, the values of a variant,
+and only forebay reads it.
 
 A file under `tmp/` has a writer and any number of readers. The writer
 says how many bytes it has written and when it has finished. A reader
@@ -1043,13 +1048,43 @@ The sync costs the client nothing, as it comes after the last byte has
 been written and the clients follow the file. Without it a power failure
 could leave a file of the right length and the wrong content.
 
+**A 304 sets an extended attribute** on the file of the object,
+`user.forebay.head`, and copies no body. The value is one byte with its
+version, 1, and then when the object was born, its four times and its headers,
+encoded as in the meta. Whoever opens the file, a start too, takes these from
+the attribute where there is one, and the rest from the meta. An attribute
+that cannot be read or decoded, or has another version, is ignored: the times
+of the meta are older, so forebay asks the origin sooner. For the same reason
+the attribute is not synced. After a power failure an object may have the
+times and headers of before.
+
+The attribute is set under the lock on the names, on the file that has the
+name then, and only while the object has the body that the revalidation asked
+about (§7). A form that was added meanwhile stays so. The index gets the new
+times in the same step, and forgets a failure that it had noted. A file that
+is written later has the head of that moment in its meta, and no attribute.
+
+The object is copied in two cases, with the new head in the meta of the new
+file:
+
+- The attribute cannot be set, whatever the reason: the file system has none,
+  or the value is too large for it. ext4 takes about 4000 bytes for all
+  attributes of a file, XFS 64 KiB for one.
+- The object loses a form by its new headers (§7).
+
+Those who wait for the fetch do not wait for the copy. They read the old file,
+which is whole, with the new head and the forms that stay. The copy takes the
+name by the rule for the job (below): only if the object did not change
+meanwhile, in up to three tries. If it cannot be written, that is logged, and
+the object stays as it was.
+
 What a fetch stored last decides whether a key has an object without names
-or variants, and by which list (§2). When the object that a fetch wrote,
-from a response or from a 304, gets its name, everything that the key has by
+or variants, and by which list (§2). When the object that a fetch wrote gets
+its name, everything that the key has by
 another list, or by none where the object has names, is removed. So a
 variant takes the place of an object without names, an object without names
 that of all variants, and a variant by one list that of all variants by
-another. A response that is not stored does none of this (§7).
+another. A 304 and a response that is not stored do none of this (§7).
 
 A key has at most 32 variants. When one more gets its name, the one of the
 others that was used longest ago is removed. That bounds what one URL may
@@ -1115,7 +1150,8 @@ where the objects of the low numbers are not enough to come down to nine
 tenths, those of the next go too. A variant goes as any object does, and the
 others of its key stay. A hit writes the time of use without a lock, and so
 does a request that is passed as no form of the object answers it (§5). A
-new object counts as last used when its body ended, and after a restart an
+new object counts as last used when its body ended, one that a 304 refreshed
+when it got its new times, and after a restart an
 object counts as last used when it was born.
 
 An object has the `eviction_order` of the route that the last request for
@@ -1193,8 +1229,8 @@ compressed again.
 
 The queue of the job is in memory, and tells a variant from another of its
 key by its names and values. An object that lacks a form that it is to have
-joins it when it gets its name from a response, or from a 304 that refreshed
-it, and when no form of it answers a request (§5). One with an identity form
+joins it when it gets its name from a response, when a 304 has refreshed it,
+and when no form of it answers a request (§5). One with an identity form
 to make goes before those that lack only the Brotli form, as decoding is
 cheap and saves the origin requests. It goes first in the queue only: it
 waits for the form that is being made, which takes minutes for a Brotli form
@@ -1451,7 +1487,8 @@ and the next start refuses it.
 - `policy` is tested by tables: a request and a response in, a decision
   out.
 - `store` is tested in a temporary directory: write, follow, replace,
-  remove, start again, and files that are cut short or damaged.
+  refresh, also where the attribute is refused or damaged, remove, start
+  again, and files that are cut short or damaged.
 - The job of `forms` is tested with an object in, for each coding of the
   origin's form, and a file with the forms that it lacked out, with a body
   that gives no identity form, with a new response and a purge that come
@@ -1575,12 +1612,11 @@ Each says where it would meet the code that the prototype has.
   purged, compared at the lookup; by prefix, by host and of everything, in
   the same way; a listener of its own.
 - **The store**: a journal of the index, so that a start reads no directory,
-  or a start that listens at once and reads the directory behind; a 304 that
-  copies no body, with the head apart from it; the heads and the small
-  bodies of what is used most in memory; reads that take no thread when the
-  page is in memory; a floor of free space; another order of eviction, such
-  as SIEVE; the most variants of a key as a setting; parts of an object
-  stored without the whole.
+  or a start that listens at once and reads the directory behind; the heads
+  and the small bodies of what is used most in memory; reads that take no
+  thread when the page is in memory; a floor of free space; another order of
+  eviction, such as SIEVE; the most variants of a key as a setting; parts of
+  an object stored without the whole.
 - **HTTP**: more statuses; several ranges in one request; a `Range` with an
   `If-Match` or an `If-Unmodified-Since` answered from an object that has
   that very validator; an object made stale by a POST to its URL;
