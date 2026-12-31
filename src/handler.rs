@@ -377,7 +377,7 @@ impl Handler {
             // between is found there.
             let is_beyond_reach = is_far && {
                 let id = object_by(&self.fetcher.names(key));
-                !self.fetcher.has_file(&id, request.headers())
+                !self.fetcher.has_file(&id)
             };
             let id = object_by(&self.store.names(key));
             // In this order: a failure that the state has is not after `now`.
