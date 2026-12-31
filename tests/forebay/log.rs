@@ -846,14 +846,18 @@ async fn a_warning_names_no_address_where_none_was_asked() {
     forebay.shutdown().await;
     let stale = line_of_get(r#"status=200 cache="stale" bytes=3"#);
     let other = line_of_get(r#"status=502 cache="miss" bytes=30 error="not-opened""#);
-    let expected = [
+    let mut expected = [
         stale.clone(),
         warning(&format!(r#"upstream="{refused}" error="not-opened""#)),
         other.replace("path=\"/\"", "path=\"/other\""),
         stale,
         warning(r#"error="not-opened""#),
     ];
-    assert_eq!(told(logged), expected);
+    // A stale response does not wait for its fetch, which may tell of its end first.
+    let mut told = told(logged);
+    told.sort();
+    expected.sort();
+    assert_eq!(told, expected);
 }
 
 #[tokio::test]

@@ -204,6 +204,17 @@ fn no_upstream() -> (TcpSocket, SocketAddr) {
     (socket, address)
 }
 
+/// An upstream that refuses every connection once the listener is dropped, as long as
+/// the socket is there. Another listener may take its address then.
+async fn closing_upstream() -> (TcpSocket, TcpListener) {
+    let socket = TcpSocket::new_v4().unwrap();
+    // The system lets a listener have the port too where both sockets ask for this.
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = socket.local_addr().unwrap();
+    (socket, TcpListener::bind(address).await.unwrap())
+}
+
 /// An upstream that leaves every connection without an answer as long as the
 /// sockets are there.
 async fn silent_upstream() -> ((TcpListener, TcpStream), SocketAddr) {

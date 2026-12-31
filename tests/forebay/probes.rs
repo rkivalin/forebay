@@ -15,7 +15,7 @@ use crate::{
     addresses::{check_is_answered_at_once, is_back, send},
     cache_status,
     client::status_and_text,
-    get, in_time, log, no_upstream,
+    closing_upstream, get, in_time, log, no_upstream,
     origin::{Origin, RawExchange, RawOrigin},
     passed, silent_upstream, start,
     timeouts::{assert_elapsed, move_time},
@@ -396,7 +396,7 @@ async fn accept(listener: &TcpListener) -> BufReader<TcpStream> {
 
 #[tokio::test]
 async fn an_address_that_goes_down_ends_its_probe_and_gets_none_until_it_is_back() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_socket, listener) = closing_upstream().await;
     let address = listener.local_addr().unwrap();
     let mut second = RawOrigin::start().await;
     let forebay = start(&probed_and_plain(address, second.address())).await;
@@ -437,7 +437,7 @@ async fn an_address_that_goes_down_after_a_probe_does_not_fail_it() {
     // The one before was good or not, and the connection of the next one or of a
     // request does not open.
     for (status, of_probe) in [(GOOD, false), (BAD, false), (BAD, true)] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_socket, listener) = closing_upstream().await;
         let address = listener.local_addr().unwrap();
         let interval = if of_probe { "10s" } else { "1h" };
         let keys = format!("{PROBE}probe_interval = \"{interval}\"");
@@ -467,7 +467,7 @@ async fn an_address_that_goes_down_after_a_probe_does_not_fail_it() {
 #[tokio::test]
 async fn an_address_that_failed_and_went_down_is_logged_anew() {
     for is_good in [true, false] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_socket, listener) = closing_upstream().await;
         let address = listener.local_addr().unwrap();
         let _forebay = start(&route_with_probe(&[address])).await;
         answer_on(&listener, BAD).await;
