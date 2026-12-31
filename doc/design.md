@@ -187,7 +187,9 @@ late_after = "8s"
   an IP address with a port, spoken to in plain HTTP/1.1 over connections
   that are kept and reused. A name is resolved when a connection is made. A
   connection that carried a HEAD is not used again: an upstream that sends a
-  body to a HEAD would have it taken for the next response.
+  body to a HEAD would have it taken for the next response. A request with
+  another method than GET or HEAD, or with a body, has a connection of its
+  own (§7).
 - A request is sent only to an address that is up. §7 says when an address
   is up and when a request goes on to the next one. An empty list is
   refused, and so is one that names an address twice.
@@ -821,8 +823,12 @@ may have closed a connection that forebay kept just as the request was
 written to it, and forebay cannot tell that from an upstream that broke
 off over the request. A fetch is a GET without a body, so asking twice
 does no harm. A pass that is a GET or a HEAD without a body is sent once
-more in the same way. Any other pass is sent again only when nothing of
-it was written yet.
+more in the same way.
+
+Any other pass is not sent again, as the upstream may have acted on it. It
+goes on a new connection each time, which is not used again, and so never
+meets one that the upstream closed for standing idle. When its own
+connection breaks, the client gets a 502.
 
 A fetch goes on to the next address of its upstream that is up in two
 cases: the connection to an address did not open, or the address answered

@@ -859,9 +859,10 @@ impl Fetcher {
         }
     }
 
-    /// The client for the first try of a request. A connection that carried a HEAD
-    /// is not used again: a body that the upstream sends to it would be taken for
-    /// the next response. Nor is one on which a WebSocket was asked for.
+    /// The client for the first try of a request that may reach the upstream twice.
+    /// A connection that carried a HEAD is not used again: a body that the upstream
+    /// sends to it would be taken for the next response. Nor is one on which a
+    /// WebSocket was asked for.
     fn client_for(&self, request: &Request<()>) -> &Client<HttpConnector, RequestBody> {
         if request.method() == Method::HEAD || asks_for_websocket(request) {
             &self.unpooled
@@ -925,8 +926,9 @@ impl Fetcher {
     /// one, and without the headers of the connection. A GET or a HEAD without
     /// a body is sent once more, on a new connection, when the first one breaks
     /// before the head of a response has arrived, and goes on to the next
-    /// address as a fetch does. Any other request goes on, with its body, only
-    /// when the connection to an address does not open.
+    /// address as a fetch does. Any other request is sent on a connection of its own,
+    /// never on one that was kept, which the upstream may close just then. It goes
+    /// on to the next address, with its body, only when that does not open.
     ///
     /// A 101 answers only a request for a WebSocket, and has the upgrade of the
     /// connection to the upstream.
@@ -941,11 +943,10 @@ impl Fetcher {
         let (head, body) = request.into_parts();
         let request = Request::from_parts(head, ());
         let mut body = Some(body);
-        let client = self.client_for(&request);
         let mut given = Err(NoResponse::NotOpened);
         for listed in to.upstream.for_request() {
             given = self
-                .send_with(client, &request, &mut body, to, listed, None)
+                .send_with(&self.unpooled, &request, &mut body, to, listed, None)
                 .await;
             let goes_on = matches!(given, Err(why) if why.is_before_the_request());
             if !goes_on || body.is_none() {

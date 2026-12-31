@@ -1,14 +1,16 @@
-//! What a HEAD does to the connections to an upstream.
+//! Which requests share a connection to an upstream, and which have their own.
 
 use std::{fs, net::SocketAddr};
 
 use hyper::{
     Method, Request, Response, StatusCode,
-    header::{CONNECTION, CONTENT_LENGTH},
+    header::{CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING},
 };
 
 use crate::{
-    Body, Forebay, cache_status,
+    Body, Forebay,
+    addresses::single,
+    cache_status,
     client::{Client, status_and_text},
     fetch::{keep_connections, start_with_stale},
     get, head, object_files,
@@ -33,7 +35,19 @@ fn heads() -> [Request<Body>; 4] {
     [head("/"), authorized, with_body, named]
 }
 
-/// Checks that a HEAD that came from `peer` took none of the connections
+/// Requests that may not reach the upstream twice.
+fn not_repeatable() -> impl Iterator<Item = Request<Body>> {
+    let mut delete = get("/");
+    *delete.method_mut() = Method::DELETE;
+    let mut chunked = get("/");
+    *chunked.body_mut() = whole("some text");
+    chunked
+        .headers_mut()
+        .insert(TRANSFER_ENCODING, "chunked".parse().unwrap());
+    single().into_iter().chain([delete, chunked])
+}
+
+/// Checks that a request that came from `peer` took none of the connections
 /// `kept`, and that the next request takes one of them, or a new one when
 /// there is none.
 async fn check_apart(
@@ -44,10 +58,10 @@ async fn check_apart(
 ) {
     assert!(
         !kept.contains(&peer),
-        "the HEAD came on a connection that was kept"
+        "the request came on a connection that was kept"
     );
     let next = keep_connections(forebay, origin, 1).await[0];
-    assert_ne!(next, peer, "the next request came on that of the HEAD");
+    assert_ne!(next, peer, "the next request came on the same connection");
     assert_eq!(
         kept.contains(&next),
         !kept.is_empty(),
@@ -75,6 +89,54 @@ async fn a_head_shares_its_connection_with_no_other_request() {
             forebay.has_seen_all().await;
             check_apart(&forebay, &mut origin, peer, &kept).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_is_not_repeatable_shares_its_connection_with_no_other() {
+    for count in [0, 2] {
+        for request in not_repeatable() {
+            let mut origin = Origin::start().await;
+            let forebay = start_for(origin.address()).await;
+            let kept = keep_connections(&forebay, &mut origin, count).await;
+            let method = request.method().clone();
+            let mut client = Client::connect(forebay.address()).await;
+            let (response, peer) = tokio::join!(client.send(request), async {
+                let mut exchange = origin.request().await;
+                assert_eq!(exchange.request.method, method);
+                exchange.rest().await;
+                let peer = exchange.peer;
+                exchange.answer(Response::new(whole("")));
+                peer
+            });
+            assert_eq!(response.status(), StatusCode::OK, "{method}");
+            status_and_text(response).await;
+            forebay.has_seen_all().await;
+            check_apart(&forebay, &mut origin, peer, &kept).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_is_not_repeatable_meets_no_kept_connection_that_closes() {
+    for request in not_repeatable() {
+        let mut origin = Origin::start().await;
+        let forebay = start_for(origin.address()).await;
+        let kept = keep_connections(&forebay, &mut origin, 1).await;
+        let what = format!("{} {:?}", request.method(), request.headers());
+        let mut client = Client::connect(forebay.address()).await;
+        let (response, ()) = tokio::join!(client.send(request), async {
+            let exchange = origin.request().await;
+            if !kept.contains(&exchange.peer) {
+                exchange.answer(Response::new(whole("done")));
+            }
+        });
+        assert_eq!(
+            status_and_text(response).await,
+            (StatusCode::OK, "done".to_owned()),
+            "{what}"
+        );
+        origin.got_nothing();
     }
 }
 
