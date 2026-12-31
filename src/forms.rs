@@ -28,7 +28,7 @@ use crate::{
     Clock,
     metrics::FormCounts,
     policy::{self, Coding, Form, ObjectId},
-    store::{Addition, FormWriter, Head, Reader, Store},
+    store::{Addition, FormWriter, Head, Reader, Store, is_logged},
 };
 
 /// The highest quality of Brotli, which gives the smallest form.
@@ -384,11 +384,13 @@ impl Job {
                 }
                 Err(error) => {
                     self.queue.counts().failed.add(1);
-                    tracing::warn!(
-                        "cannot make the {} form of {}: {error}",
-                        place.group,
-                        id.key.without_query()
-                    );
+                    if !is_logged(&error) {
+                        tracing::warn!(
+                            "cannot make the {} form of {}: {error}",
+                            place.group,
+                            id.key.without_query()
+                        );
+                    }
                 }
             }
             if self.queue.lock().objects.is_empty() {
@@ -1416,6 +1418,28 @@ mod tests {
                  compresses panicked",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_read_that_the_store_has_logged_is_not_logged_again() {
+        let (log, _logged) = log();
+        let dir = TempDir::new().unwrap();
+        let (store, _) = open(&dir);
+        put(&store, &id("/"), head(), text(1 << 20, 0)).await;
+        let forms = start(&store, vec![]);
+        let queue = forms.queue();
+        let hold = async {
+            let held = queue.hold_job().await;
+            let (file, _) = object_files(dir.path()).pop_first().unwrap();
+            let file = fs::File::options().write(true).open(file).unwrap();
+            file.set_len(file.metadata().unwrap().len() - 10).unwrap();
+            drop(held);
+        };
+        let id = id("/");
+        tokio::join!(hold, add(&queue, &store, &id));
+        in_time(queue.is_done()).await;
+        assert_eq!(queue.counts().failed.get(), 1);
+        assert_eq!(log.lines(), [""; 0]);
     }
 
     const CODINGS: [Coding; 2] = [Coding::Gzip, Coding::Brotli];

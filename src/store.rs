@@ -3,6 +3,8 @@
 use std::{
     array,
     collections::HashMap,
+    error::Error,
+    fmt::{self, Display, Formatter},
     fs::{self, File, FileType, TryLockError},
     hash::{BuildHasher, RandomState},
     io::{self, Read, Seek, SeekFrom},
@@ -353,7 +355,7 @@ impl Store {
                     {
                         return Ok(None);
                     }
-                    Err(error)
+                    Err(logged(error))
                 }
             }
         })
@@ -926,14 +928,17 @@ impl OpenFile {
     /// Fills `part` from this position on. When that fails, the object that has
     /// the file is removed in the background.
     fn read_part(&self, part: &mut [u8], position: u64) -> io::Result<()> {
-        let read = self.read_exact_at(part, position);
-        if let Err(error) = &read {
-            match self.named.get() {
-                Some(named) => named.is_not_read(error),
-                None => self.counts.not_read.add(1),
-            }
-        }
-        read
+        self.read_exact_at(part, position)
+            .map_err(|error| match self.named.get() {
+                Some(named) => {
+                    named.is_not_read(&error);
+                    logged(error)
+                }
+                None => {
+                    self.counts.not_read.add(1);
+                    error
+                }
+            })
     }
 
     /// Writes all of `part` from this position on.
@@ -2130,6 +2135,27 @@ fn is_of_a_damaged_file(error: &io::Error) -> bool {
 /// file is open, so only a lack of memory says nothing about it.
 fn is_of_an_unreadable_body(error: &io::Error) -> bool {
     error.kind() != io::ErrorKind::OutOfMemory
+}
+
+/// An error that the store has logged.
+#[derive(Debug)]
+struct Logged(io::Error);
+
+impl Display for Logged {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Error for Logged {}
+
+fn logged(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), Logged(error))
+}
+
+/// Whether the store has logged this error, so that nobody else has to.
+pub fn is_logged(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|error| error.is::<Logged>())
 }
 
 /// What `result` is. `failures` counts it where it is an error.
