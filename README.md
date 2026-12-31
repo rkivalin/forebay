@@ -41,6 +41,10 @@ It is a prototype and **not ready for use**. It has the sixteen milestones of
   `br` gets it if it is the smaller one, with the `ETag` of the origin made weak
   and, like everyone who gets the object, with `Vary: Accept-Encoding`. There is
   no setting for any of this. §5 and §8 of the design have the rest.
+- It makes no gzip form. A client that accepts only gzip, or that comes before
+  the Brotli form is made, gets an uncompressed response unless the origin
+  compressed it in a way that the client accepts. The front proxy may compress
+  those.
 - Where the `Vary` of a response names headers of the request, other than
   `Accept-Encoding` and `Host`, each value of them has its own copy, which
   answers only the requests with that value. forebay keeps at most 32 of them for
@@ -157,6 +161,8 @@ lifetime = "0s"
 stale_if_error = "1d"
 late_after = "8s"
 ```
+
+The listener is not for the internet: let nothing but the front proxy reach it.
 
 forebay makes the directory if there is none, and writes a file
 `forebay_marker` into it, which marks it as a cache. Its other files are
