@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::{fs::File, path::Path, sync::LazyLock};
 
 use http_body_util::{BodyExt, Full};
 use hyper::{
@@ -19,6 +19,7 @@ use crate::{
 
 type Lines = [(&'static str, &'static str)];
 
+const MISS: &str = "forebay; fwd=uri-miss; fwd-status=200; stored";
 const DATE: &str = "Tue, 01 Dec 2026 09:59:59 GMT";
 const MODIFIED: &str = "Tue, 01 Dec 2026 09:59:58 GMT";
 
@@ -479,6 +480,72 @@ async fn a_part_of_an_object_is_read_from_its_file_however_far_it_is() {
     }
     origin.got_nothing();
     drop(late);
+}
+
+/// Cuts the last bytes off a file.
+fn cut(file: &Path) {
+    let file = File::options().write(true).open(file).unwrap();
+    file.set_len(file.metadata().unwrap().len() - 10).unwrap();
+}
+
+#[tokio::test]
+async fn a_hit_whose_body_cannot_be_read_breaks_and_the_next_request_fetches() {
+    let mut origin = Origin::start().await;
+    let forebay = start_large(&origin).await;
+    let lines = [("cache-control", "max-age=60")];
+    let uri = "/damaged-body?secret";
+    for range in [None, Some(range(10, LARGE_LENGTH - 1))] {
+        let mut client = Client::connect(forebay.address()).await;
+        let stored = exchange(&mut client, &mut origin, get(uri), large(&lines)).await;
+        assert_eq!(stored.headers()["cache-status"], MISS);
+        assert!(client::body(stored).await.unwrap() == *LARGE);
+        forebay.no_fetch_runs().await;
+
+        let mut request = get(uri);
+        if let Some(range) = &range {
+            let range = range.parse().unwrap();
+            request.headers_mut().insert("range", range);
+        }
+        // Forebay cannot send the end before the client takes what comes first.
+        let response = send(&forebay, request).await;
+        assert_eq!(cache_status(&response), "forebay; hit; ttl=60");
+        cut(&object_files(forebay.dir.path())[0]);
+        assert!(client::body(response).await.is_err());
+        forebay.has_no_object().await;
+    }
+    let mut client = Client::connect(forebay.address()).await;
+    let whole = exchange(&mut client, &mut origin, get(uri), fresh("new")).await;
+    assert_eq!(cache_status(&whole), MISS);
+    assert_eq!(status_and_text(whole).await.1, "new");
+
+    let lines = log::lines_with("the object of www.example.com/damaged-body");
+    let expected = "WARN forebay::store: cannot read the object of www.example.com/damaged-body: ";
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert!(
+        lines.iter().all(|line| line.contains(expected)),
+        "{lines:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_far_part_of_a_damaged_file_is_passed_and_the_object_is_removed() {
+    let mut origin = Origin::start().await;
+    let forebay = start_large(&origin).await;
+    store(
+        &forebay,
+        &mut origin,
+        large(&[("cache-control", "max-age=60")]),
+    )
+    .await;
+    cut(&object_files(forebay.dir.path())[0]);
+    let far = range(LAST_NEAR + 1, LARGE_LENGTH - 1);
+    let (response, ()) = tokio::join!(send(&forebay, ranged(&far)), answer_pass(&mut origin, &far));
+    check_pass(
+        response,
+        "forebay; fwd=uri-miss; fwd-status=206; detail=range",
+    )
+    .await;
+    assert!(object_files(forebay.dir.path()).is_empty());
 }
 
 #[tokio::test]

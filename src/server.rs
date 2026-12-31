@@ -344,6 +344,11 @@ impl Server {
         self.handler.running_fetches()
     }
 
+    /// How many objects are in the store.
+    pub fn stored_objects(&self) -> usize {
+        self.store.count_and_size().0
+    }
+
     /// Returns when no object waits for a form that forebay makes, and none gets
     /// one. An object waits for it before the fetch that brings it is over.
     pub async fn forms_are_made(&self) {
@@ -448,7 +453,7 @@ fn serve_connection<A, F, B>(
 
 #[cfg(test)]
 mod tests {
-    use std::{future::ready, io::Write, pin::pin, time::SystemTime};
+    use std::{fs, future::ready, io::Write, pin::pin, time::SystemTime};
 
     use flate2::{Compression, write::GzEncoder};
     use hyper::{HeaderMap, StatusCode, header};
@@ -589,6 +594,50 @@ mod tests {
             assert_eq!(codings(&server, &key).await, all, "{name}");
             server.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn an_object_that_only_the_request_could_not_open_is_served_when_the_origin_fails() {
+        // It keeps its port and refuses every connection.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let upstream = socket.local_addr().unwrap().to_string();
+        let now = SystemTime::now();
+        let later = now + Duration::from_secs(30);
+        let times = Times {
+            while_revalidate: later,
+            if_error: later,
+            ..stale_at(now)
+        };
+        let dir = TempDir::new().unwrap();
+        let server = start_for(&dir, now, &upstream).await;
+        let key = Key::new("www.example.com", "/");
+        put(&server.store, &key, times, Coding::Identity, b"old").await;
+        let shard = fs::read_dir(dir.path().join("objects")).unwrap().next();
+        let file = fs::read_dir(shard.unwrap().unwrap().path()).unwrap().next();
+        let file = file.unwrap().unwrap().path();
+        let aside = dir.path().join("aside");
+        // A directory cannot be read, and is no damaged file.
+        let (from, to) = (file.clone(), aside.clone());
+        server.store.before_opening(move || {
+            fs::rename(&from, to).unwrap();
+            fs::create_dir(from).unwrap();
+        });
+        server.store.before_opening(move || {
+            fs::remove_dir(&file).unwrap();
+            fs::rename(aside, file).unwrap();
+        });
+
+        let mut client = TcpStream::connect(server.address()).await.unwrap();
+        let request = "GET / HTTP/1.1\r\nHost: www.example.com\r\nConnection: close\r\n\r\n";
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        assert!(response.contains("detail=stale-if-error"), "{response}");
+        assert!(response.ends_with("\r\n\r\nold"), "{response}");
+        assert_eq!(server.store.counts().not_read.get(), 1);
+        server.shutdown().await;
     }
 
     #[tokio::test]

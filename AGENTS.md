@@ -61,10 +61,10 @@ from them, it says so, and the design holds.
   have, the one who writes an object, from a response or with some forms of
   another, and removes what its key cannot have next to it, the one who writes
   a form and its addition to an object, those who read a form or a part of it,
-  the removal of one object and of all that a key has, what a start finds and
-  removes, also of variants that do not go together, which of the objects it
-  gives that a function chooses, the eviction, and the count of the objects that
-  it removed and of what the system refused.
+  the removal of one object, of all that a key has and of an object that cannot
+  be read, what a start finds and removes, also of variants that do not go
+  together, which of the objects it gives that a function chooses, the eviction,
+  and the count of the objects that it removed and of what the system refused.
 - `src/index.rs` keeps in memory what is stored: the size of each object,
   its times, its `eviction_order`, when it was last used, when a fetch for
   it last failed and the numbers of its file and of its body, which tell

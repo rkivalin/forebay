@@ -519,7 +519,8 @@ impl Fetcher {
     /// client sent it.
     async fn fetch(&self, place: Place, client: Request<()>, to: &Destination, waiters: Waiters) {
         let late = Instant::now() + to.late_after;
-        let object = self.read(&place.id).await;
+        // The store has logged an error.
+        let object = self.store.read(&place.id).await.unwrap_or_default();
         let conditions = object.as_ref().map(|object| {
             let head = object.head();
             policy::revalidation_conditions(head.status, &head.headers)
@@ -666,16 +667,6 @@ impl Fetcher {
         })
     }
 
-    /// Gives a reader of an object, or `None` when it is not there or cannot be
-    /// read.
-    async fn read(&self, id: &ObjectId) -> Option<Reader> {
-        let read = self.store.read(id).await;
-        read.unwrap_or_else(|error| {
-            log_not_read(&id.key, &error);
-            None
-        })
-    }
-
     /// Removes the object that a fetch was started for, unless that is cut off.
     /// An error is logged.
     async fn remove(&self, place: &Place) {
@@ -713,9 +704,8 @@ impl Fetcher {
     /// Stores an object again, with new times and with the headers of a 304 laid
     /// over its own, unless the fetch is cut off. It keeps the forms that it may
     /// have by these headers. Its head says how long the origin's form is while
-    /// that is still copied. When one of its forms cannot be read, the object is
-    /// removed. When it cannot be stored for another reason, the store stays as
-    /// it was.
+    /// that is still copied. When it cannot be stored, the store stays as it was,
+    /// but for an object that cannot be read, which the store removes itself.
     async fn refresh(
         &self,
         place: Place,
@@ -757,12 +747,9 @@ impl Fetcher {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(error) => {
-                    match error {
-                        CopyError::NotRead(error) => {
-                            log_not_read(&place.id.key, &error);
-                            self.remove(&place).await;
-                        }
-                        CopyError::NotWritten(error) => log_not_stored(&place.id.key, &error),
+                    // The store sees to an object that cannot be read.
+                    if let CopyError::NotWritten(error) = error {
+                        log_not_stored(&place.id.key, &error);
                     }
                     // A request that comes now is not to join.
                     drop(place);
@@ -1688,10 +1675,6 @@ pub fn ask_for(headers: &mut HeaderMap, codings: AskedCodings) {
     headers.insert(header::ACCEPT_ENCODING, codings);
 }
 
-fn log_not_read(key: &Key, error: &io::Error) {
-    tracing::warn!("cannot read the object of {}: {error}", key.without_query());
-}
-
 fn log_not_removed(key: &Key, error: &io::Error) {
     tracing::warn!(
         "cannot remove the object of {}: {error}",
@@ -2281,7 +2264,8 @@ mod tests {
         for (is_readable, is_cut, expected) in [
             (true, false, Some("old")),
             (true, true, Some("new")),
-            (false, false, None),
+            // The one that cannot be read has been replaced.
+            (false, false, Some("new")),
             (false, true, Some("new")),
         ] {
             let stored = refresh(is_readable, is_cut).await;

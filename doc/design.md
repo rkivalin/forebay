@@ -1044,7 +1044,23 @@ file: it asks for the key, learns the names, takes their values from the
 request and asks for the variant. A hit reads the header, the meta and a
 form from the file. Whoever reads the file of an object, a fetch that
 revalidates it too, compares the key, the names and the values in the meta
-with its own: on a difference the object is treated as absent.
+with its own: on a difference the file counts as damaged.
+
+An object whose file is damaged is removed when that is found, unless it has
+got another file since, and the next request fetches it. forebay logs each time
+that an object could not be read. That is found in two places:
+
+- Where the file is opened. Its length is not what its header says, its header
+  or its meta is not one that forebay writes, or the system reports an error of
+  the disk or of the file system (`EIO`, `EUCLEAN`, `EBADMSG`). The object is
+  absent for that request already, also for one that starts no fetch. Any other
+  error is not about the file, such as that of too many open files or of a
+  missing permission: the object stays, and counts as absent for the request.
+  The fetch that this starts opens the file again.
+- Where a part of a body is read, by a client, by a 304 that copies the object
+  or by the job (below). The object is removed behind the reader, whatever the
+  error, unless the system lacked the memory. A client has the head by then and
+  loses its connection, as the response cannot be completed.
 
 At start forebay finds the file `forebay_marker` or writes it, and takes the
 lock on it (§4), before it changes anything else. A directory that it may
@@ -1258,7 +1274,7 @@ are all the metrics:
 | `forebay_store_bytes` | gauge | The sizes of their files together. |
 | `forebay_store_size_bytes` | gauge | The `size` that they may have. |
 | `forebay_store_evicted_objects_total` | counter | The objects that were removed to make room (§8), those past their keep time among them. |
-| `forebay_store_errors_total{kind}` | counter | What the system did not do with a file of the store: `read` for an object that could not be read, and `write` for a file that could not be written or get its name and for an object that could not be removed. A file that is no object any more and could not be removed is only in the log, such as that of a variant that a new object displaced or one that a start was to remove. |
+| `forebay_store_errors_total{kind}` | counter | What the system did not do with a file of the store: `read` for an object that could not be read or whose file is damaged (§8), and `write` for a file that could not be written or get its name and for an object that could not be removed. A file that is no object any more and could not be removed is only in the log, such as that of a variant that a new object displaced or one that a start was to remove. |
 | `forebay_fetches` | gauge | The fetches that run, but for those that a purge cut off. |
 | `forebay_websockets` | gauge | The connections of clients that carry a WebSocket. |
 | `forebay_forms_queued` | gauge | The objects that wait for a form (§8). |

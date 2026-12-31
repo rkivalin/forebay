@@ -394,6 +394,18 @@ impl Forebay {
         .await;
     }
 
+    /// Returns when the store has no object. One that cannot be read is removed
+    /// behind the one who learns of that.
+    async fn has_no_object(&self) {
+        in_time(async {
+            while self.server.stored_objects() > 0 {
+                yield_now().await;
+            }
+        })
+        .await;
+        assert!(object_files(self.dir.path()).is_empty());
+    }
+
     /// The response to a GET for `uri` once no fetch runs.
     async fn get_after_fetch(&self, uri: &str) -> Response<Incoming> {
         self.no_fetch_runs().await;

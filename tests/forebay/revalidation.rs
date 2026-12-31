@@ -392,8 +392,7 @@ async fn an_object_whose_body_cannot_be_read_breaks_the_connections_and_is_remov
     }
     forebay.no_fetch_runs().await;
     assert!(files(&forebay.dir.path().join("tmp")).is_empty());
-
-    assert!(object_files(forebay.dir.path()).is_empty());
+    forebay.has_no_object().await;
 
     // The next request fetches it like one that is absent.
     let mut client = Client::connect(forebay.address()).await;

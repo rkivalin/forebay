@@ -1146,14 +1146,17 @@ async fn an_object_that_is_gone_or_damaged_is_a_miss_and_is_stored_again() {
 async fn an_error_of_the_store_costs_the_client_nothing_and_is_logged() {
     let mut origin = Origin::start().await;
     let forebay = start_for(origin.address()).await;
-    store(&forebay, &mut origin, fresh("some text")).await;
+    let mut client = Client::connect(forebay.address()).await;
+    let request = || get("/not-a-file?secret");
+    let response = exchange(&mut client, &mut origin, request(), fresh("some text")).await;
+    status_and_text(response).await;
+    forebay.no_fetch_runs().await;
     // Neither can be read as a file, and nothing can take its name.
     let file = object_files(forebay.dir.path()).remove(0);
     fs::remove_file(&file).unwrap();
     fs::create_dir(&file).unwrap();
-    let mut client = Client::connect(forebay.address()).await;
     for _ in 0..2 {
-        let response = exchange(&mut client, &mut origin, get("/"), fresh("new")).await;
+        let response = exchange(&mut client, &mut origin, request(), fresh("new")).await;
         let expected = "forebay; fwd=uri-miss; fwd-status=200; stored";
         assert_eq!(cache_status(&response), expected);
         assert_eq!(status_and_text(response).await.1, "new");
@@ -1177,8 +1180,7 @@ async fn an_error_of_the_store_costs_the_client_nothing_and_is_logged() {
 
     let lines = log::lines();
     for expected in [
-        "WARN forebay::handler: cannot read the object of www.example.com/: ",
-        "WARN forebay::fetch: cannot store the object of www.example.com/: ",
+        "WARN forebay::fetch: cannot store the object of www.example.com/not-a-file: ",
         "WARN forebay::fetch: cannot store the object of www.example.com/a: ",
     ] {
         assert!(
@@ -1187,6 +1189,11 @@ async fn an_error_of_the_store_costs_the_client_nothing_and_is_logged() {
         );
     }
     assert!(!lines.iter().any(|line| line.contains("secret")));
+    // One for each request and one for the fetch that it starts.
+    let not_read = log::lines_with("cannot read the object of www.example.com/not-a-file");
+    assert_eq!(not_read.len(), 4, "{not_read:#?}");
+    let expected = "WARN forebay::store: cannot read the object of www.example.com/not-a-file: ";
+    assert!(not_read[0].contains(expected), "{not_read:#?}");
 }
 
 #[tokio::test]

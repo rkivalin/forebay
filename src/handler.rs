@@ -563,12 +563,8 @@ impl Handler {
         if policy::decide_object(&state, now) == ObjectDecision::NeedsFetch {
             return None;
         }
-        let read = self.store.read(id).await;
-        let reader = read.unwrap_or_else(|error| {
-            let key = id.key.without_query();
-            tracing::warn!("cannot read the object of {key}: {error}");
-            None
-        })?;
+        // The store has logged an error.
+        let reader = self.store.read(id).await.unwrap_or_default()?;
         self.store.mark_used(id, now, eviction_order);
         // It may have been replaced since.
         let times = reader.head().times;

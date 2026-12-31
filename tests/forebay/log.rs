@@ -4,7 +4,7 @@ use std::{
     io,
     net::SocketAddr,
     os::unix::fs::PermissionsExt,
-    sync::Once,
+    sync::{Mutex, Once},
     time::{Duration, SystemTime},
 };
 
@@ -34,12 +34,17 @@ thread_local! {
     static LOG: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// What all threads have logged.
+static OF_ALL: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
 /// Keeps what a thread logs for `lines`. A test and its forebay share one
-/// thread, and no other test runs on it.
+/// thread, and no other test runs on it. What the store logs while it works on a
+/// file comes from other threads, and is only in `lines_with`.
 struct Log;
 
 impl io::Write for Log {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        OF_ALL.lock().unwrap().extend(bytes);
         LOG.with_borrow_mut(|log| log.write(bytes))
     }
 
@@ -62,6 +67,14 @@ pub fn lines() -> Vec<String> {
         let log = str::from_utf8(log).unwrap();
         log.lines().map(str::to_owned).collect()
     })
+}
+
+/// The lines with `text` that all tests have logged so far, in any thread.
+pub fn lines_with(text: &str) -> Vec<String> {
+    let log = OF_ALL.lock().unwrap();
+    let lines = str::from_utf8(&log).unwrap().lines();
+    let lines = lines.filter(|line| line.contains(text));
+    lines.map(str::to_owned).collect()
 }
 
 #[tokio::test]

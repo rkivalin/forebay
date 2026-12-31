@@ -10,7 +10,7 @@ use std::{
     ops::{Deref, Range},
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -213,8 +213,9 @@ impl Store {
     /// Closes the store for all of its clones: when this returns, another can
     /// open in the directory. It waits for the writers that have begun to
     /// [`end`](Writer::end), whose objects are in the store then, for the
-    /// removals that make room, and for no other writer and no reader. So does
-    /// the drop of the last clone, which blocks for it.
+    /// removals that make room, for those of objects that could not be read, and
+    /// for no other writer and no reader. So does the drop of the last clone, which
+    /// blocks for it.
     ///
     /// Readers go on to read. A new writer, one that ends and a removal get
     /// an error from then on, and nothing is made or removed in the directory,
@@ -271,6 +272,15 @@ impl Store {
         self.files.index.get(id_of(id))?.eviction_order
     }
 
+    /// Has `work` done once, just before the file of an object that is read is
+    /// opened, in a thread where it may block. What was given before has its turn
+    /// first, at an opening of its own.
+    #[cfg(test)]
+    pub fn before_opening(&self, work: impl FnOnce() + Send + 'static) {
+        let mut works = self.files.before_opening.lock().unwrap();
+        works.push_back(Box::new(work));
+    }
+
     /// Has `work` done just before each form that goes to its object from now on,
     /// in a thread where it may block.
     #[cfg(test)]
@@ -296,7 +306,14 @@ impl Store {
     /// mark it as used.
     ///
     /// An object that has times may be absent here: its file is gone, or it
-    /// is damaged or the one of another key, or of other names or values.
+    /// is damaged or the one of another key, or of other names or values. Such a
+    /// file is removed. So is one that the system cannot read as it is damaged.
+    /// After any other error the object is still there. Why it was not read is
+    /// logged.
+    ///
+    /// When a part of a body cannot be read later, that is logged, too, and the
+    /// object is removed in the background, unless another file has taken its
+    /// place, or the system lacks the memory to read.
     pub async fn read(&self, id: &ObjectId) -> io::Result<Option<Reader>> {
         let wanted = id.clone();
         let id = id_of(id);
@@ -308,13 +325,30 @@ impl Store {
         let files = self.files.clone();
         blocking(move || {
             #[cfg(test)]
-            if let Some(work) = files.before_opening.lock().unwrap().take() {
-                work();
+            files.do_before_opening();
+            let opened = files.open(id).and_then(|object| match object {
+                Some(object) if !object.is(&wanted) => Err(damaged()),
+                object => Ok(object),
+            });
+            let named = NamedFile {
+                files,
+                key: wanted.key,
+                id,
+                version,
+            };
+            match opened {
+                Ok(object) => Ok(object.map(|object| object.reader(named))),
+                Err(error) => {
+                    named.note(&error);
+                    if is_of_a_damaged_file(&error)
+                        && let Ok(_change) = named.files.begin_change()
+                        && named.remove()
+                    {
+                        return Ok(None);
+                    }
+                    Err(error)
+                }
             }
-            let object = noted(files.open(id), &files.counts.not_read)?;
-            Ok(object
-                .filter(|object| object.is(&wanted))
-                .map(|object| object.reader(version, &files.counts)))
         })
         .await
     }
@@ -487,9 +521,9 @@ impl Store {
                 "the key, the variant and the headers are too large to be stored",
             ));
         };
-        let place = place(id.key.as_str().as_bytes(), &id.variant);
+        let id = id.clone();
         let files = self.files.clone();
-        let create = move || UnfinishedFile::create(files, place, head, forms, copied, &meta);
+        let create = move || UnfinishedFile::create(files, id, head, forms, copied, &meta);
         let file = blocking(create).await?;
         Ok(Writer {
             file,
@@ -868,6 +902,8 @@ struct OpenFile {
     offset: Mutex<()>,
     /// Those of the store, for what fails here.
     counts: Arc<StoreCounts>,
+    /// Which file of an object it is, once it has the name of one.
+    named: OnceLock<NamedFile>,
 }
 
 impl OpenFile {
@@ -876,12 +912,21 @@ impl OpenFile {
             file: Some(file),
             offset: Mutex::default(),
             counts: counts.clone(),
+            named: OnceLock::new(),
         })
     }
 
-    /// Fills `part` from this position on.
+    /// Fills `part` from this position on. When that fails, the object that has
+    /// the file is removed in the background.
     fn read_part(&self, part: &mut [u8], position: u64) -> io::Result<()> {
-        noted(self.read_exact_at(part, position), &self.counts.not_read)
+        let read = self.read_exact_at(part, position);
+        if let Err(error) = &read {
+            match self.named.get() {
+                Some(named) => named.is_not_read(error),
+                None => self.counts.not_read.add(1),
+            }
+        }
+        read
     }
 
     /// Writes all of `part` from this position on.
@@ -902,6 +947,54 @@ impl Drop for OpenFile {
     fn drop(&mut self) {
         let file = self.file.take();
         in_background(move || drop(file));
+    }
+}
+
+/// A file that has, or had, the name of an object.
+#[derive(Clone)]
+struct NamedFile {
+    files: Arc<Files>,
+    key: Key,
+    id: u128,
+    /// That of the object with this file. It may be an older one, and then the
+    /// file is taken for one that was replaced.
+    version: Version,
+}
+
+impl NamedFile {
+    /// Counts and logs that it cannot be read.
+    fn note(&self, error: &io::Error) {
+        self.files.counts.not_read.add(1);
+        let key = self.key.without_query();
+        tracing::warn!("cannot read the object of {key}: {error}");
+    }
+
+    /// Notes that a part of a body cannot be read, and has the object removed in
+    /// the background. A [`close`](Store::close) after this waits for that.
+    fn is_not_read(&self, error: &io::Error) {
+        self.note(error);
+        if !is_of_an_unreadable_body(error) {
+            return;
+        }
+        let Ok(change) = self.files.begin_change() else {
+            return;
+        };
+        let named = self.clone();
+        in_background(move || {
+            named.remove();
+            drop(change);
+        });
+    }
+
+    /// Removes the object if it still has this file, within a change, and says
+    /// whether it has it no more. An error is logged.
+    fn remove(&self) -> bool {
+        let removed = self.files.remove_version(self.id, self.version);
+        if let Err(error) = &removed {
+            let key = self.key.without_query();
+            tracing::warn!("cannot remove the object of {key}: {error}");
+        }
+        removed.is_ok()
     }
 }
 
@@ -1142,6 +1235,10 @@ fn copy_range(
     Ok(())
 }
 
+/// What a test has done once.
+#[cfg(test)]
+type Once = Box<dyn FnOnce() + Send>;
+
 /// The files of a store, and the index of those that have their names.
 struct Files {
     objects: PathBuf,
@@ -1149,10 +1246,10 @@ struct Files {
     /// What the sizes of the objects together may not pass.
     size: u64,
     index: Index,
-    /// What a test has done once, just before the file of an object that is read
-    /// is opened.
+    /// What a test has done just before the file of an object that is read is
+    /// opened, one at each opening.
     #[cfg(test)]
-    before_opening: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    before_opening: Mutex<std::collections::VecDeque<Once>>,
     /// What a test has done just before a form goes to its object.
     #[cfg(test)]
     before_addition: Mutex<Option<Box<dyn FnMut() + Send>>>,
@@ -1186,6 +1283,14 @@ struct Eviction {
 struct Change(#[expect(dead_code, reason = "its drop is what counts")] mpsc::Sender<()>);
 
 impl Files {
+    #[cfg(test)]
+    fn do_before_opening(&self) {
+        let work = self.before_opening.lock().unwrap().pop_front();
+        if let Some(work) = work {
+            work();
+        }
+    }
+
     fn path(&self, id: u128) -> PathBuf {
         let name = format!("{id:032x}");
         self.objects.join(&name[..2]).join(name)
@@ -1370,18 +1475,20 @@ impl Files {
         Ok((path, file))
     }
 
-    /// Opens the file of an object. When it is gone, the index forgets it.
+    /// Opens the file of an object, and gives an error when it is damaged. When it
+    /// is gone, this gives `None`, and the index forgets it.
     fn open(&self, id: u128) -> io::Result<Option<ObjectFile>> {
         let path = self.path(id);
         let is_gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
-        match ObjectFile::open(&path) {
+        let open = || ObjectFile::open(&path)?.ok_or_else(damaged).map(Some);
+        match open() {
             Err(error) if is_gone(&error) => {}
             opened => return opened,
         }
         // Another object may have got the name since.
         let _change = self.begin_change()?;
         let _names = self.lock_names();
-        match ObjectFile::open(&path) {
+        match open() {
             Err(error) if is_gone(&error) => {
                 self.index.remove(id);
                 Ok(None)
@@ -1397,6 +1504,15 @@ impl Files {
             return Ok(());
         }
         let _names = self.lock_names();
+        self.take_name(id)
+    }
+
+    /// Removes an object if it is still the one of this version, within a change.
+    fn remove_version(&self, id: u128, version: Version) -> io::Result<()> {
+        let _names = self.lock_names();
+        if self.index.version(id) != Some(version) {
+            return Ok(());
+        }
         self.take_name(id)
     }
 
@@ -1501,6 +1617,7 @@ impl Files {
 /// learn after it that no more will come.
 struct UnfinishedFile {
     files: Arc<Files>,
+    key: Key,
     place: Place,
     tmp_path: PathBuf,
     /// Whether it is still under `tmp/`: it has not got its name in the store,
@@ -1515,7 +1632,7 @@ struct UnfinishedFile {
 impl UnfinishedFile {
     fn create(
         files: Arc<Files>,
-        place: Place,
+        id: ObjectId,
         head: Head,
         forms: Vec<Form>,
         copied: Option<u64>,
@@ -1531,7 +1648,8 @@ impl UnfinishedFile {
         let start = [&encode_header(meta.len(), &forms)[..], meta].concat();
         let unfinished = Self {
             files,
-            place,
+            place: place(id.key.as_str().as_bytes(), &id.variant),
+            key: id.key,
             tmp_path,
             is_in_tmp: true,
             source: Source {
@@ -1567,6 +1685,7 @@ impl UnfinishedFile {
                 last_used: now,
                 eviction_order: Some(eviction_order()),
             });
+        self.note_name();
         for id in displaced {
             let path = files.path(id);
             log_if_left(&path, fs::remove_file(&path));
@@ -1629,6 +1748,20 @@ impl UnfinishedFile {
         fs::rename(&self.tmp_path, self.files.path(self.place.id))?;
         self.is_in_tmp = false;
         Ok(())
+    }
+
+    /// Has the file know whose it is, for one who holds the lock of the names, once
+    /// the index has the object.
+    fn note_name(&self) {
+        let id = self.place.id;
+        if let Some(version) = self.files.index.version(id) {
+            let _ = self.source.file.named.set(NamedFile {
+                files: self.files.clone(),
+                key: self.key.clone(),
+                id,
+                version,
+            });
+        }
     }
 }
 
@@ -1699,14 +1832,17 @@ impl ObjectFile {
         self.key == id.key.as_str().as_bytes() && self.variant == id.variant
     }
 
-    /// `version` is that of the object before this was opened.
-    fn reader(self, version: Version, counts: &Arc<StoreCounts>) -> Reader {
+    /// `named` has the version of the object before this was opened.
+    fn reader(self, named: NamedFile) -> Reader {
         let (_, progress) = watch::channel(Progress {
             written: self.size - self.body_start,
             is_complete: true,
         });
+        let version = named.version;
+        let file = OpenFile::new(self.file, &named.files.counts);
+        let _ = file.named.set(named);
         Source {
-            file: OpenFile::new(self.file, counts),
+            file,
             head: Arc::new(self.head),
             body_start: self.body_start,
             forms: self.forms.into(),
@@ -1967,6 +2103,28 @@ fn about(action: &str, path: &Path, error: io::Error) -> io::Error {
     )
 }
 
+/// The error for a file that is not the one of its object.
+fn damaged() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "its file is damaged")
+}
+
+/// Whether a file that was not opened as an object is at fault for it, and not
+/// the system or whoever set its permissions.
+fn is_of_a_damaged_file(error: &io::Error) -> bool {
+    use io::ErrorKind::{InvalidData, UnexpectedEof};
+    matches!(error.kind(), InvalidData | UnexpectedEof)
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::EIO | libc::EUCLEAN | libc::EBADMSG)
+        )
+}
+
+/// Whether the object is at fault for a part of its body that was not read. Its
+/// file is open, so only a lack of memory says nothing about it.
+fn is_of_an_unreadable_body(error: &io::Error) -> bool {
+    error.kind() != io::ErrorKind::OutOfMemory
+}
+
 /// What `result` is. `failures` counts it where it is an error.
 fn noted<T>(result: io::Result<T>, failures: &Counter) -> io::Result<T> {
     if result.is_err() {
@@ -2021,7 +2179,12 @@ mod tests {
 
     use hyper::header;
     use tempfile::TempDir;
-    use tokio::{runtime, sync::Barrier, task::JoinSet, time::timeout};
+    use tokio::{
+        runtime,
+        sync::Barrier,
+        task::{JoinSet, yield_now},
+        time::timeout,
+    };
 
     use super::*;
 
@@ -2919,6 +3082,205 @@ mod tests {
         assert!(rest(&mut source.reader()).await.1.is_err());
     }
 
+    /// Cuts the last byte off the file of an object.
+    fn cut(store: &Store, key: &ObjectId) {
+        let file = File::options().write(true).open(path(store, key)).unwrap();
+        file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+    }
+
+    /// Waits until an object that could not be read is removed.
+    async fn assert_removed(store: &Store, key: &ObjectId) {
+        let start = Instant::now();
+        while store.state(key).is_some() {
+            let is_in_time = start.elapsed() < Duration::from_secs(10);
+            assert!(is_in_time, "the object of {key:?} stays");
+            yield_now().await;
+        }
+        assert!(!path(store, key).exists());
+    }
+
+    /// Reads what an object has to its end, as one who reads all of its forms.
+    async fn read_all(store: &Store, key: &ObjectId) -> io::Result<()> {
+        let object = store.read(key).await?.unwrap();
+        let mut forms = object.source.reader_of(0..object.source.forms.len());
+        rest(&mut forms).await.1
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_whose_body_cannot_be_read_is_removed_whoever_reads_it() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let id = key("/");
+        let other = key("/other");
+        put(&store, &other, head(), &[b"other"]).await;
+        for who in ["a request", "a part", "a follower", "a 304", "a form"] {
+            let mut writer = store.write(&id, head(), Coding::Identity).await.unwrap();
+            writer.write("text".into()).await.unwrap();
+            let mut follower = writer.source().reader();
+            writer.end(*NOW, || 0).await.unwrap();
+            let mut object = store.read(&id).await.unwrap().unwrap();
+            let body = object.body_number().unwrap();
+            cut(&store, &id);
+            let error = match who {
+                "a request" => object.part().await.unwrap_err(),
+                "a part" => {
+                    let last = Part { first: 3, last: 3 };
+                    object.of_part(last).part().await.unwrap_err()
+                }
+                "a follower" => follower.part().await.unwrap_err(),
+                "a 304" => {
+                    let written = store.write_again(&id, head(), &object, &[Coding::Identity]);
+                    let (mut writer, mut bodies) = written.await.unwrap();
+                    writer.copy(&mut bodies).await.unwrap_err().into()
+                }
+                _ => {
+                    // The file is whole when the object is looked at.
+                    let whole = File::options().write(true).open(path(&store, &id)).unwrap();
+                    let length = whole.metadata().unwrap().len() + 1;
+                    whole.set_len(length).unwrap();
+                    let form = brotli_form(&store, b"brotli").await;
+                    let cut_at = length - 1;
+                    let is_wanted = move |_: &Head| {
+                        whole.set_len(cut_at).unwrap();
+                        true
+                    };
+                    let added = store.add_form(&id, body, form, *NOW, is_wanted).await;
+                    added.unwrap_err()
+                }
+            };
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{who}");
+            assert_removed(&store, &id).await;
+        }
+        assert_eq!(failures(&store), (5, 0));
+        assert_eq!(stored(&store, &other).await.unwrap(), b"other");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_that_got_another_file_stays_when_the_old_one_cannot_be_read() {
+        for event in [Event::Response, Event::NotModified] {
+            let dir = TempDir::new().unwrap();
+            let store = open(&dir);
+            let id = key("/");
+            put(&store, &id, head(), &[b"old"]).await;
+            let mut old = store.read(&id).await.unwrap().unwrap();
+            let file = File::options().write(true).open(path(&store, &id)).unwrap();
+            event.happen(&store).await;
+            file.set_len(0).unwrap();
+            old.part().await.unwrap_err();
+            assert_eq!(failures(&store), (1, 0));
+            // It waits for a removal that has begun.
+            store.close().await;
+            assert!(store.state(&id).is_some(), "{event:?}");
+            read_all(&store, &id).await.unwrap();
+        }
+    }
+
+    // Time is not paused, so that a reader that waits for the names is bounded.
+    #[tokio::test]
+    async fn a_close_waits_for_the_removal_of_what_cannot_be_read_and_none_comes_after_it() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let (a, b) = (key("/a"), key("/b"));
+        for id in [&a, &b] {
+            put(&store, id, head(), &[b"text"]).await;
+        }
+        let mut first = store.read(&a).await.unwrap().unwrap();
+        let mut second = store.read(&b).await.unwrap().unwrap();
+        cut(&store, &a);
+        cut(&store, &b);
+        let names = store.files.names.lock().await;
+        // It does not wait for the names.
+        bounded(first.part()).await.unwrap_err();
+        let mut closing = pin!(store.close());
+        tokio::select! {
+            biased;
+            () = &mut closing => panic!("the removal is not over"),
+            () = yield_now() => {}
+        }
+        drop(names);
+        closing.await;
+        assert_eq!(store.state(&a), None);
+        assert!(!path(&store, &a).exists());
+
+        second.part().await.unwrap_err();
+        assert!(store.read(&b).await.is_err());
+        assert!(path(&store, &b).exists(), "it may be one of the next store");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_whose_file_is_damaged_is_removed_when_it_is_opened() {
+        type Damage = fn(&Path);
+        let damages: [(&str, Damage); 3] = [
+            ("empty", |file| fs::write(file, "").unwrap()),
+            ("cut short", |file| {
+                let bytes = fs::read(file).unwrap();
+                fs::write(file, &bytes[..bytes.len() - 1]).unwrap();
+            }),
+            ("without a magic number", |file| {
+                let mut bytes = fs::read(file).unwrap();
+                bytes[0] ^= 1;
+                fs::write(file, bytes).unwrap();
+            }),
+        ];
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let id = key("/");
+        for (count, (name, damage)) in (1..).zip(damages) {
+            put(&store, &id, head(), &[b"text"]).await;
+            damage(&path(&store, &id));
+            assert!(store.read(&id).await.unwrap().is_none(), "{name}");
+            assert_eq!(store.state(&id), None, "{name}");
+            assert!(!path(&store, &id).exists(), "{name}");
+            assert!(store.read(&id).await.unwrap().is_none(), "{name}");
+            assert_eq!(failures(&store), (count, 0), "{name}");
+        }
+
+        // One that has taken its place just before the file is opened.
+        put(&store, &id, head(), &[b"text"]).await;
+        let happen = happening(&store);
+        let file = path(&store, &id);
+        store.before_opening(move || {
+            happen(Event::Response);
+            fs::write(file, "").unwrap();
+        });
+        assert!(store.read(&id).await.unwrap().is_none());
+        assert!(
+            store.state(&id).is_some(),
+            "it is not the one that was read"
+        );
+        assert!(store.read(&id).await.unwrap().is_none());
+        assert_eq!(store.state(&id), None);
+    }
+
+    #[test]
+    fn only_an_error_that_is_about_the_file_says_that_it_is_damaged() {
+        for (code, is_damaged) in [
+            (libc::EIO, true),
+            (libc::EUCLEAN, true),
+            (libc::EBADMSG, true),
+            (libc::EMFILE, false),
+            (libc::ENFILE, false),
+            (libc::ENOMEM, false),
+            (libc::EACCES, false),
+            (libc::EISDIR, false),
+        ] {
+            let error = io::Error::from_raw_os_error(code);
+            assert_eq!(is_of_a_damaged_file(&error), is_damaged, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_body_that_is_not_read_is_unreadable_unless_there_is_no_memory() {
+        for (error, is_unreadable) in [
+            (io::ErrorKind::UnexpectedEof.into(), true),
+            (io::Error::from_raw_os_error(libc::EIO), true),
+            (io::Error::from_raw_os_error(libc::ESTALE), true),
+            (io::Error::from_raw_os_error(libc::ENOMEM), false),
+        ] {
+            assert_eq!(is_of_an_unreadable_body(&error), is_unreadable, "{error}");
+        }
+    }
+
     /// How often an object was not read, and how often a file was not written.
     fn failures(store: &Store) -> (u64, u64) {
         let counts = store.counts();
@@ -2964,8 +3326,10 @@ mod tests {
         assert_eq!(failures(&store), (1, 2), "a copy of a file that is cut");
         object.source().reader().part().await.unwrap_err();
         assert_eq!(failures(&store), (2, 2), "a file that is cut");
+        assert_removed(&store, &id).await;
 
         // A directory in the place of the file can be neither read nor removed.
+        put(&store, &id, head(), &[b"some text"]).await;
         fs::remove_file(path(&store, &id)).unwrap();
         fs::create_dir(path(&store, &id)).unwrap();
         assert!(store.read(&id).await.is_err());
@@ -3492,10 +3856,9 @@ mod tests {
         let store = open(&dir);
         put(&store, &key("/"), head(), &[b"old"]).await;
         let happen = happening(&store);
-        let replace = move || happen(Event::Response);
-        *store.files.before_opening.lock().unwrap() = Some(Box::new(replace));
+        store.before_opening(move || happen(Event::Response));
         let object = store.read(&key("/")).await.unwrap().unwrap();
-        assert!(store.files.before_opening.lock().unwrap().is_none());
+        assert!(store.files.before_opening.lock().unwrap().is_empty());
         // As if it was made from what the reader gives.
         let form = brotli_form(&store, b"brotli").await;
         let number = object.body_number().unwrap();
@@ -4538,11 +4901,10 @@ mod tests {
         put(&store, &key("/a"), head(), &[b"a"]).await;
         put(&store, &key("/b"), head(), &[b"b"]).await;
         fs::copy(path(&store, &key("/a")), path(&store, &key("/b"))).unwrap();
-        let b = id_of(&key("/b"));
-        let before = store.files.index.get(b);
         let read = store.read(&key("/b")).await.unwrap();
         assert!(read.is_none());
-        assert_eq!(store.files.index.get(b), before, "it is not marked as used");
+        assert_eq!(store.state(&key("/b")), None);
+        assert!(!path(&store, &key("/b")).exists());
         assert_eq!(stored(&store, &key("/a")).await.unwrap(), b"a");
         put(&store, &key("/b"), head(), &[b"b"]).await;
         assert_eq!(stored(&store, &key("/b")).await.unwrap(), b"b");
@@ -6323,7 +6685,8 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, bytes).unwrap();
             // Whatever name it has.
-            assert!(store.files.open(id).unwrap().is_none(), "{name}");
+            let opened = store.files.open(id).map(|_| ()).unwrap_err();
+            assert_eq!(opened.kind(), io::ErrorKind::InvalidData, "{name}");
             paths.push((name, path));
         }
         // Whole files, in the place of another.

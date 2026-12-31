@@ -810,12 +810,19 @@ async fn a_file_that_cannot_be_written_or_read_is_an_error_of_the_store() {
     store(&forebay, &mut origin, fresh("stored")).await;
     let read = r#"store_errors_total{kind="read"}"#;
     let write = r#"store_errors_total{kind="write"}"#;
+    let mut client = Client::connect(forebay.address()).await;
+    // The first who reads a damaged file removes it.
+    fs::write(&object_files(forebay.dir.path())[0], "").unwrap();
+    let sent = exchange(&mut client, &mut origin, get("/"), fresh("stored")).await;
+    assert_eq!(status_and_text(sent).await.1, "stored");
+    forebay.no_fetch_runs().await;
+    check(&forebay, &[(read, 1.0), (write, 0.0)]).await;
+
     let tmp = forebay.dir.path().join("tmp");
     fs::remove_dir(&tmp).unwrap();
-    let mut client = Client::connect(forebay.address()).await;
     let sent = exchange(&mut client, &mut origin, get("/other"), fresh("other")).await;
     assert_eq!(status_and_text(sent).await.1, "other");
-    check(&forebay, &[(read, 0.0), (write, 1.0)]).await;
+    check(&forebay, &[(read, 1.0), (write, 1.0)]).await;
 
     fs::create_dir(tmp).unwrap();
     // A directory in the place of a file can be neither read nor replaced.
@@ -826,7 +833,7 @@ async fn a_file_that_cannot_be_written_or_read_is_an_error_of_the_store() {
     assert_eq!(status_and_text(sent).await.1, "new");
     forebay.no_fetch_runs().await;
     // The request looks for the object, and so does the fetch that it starts.
-    check(&forebay, &[(read, 2.0), (write, 2.0)]).await;
+    check(&forebay, &[(read, 3.0), (write, 2.0)]).await;
 }
 
 #[tokio::test]
