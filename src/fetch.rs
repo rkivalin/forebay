@@ -2529,6 +2529,12 @@ mod tests {
                 ("nothing", Some(("old", new_times)), Some("old")),
                 ("a new one", Some(("new", fresh(now))), Some("new")),
                 ("a new one that is stale", Some(("new", over_at(now))), None),
+                // It is served stale until a fetch for it may start again.
+                (
+                    "a new one whose fetch has failed",
+                    Some(("new", served_on_failure(now))),
+                    Some("new"),
+                ),
                 ("its removal", None, None),
                 ("a purge", Some(("old", over_at(now))), None),
             ] {
@@ -2545,6 +2551,10 @@ mod tests {
                 match change {
                     "a new one" => put(&store, &id, fresh(now), "new").await,
                     "a new one that is stale" => put(&store, &id, over_at(now), "new").await,
+                    "a new one whose fetch has failed" => {
+                        put(&store, &id, served_on_failure(now), "new").await;
+                        store.mark_failed(&id, now, None);
+                    }
                     "its removal" => store.remove(&id).await.unwrap(),
                     "a purge" => link.cut(),
                     _ => {}
@@ -2573,6 +2583,43 @@ mod tests {
                 assert_eq!(got, given.map(Bytes::from), "{name}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_purge_waits_for_the_attribute_of_a_304_and_not_for_its_copy() {
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let store = open(&dir, now);
+        store.refuse_attributes(Some(libc::EOPNOTSUPP));
+        let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
+        let id = id("/");
+        put(&store, &id, over_at(now), "body").await;
+        let object = store.read(&id).await.unwrap().unwrap();
+        let link = Arc::new(Link::default());
+        let place = running_with(&fetcher, &id, link.clone(), 0);
+        // It is refused first, and then the copy is about to get its name.
+        let (say, said) = mpsc::channel();
+        store.before_change(move || say.send(link.changing.try_lock().is_err()).unwrap());
+        let headers = HeaderMap::new();
+        not_modified(&fetcher, place, object, over_at(now), &headers).await;
+        assert_eq!(said.try_iter().collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[tokio::test]
+    async fn who_waits_for_a_late_fetch_gets_what_it_tells_while_the_store_is_read() {
+        let now = SystemTime::now();
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir, now);
+        let id = id("/");
+        put(&store, &id, served_on_failure(now), "body").await;
+        let served = Some(store.state(&id).unwrap().times);
+        let (tell, told) = watch::channel(Some(Outcome::Late { served }));
+        store.before_opening(move || {
+            tell.send_replace(Some(Outcome::Nothing));
+        });
+        let waiting = waiting(&store, now, &id, told, Arc::default());
+        let fetched = waiting.fetched(&HeaderMap::new()).await;
+        assert!(matches!(fetched, Ok(Fetched::Nothing)));
     }
 
     #[tokio::test]
@@ -2763,14 +2810,17 @@ mod tests {
     async fn a_304_queues_the_object_where_it_needs_a_form() {
         // Whether the object has the Brotli form when the fetch opens it, and
         // whether it gets it while the fetch waits for the 304.
-        for (is_there, comes, header, is_queued) in [
+        let cases = [
             (false, false, ("etag", "\"b\""), true),
             (false, true, ("etag", "\"b\""), false),
             (true, false, ("etag", "\"b\""), false),
             (false, false, ("cache-control", "no-transform"), false),
             (true, false, ("cache-control", "no-transform"), false),
             (false, true, ("cache-control", "no-transform"), false),
-        ] {
+        ];
+        // And whether it is copied where it loses no form, too.
+        let cases = cases.map(|case| [(case, false), (case, true)]);
+        for ((is_there, comes, header, is_queued), is_copied) in cases.concat() {
             let dir = TempDir::new().unwrap();
             let now = SystemTime::now();
             let store = open(&dir, now);
@@ -2790,10 +2840,11 @@ mod tests {
             if comes {
                 add_brotli(&store, &id, now).await;
             }
+            store.refuse_attributes(is_copied.then_some(libc::EOPNOTSUPP));
             let place = running_with(&fetcher, &id, Arc::default(), 0);
             let headers = header_map(&[header]);
             not_modified(&fetcher, place, object, over_at(now), &headers).await;
-            let name = format!("{header:?}, there: {is_there}, comes: {comes}");
+            let name = format!("{header:?}, there: {is_there}, comes: {comes}, {is_copied}");
             let object = store.read(&id).await.unwrap().unwrap();
             let is_compressed = header.0 == "etag";
             assert_eq!(

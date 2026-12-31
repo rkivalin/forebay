@@ -12,7 +12,7 @@ use hyper::{
 use crate::{
     Body, Forebay, cache_status,
     client::{Client, status_and_text},
-    exchange, files, get, head, headers, object_files,
+    exchange, files, get, head, headers, log, object_files,
     origin::Origin,
     route_to, send_all, start_for, store, whole,
 };
@@ -461,10 +461,15 @@ async fn a_304_costs_the_object_nothing_when_the_copy_that_it_needs_fails() {
     let before = object(dir);
     fs::rename(dir.join("tmp"), dir.join("gone")).unwrap();
     let long = [("x-new", "a".repeat(70_000))];
-    for _ in 0..2 {
+    for failed in 1..=2 {
         // It is as stale as it was, and serves who waits all the same.
         refresh(&forebay, &mut origin, &long).await;
         assert!(object(dir) == before);
+        let logged = log::lines();
+        let says_so = |line: &&String| {
+            line.contains("WARN") && line.contains("cannot store the object of www.example.com/: ")
+        };
+        assert_eq!(logged.iter().filter(says_so).count(), failed, "{logged:?}");
     }
     fs::rename(dir.join("gone"), dir.join("tmp")).unwrap();
     refresh(&forebay, &mut origin, &long).await;
