@@ -88,6 +88,7 @@ forms     the forms that the origin did not send: the queue and the job (§8)
 websocket the bytes between a client and an upstream that speak WebSocket (§7)
 handler   one request, from the route to the response
 metrics   the numbers that forebay keeps of its work, and their text (§10)
+trouble   what goes wrong with a request or a fetch, as the log has it (§10)
 ```
 
 Two rules shape the rest.
@@ -1262,9 +1263,48 @@ forebay logs one line for each request on standard error: the method,
 the host and the path, the status, what the cache did, the coding of the
 form that was sent where it has one, the bytes and the time it took, and
 the address that gave the response where the request waited for the
-upstream. A request that asked for a WebSocket has its line when the 101 is
-sent, and the end of the connection has none. forebay logs a line when an
-address goes down and one when it is back.
+upstream. The status is `none` where the client was gone before the response
+had a head, so every other status was sent. A request that asked for a
+WebSocket has its line when the 101 is sent, and the end of the connection has
+none.
+
+Where something went wrong, the line has an `error`, which is one of these
+words and never text of an origin or a client:
+
+| `error` | What |
+| --- | --- |
+| `not-opened` | No connection to an address opened, or no address is up (§7). |
+| `not-opened-in-time` | None opened in the 5 seconds. |
+| `broken` | The connection broke before the head of a response had come. |
+| `head-timeout` | The head did not come in its time, or the fetch is late. |
+| `bad-response` | What came is no response that forebay can use: the head cannot be read, or it has a transfer coding or a switch of the protocol that forebay did not ask for. |
+| `body-broken` | The body of the response broke off or cannot be read. |
+| `body-timeout` | The body of the response stood still for too long. |
+| `store` | A file of the store could not be read or written, and the body was cut. |
+| `client-left` | The client was gone before its response was over. |
+| `client-timeout` | The client stood still while it sent its body. |
+| `client-bad-body` | The client sent a body that cannot be read. |
+
+A stale object that a request gets as its fetch failed or is late has the word
+for that. It has none where the origin answered with a 500, 502, 503 or 504: no
+word says that, and the line has the address. Where the response is cut or the client leaves
+after that, the line says this instead. forebay knows that a client left from
+what it could not give to its HTTP library. The end of a response, which may
+still be on its way then, counts as sent.
+
+A fetch that fails has a warning where no line of a request says why, as when
+it ran in the background or its clients have gone: the host and the path,
+without the query, the address that was asked last, if one was, and the same
+word, or the status where the origin answered with one of these four. The line
+of a request that got a stale object for such a status does not name it, and so
+the fetch has its warning. A fetch has one at most, which is written when the
+last request that waited for the fetch is over. While an origin is down, the 10
+seconds without a new fetch (§7) bound the warnings to one for each object in
+that time, where its if-error time has not passed. An object that may be served
+only while it is revalidated has a fetch, and so a warning, for each request
+that comes when none runs.
+
+forebay logs a line when an address goes down and one when it is back.
 It does so too when an address fails a probe, with the `Host` and the path
 of the probe, without its query, and with the status that came or the reason
 why none did, and when the address is back by a good one. After an address

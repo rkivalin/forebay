@@ -7,7 +7,7 @@ use std::{
     io, iter,
     pin::{Pin, pin},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicI32, Ordering},
     },
     task::{Context, Poll, ready},
@@ -39,6 +39,7 @@ use crate::{
         Times, Variant,
     },
     store::{CopyError, Head, Reader, Source, Store, Writer},
+    trouble::Trouble,
     unstored::{Recalled, Unstored},
     upstream::{Connector, Listed, Upstream},
 };
@@ -147,6 +148,23 @@ impl NoResponse {
     }
 }
 
+impl From<NoResponse> for Trouble {
+    fn from(why: NoResponse) -> Self {
+        match why {
+            NoResponse::NotOpened => Self::NotOpened,
+            NoResponse::NotOpenedInTime => Self::NotOpenedInTime,
+            NoResponse::Broken => Self::Broken,
+            NoResponse::UnreadableHead
+            | NoResponse::SwitchedProtocol
+            | NoResponse::UnknownCoding => Self::BadResponse,
+            NoResponse::NotInTime => Self::HeadTimeout,
+            NoResponse::ClientLeft => Self::ClientLeft,
+            NoResponse::UnreadableBody => Self::ClientBadBody,
+            NoResponse::ClientStoodStill => Self::ClientTimeout,
+        }
+    }
+}
+
 /// What an upstream gave.
 pub struct Answer {
     /// It is without the headers of the connection, but for the two that a 101
@@ -225,6 +243,8 @@ pub enum Fetched {
         /// What the upstream gave, or `None` when it gave no response, or none
         /// yet.
         failure: Option<Failure>,
+        /// Why there is no response, or none yet. `None` when there is one.
+        trouble: Option<Trouble>,
     },
     /// The response, for the request that started the fetch.
     NotStored(NotStored),
@@ -554,7 +574,8 @@ impl Fetcher {
         };
         let answer = match sent {
             Ok(answer) => answer,
-            Err(why) => {
+            Err((why, asked)) => {
+                place.has_failed(FailedBy::Trouble(why.into()), asked);
                 let why_stale = WhyStale::NoResponse(why);
                 let stale = self.fail(&place, object, why_stale).await;
                 drop(place);
@@ -606,6 +627,7 @@ impl Fetcher {
                 status: response.status(),
                 from: from.clone(),
             };
+            place.has_failed(FailedBy::Status(failure.status), Some(from.clone()));
             let stale = self.fail(&place, object, WhyStale::Status(failure)).await;
             drop(place);
             let response = NotStored {
@@ -819,7 +841,9 @@ impl Fetcher {
                 }
                 // Trailers are not stored.
                 Ok(Err(_)) => Ok(()),
-                Err(_) => {
+                Err(trouble) => {
+                    // Before those who read the file learn that it has no end.
+                    place.has_failed(FailedBy::Trouble(trouble), Some(from));
                     let why = WhyStale::NoResponse(NoResponse::Broken);
                     self.fail(&place, None, why).await;
                     // A request that comes now is not to join.
@@ -859,23 +883,24 @@ impl Fetcher {
     /// Sends a request that may reach the upstream twice to the address where it
     /// begins, and to the next one that is up as long as a connection does not
     /// open or a response says that the server is unavailable. Gives the last
-    /// response that came, or why the last address gave none when no address
-    /// gave one. When none is up, that is the reason of a connection that did
-    /// not open. `revalidated` is the object that the conditions of a fetch are
-    /// about, if it has any.
+    /// response that came, or why the last address gave none, with that address,
+    /// when no address gave one. When none is up, that is the reason of a
+    /// connection that did not open, without an address. `revalidated` is the
+    /// object that the conditions of a fetch are about, if it has any.
     async fn send_repeatable(
         &self,
         request: Request<()>,
         to: &Destination,
         revalidated: Option<Revalidated<'_>>,
-    ) -> Result<Answer, NoResponse> {
-        let mut given = Err(NoResponse::NotOpened);
+    ) -> Result<Answer, (NoResponse, Option<Authority>)> {
+        let mut given = Err((NoResponse::NotOpened, None));
         for listed in to.upstream.for_request() {
             let answer = self.send_to_one(&request, to, listed, revalidated).await;
             let goes_on = match &answer {
                 Ok(answer) => policy::is_unavailable(answer.response.status()),
                 Err(why) => why.is_before_the_request(),
             };
+            let answer = answer.map_err(|why| (why, Some(listed.address.authority().clone())));
             if answer.is_ok() || given.is_err() {
                 given = answer;
             }
@@ -923,7 +948,8 @@ impl Fetcher {
         to: &Destination,
     ) -> Result<Answer, NoResponse> {
         if policy::is_repeatable(request.method(), request.headers()) {
-            return self.send_repeatable(request.map(|_| ()), to, None).await;
+            let answer = self.send_repeatable(request.map(|_| ()), to, None).await;
+            return answer.map_err(|(why, _)| why);
         }
         let (head, body) = request.into_parts();
         let request = Request::from_parts(head, ());
@@ -1248,6 +1274,13 @@ impl Place {
     fn is_of(&self, fetch: &Fetch) -> bool {
         Arc::ptr_eq(&fetch.link, &self.link)
     }
+
+    /// Notes how the fetch has failed, for the log. `asked` is the address that
+    /// was asked last, if one was.
+    fn has_failed(&self, by: FailedBy, asked: Option<Authority>) {
+        let key = self.id.key.clone();
+        let _ = self.link.failed.set(FailedFetch { key, by, asked });
+    }
 }
 
 impl Drop for Place {
@@ -1277,7 +1310,54 @@ impl Drop for PurgePlace {
     }
 }
 
-/// What ties a fetch to its key until a purge cuts it.
+/// How a fetch failed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailedBy {
+    /// No response came, or not the whole body of one.
+    Trouble(Trouble),
+    /// The upstream gave a response with a status that says so.
+    Status(StatusCode),
+}
+
+/// What the log says of a fetch that failed.
+struct FailedFetch {
+    key: Key,
+    by: FailedBy,
+    asked: Option<Authority>,
+}
+
+/// The fetch that a request has waited for, as the line of the request in the log
+/// is to go with what the log says of the fetch.
+#[derive(Clone)]
+pub struct Followed(Arc<Link>);
+
+impl Followed {
+    /// Why the fetch gave no response or no whole body. `None` as long as it has
+    /// not failed so.
+    pub fn trouble(&self) -> Option<Trouble> {
+        match self.0.failed.get()?.by {
+            FailedBy::Trouble(trouble) => Some(trouble),
+            FailedBy::Status(_) => None,
+        }
+    }
+
+    /// Notes that the line of a request says this. A fetch that fails so, before
+    /// this or after it, has no warning of its own then.
+    pub fn is_told(&self, trouble: Option<Trouble>, status: Option<StatusCode>) {
+        let trouble = trouble.map(FailedBy::Trouble);
+        let told = trouble.into_iter().chain(status.map(FailedBy::Status));
+        let mut known = self.0.told.lock().unwrap_or_else(PoisonError::into_inner);
+        for by in told {
+            if !known.contains(&by) {
+                known.push(by);
+            }
+        }
+    }
+}
+
+/// What ties a fetch to its key until a purge cuts it. The fetch has it, and so
+/// does everyone who waits for it or [follows](Followed) it. Once all of them are
+/// gone, a failure that no request has told is logged.
 #[derive(Default)]
 struct Link {
     /// Changes only under the lock of what runs, when the purge takes the place
@@ -1290,6 +1370,34 @@ struct Link {
     /// sets it before it marks the object that is there, so one that joins too
     /// late for that marks the new object.
     eviction_order: AtomicI32,
+    failed: OnceLock<FailedFetch>,
+    /// What the lines of requests have said, each once.
+    told: Mutex<Vec<FailedBy>>,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        let Some(FailedFetch { key, by, asked }) = self.failed.take() else {
+            return;
+        };
+        let told = self.told.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if told.contains(&by) {
+            return;
+        }
+        let (host, path) = Key::host_and_path(key.as_str()).unwrap_or_default();
+        let (trouble, status) = match by {
+            FailedBy::Trouble(trouble) => (Some(trouble.word()), None),
+            FailedBy::Status(status) => (None, Some(status.as_u16())),
+        };
+        tracing::warn!(
+            host,
+            path,
+            status,
+            upstream = asked.as_ref().map(Authority::as_str),
+            error = trouble,
+            "a fetch failed"
+        );
+    }
 }
 
 impl Link {
@@ -1421,6 +1529,11 @@ impl Waiting {
         self.own.is_none()
     }
 
+    /// What says how the fetch fails.
+    pub fn followed(&self) -> Followed {
+        Followed(self.link.clone())
+    }
+
     /// Waits for what the fetch gives to the request that waits, which has these
     /// headers, as the client sent them. An object that was purged since is not
     /// given: what the upstream sent for it is, and else nothing.
@@ -1476,13 +1589,18 @@ impl Waiting {
                 }
                 Outcome::Stale { object, why } => match (answering(object), why) {
                     (Some(_), _) if is_purged => Fetched::Nothing,
-                    (Some(object), why) => Fetched::Stale {
-                        object,
-                        failure: match why {
-                            WhyStale::Status(failure) => Some(failure),
-                            WhyStale::Late | WhyStale::NoResponse(_) => None,
-                        },
-                    },
+                    (Some(object), why) => {
+                        let (failure, trouble) = match why {
+                            WhyStale::Status(failure) => (Some(failure), None),
+                            WhyStale::Late => (None, Some(Trouble::HeadTimeout)),
+                            WhyStale::NoResponse(why) => (None, Some(why.into())),
+                        };
+                        Fetched::Stale {
+                            object,
+                            failure,
+                            trouble,
+                        }
+                    }
                     (None, WhyStale::Late) => {
                         let changed = self.outcome.changed().await;
                         changed.map_err(|_| NoResponse::Broken)?;
@@ -1617,7 +1735,7 @@ pub struct UpstreamBody {
 
 impl HttpBody for UpstreamBody {
     type Data = Bytes;
-    type Error = Box<dyn Error + Send + Sync>;
+    type Error = Trouble;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -1625,14 +1743,14 @@ impl HttpBody for UpstreamBody {
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         if let Poll::Ready(frame) = Pin::new(&mut self.incoming).poll_frame(cx) {
             self.timeout = None;
-            return Poll::Ready(frame.map(|frame| frame.map_err(Into::into)));
+            return Poll::Ready(frame.map(|frame| frame.map_err(|_| Trouble::BodyBroken)));
         }
         let longest_pause = self.longest_pause;
         let timeout = self
             .timeout
             .get_or_insert_with(|| Box::pin(sleep(longest_pause)));
         ready!(timeout.as_mut().poll(cx));
-        Poll::Ready(Some(Err("the body of the response stands still".into())))
+        Poll::Ready(Some(Err(Trouble::BodyTimeout)))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -2557,7 +2675,7 @@ mod tests {
             let request = Request::get("/").body(()).unwrap();
             let body = match fetcher.send_repeatable(request, &to, None).await {
                 Ok(answer) => Ok(answer.response.collect().await.unwrap().to_bytes()),
-                Err(why) => Err(why),
+                Err((why, _)) => Err(why),
             };
             assert_eq!(body, expected.map(Bytes::from), "request {at}");
             let elapsed = start.elapsed();

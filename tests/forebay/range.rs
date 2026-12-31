@@ -512,6 +512,9 @@ async fn a_hit_whose_body_cannot_be_read_breaks_and_the_next_request_fetches() {
         cut(&object_files(forebay.dir.path())[0]);
         assert!(client::body(response).await.is_err());
         forebay.has_no_object().await;
+        let logged = log::lines().pop().unwrap();
+        assert!(logged.contains(r#" cache="hit" "#), "{logged}");
+        assert!(logged.ends_with(r#" error="store""#), "{logged}");
     }
     let mut client = Client::connect(forebay.address()).await;
     let whole = exchange(&mut client, &mut origin, get(uri), fresh("new")).await;

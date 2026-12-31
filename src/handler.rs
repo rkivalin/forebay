@@ -1,7 +1,6 @@
 //! One request, from the route to the response.
 
 use std::{
-    error::Error,
     fmt::{self, Display, Formatter},
     io,
     net::Ipv6Addr,
@@ -20,13 +19,14 @@ use hyper::{
     upgrade,
 };
 use tokio::time::Instant;
+use tracing::Value;
 
 use crate::{
     Clock, VERSION,
     config::{Route, UpstreamHost},
     fetch::{
-        Answer, Answering, Destination, Fetched, Fetcher, Joined, LONGEST, NoResponse, NotStored,
-        Timeouts, UpstreamBody, add_date, ask_for, has_unknown_coding,
+        Answer, Answering, Destination, Fetched, Fetcher, Followed, Joined, LONGEST, NoResponse,
+        NotStored, Timeouts, UpstreamBody, add_date, ask_for, has_unknown_coding,
     },
     forms::Queue,
     metrics::{CacheResult, RouteCounts, Routes, Text},
@@ -39,6 +39,7 @@ use crate::{
     route,
     store::{Reader, Store},
     token::Token,
+    trouble::Trouble,
     unstored::Recalled,
     upstream::{RouteAddresses, Upstreams},
     websocket::WebSockets,
@@ -280,14 +281,17 @@ impl Handler {
             coding: None,
             bytes: 0,
             upstream: None,
-            is_client_gone: false,
+            trouble: None,
+            followed: None,
+            length: None,
+            has_ended: false,
             counts: self.unrouted.clone(),
         };
         let response = self
             .answer(request, &mut log)
             .await
             .unwrap_or_else(|own| own_response(own, (self.clock)()));
-        log.has_head(response.status());
+        log.has_head(&response);
         response.map(|content| Body { content, log })
     }
 
@@ -368,7 +372,7 @@ impl Handler {
         let object_by = |names: &Names| ObjectId::of_request(key.clone(), names, request.headers());
         // How often a fetch has told the request to look the key up again.
         let mut again = 0;
-        let (fwd, has_joined, fetched) = loop {
+        let (fwd, has_joined, followed, fetched) = loop {
             // Before the store is asked: the object of a fetch that ends in
             // between is found there.
             let is_beyond_reach = is_far && {
@@ -466,15 +470,18 @@ impl Handler {
                     continue;
                 }
             };
-            let has_joined = waiting.has_joined();
+            let (has_joined, followed) = (waiting.has_joined(), waiting.followed());
             match waiting.fetched(request.headers()).await {
                 Ok(Fetched::OfOtherValues) if again < MAX_AGAIN => again += 1,
-                fetched => break (fwd, has_joined, fetched),
+                fetched => break (fwd, has_joined, followed, fetched),
             }
         };
 
         let now = (self.clock)();
-        let (object, member) = match fetched.map_err(no_response)? {
+        // A request that is passed in the end does not go by what the fetch gave.
+        log.followed = Some(followed);
+        let fetched = fetched.map_err(|why| log.has_no_response(why))?;
+        let (object, member) = match fetched {
             Fetched::Stored {
                 object,
                 detail,
@@ -498,8 +505,13 @@ impl Handler {
                 let status = StatusCode::NOT_MODIFIED;
                 (object, Member::stored(fwd, status, has_joined))
             }
-            Fetched::Stale { object, failure } => {
+            Fetched::Stale {
+                object,
+                failure,
+                trouble,
+            } => {
                 log.cache = Some(CacheResult::Stale);
+                log.trouble = trouble;
                 let fwd_status = failure.as_ref().map(|failure| failure.status);
                 log.upstream = failure.map(|failure| failure.from);
                 let member = Member {
@@ -644,12 +656,12 @@ impl Handler {
         to: &Destination,
         log: &mut LogLine,
     ) -> Result<Answer, OwnResponse> {
+        log.followed = None;
         if has_unknown_coding(request.headers()) {
             return Err(UNKNOWN_CODING);
         }
         let answer = self.fetcher.send(request, to).await;
-        log.is_client_gone = matches!(answer, Err(NoResponse::ClientLeft));
-        let answer = answer.map_err(no_response)?;
+        let answer = answer.map_err(|why| log.has_no_response(why))?;
         log.upstream = Some(answer.from.clone());
         Ok(answer)
     }
@@ -731,7 +743,7 @@ impl UpstreamPart {
 
 impl HttpBody for UpstreamPart {
     type Data = Bytes;
-    type Error = Box<dyn Error + Send + Sync>;
+    type Error = Trouble;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -771,7 +783,7 @@ impl HttpBody for UpstreamPart {
 
 impl HttpBody for Content {
     type Data = Bytes;
-    type Error = Box<dyn Error + Send + Sync>;
+    type Error = Trouble;
 
     fn poll_frame(
         self: Pin<&mut Self>,
@@ -780,8 +792,10 @@ impl HttpBody for Content {
         match self.get_mut() {
             Self::Upstream(body) => Pin::new(body).poll_frame(cx),
             Self::UpstreamPart(body) => Pin::new(body).poll_frame(cx),
-            Self::Object(body) => Pin::new(body).poll_frame(cx).map_err(Into::into),
-            Self::Own(body) => Pin::new(body).poll_frame(cx).map_err(Into::into),
+            Self::Object(body) => Pin::new(body).poll_frame(cx).map_err(|_| Trouble::Store),
+            Self::Own(body) => Pin::new(body)
+                .poll_frame(cx)
+                .map_err(|never| match never {}),
         }
     }
 
@@ -806,16 +820,23 @@ impl HttpBody for Content {
 
 impl HttpBody for Body {
     type Data = Bytes;
-    type Error = Box<dyn Error + Send + Sync>;
+    type Error = Trouble;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let frame = ready!(Pin::new(&mut self.content).poll_frame(cx));
-        if let Some(Ok(frame)) = &frame {
-            self.log.sends(frame.data_ref().map_or(0, Bytes::len));
+        match &frame {
+            Some(Ok(frame)) => match frame.data_ref() {
+                Some(data) => self.log.sends(data.len()),
+                // hyper asks for nothing after the trailers.
+                None => self.log.has_ended = true,
+            },
+            Some(Err(trouble)) => self.log.is_cut(*trouble),
+            None => self.log.has_ended = true,
         }
+        self.log.has_ended |= self.content.is_end_stream();
         Poll::Ready(frame)
     }
 
@@ -837,8 +858,9 @@ struct LogLine {
     /// What the request said, also when it was refused for it.
     host: Option<String>,
     path: String,
-    /// `None` until the response has a head.
-    status: Option<u16>,
+    /// `None` until the response has a head, and for good where the client was
+    /// gone before that.
+    status: Option<StatusCode>,
     /// `None` when the cache had no part.
     cache: Option<CacheResult>,
     /// The content coding of the form of an object that was sent whole, or of
@@ -849,21 +871,46 @@ struct LogLine {
     /// The address that gave the response that the request waited for. `None`
     /// when it waited for none, or none came.
     upstream: Option<Authority>,
-    /// Whether the client left while it sent its body. The response goes nowhere.
-    is_client_gone: bool,
+    /// What went wrong. That the client left before the response was over is
+    /// known only at the end.
+    trouble: Option<Trouble>,
+    /// The fetch that gave the response, or none. `None` when the request did not
+    /// wait for one, or was passed.
+    followed: Option<Followed>,
+    /// How many bytes the body is to have, where that is known.
+    length: Option<u64>,
+    /// Whether all of the body was given, or it was cut.
+    has_ended: bool,
     /// Those of the route, or of no route as long as none is found.
     counts: Arc<RouteCounts>,
 }
 
 impl LogLine {
-    /// Notes that the response has a head with this status.
-    fn has_head(&mut self, status: StatusCode) {
-        self.status = Some(status.as_u16());
-        if self.is_client_gone {
-            self.counts.count_without_head(self.cache);
-        } else {
-            self.counts.count(self.cache, status, self.start.elapsed());
+    /// Notes why the upstream gave no response, and gives the one that says so.
+    fn has_no_response(&mut self, why: NoResponse) -> OwnResponse {
+        self.trouble = Some(why.into());
+        no_response(why)
+    }
+
+    /// Notes that the response has a head. Where the client is gone it goes
+    /// nowhere, and counts as none.
+    fn has_head(&mut self, response: &Response<Content>) {
+        if self.trouble == Some(Trouble::ClientLeft) {
+            return;
         }
+        let status = response.status();
+        // hyper asks for no body then.
+        let has_no_body = self.method == Method::HEAD
+            || status.is_informational()
+            || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED);
+        self.length = if has_no_body {
+            Some(0)
+        } else {
+            policy::content_length(response.headers())
+        };
+        self.has_ended = response.body().is_end_stream();
+        self.status = Some(status);
+        self.counts.count(self.cache, status, self.start.elapsed());
     }
 
     /// Notes that so many bytes of the body go to the client.
@@ -871,23 +918,55 @@ impl LogLine {
         self.bytes += bytes;
         self.counts.count_body(self.cache, bytes);
     }
+
+    /// Notes that the body was cut.
+    fn is_cut(&mut self, by: Trouble) {
+        self.has_ended = true;
+        // Whoever reads a file that is not written to its end learns no more than
+        // that. A stale object, which has a reason here already, is written.
+        let of_fetch = self.followed.as_ref().and_then(Followed::trouble);
+        let of_fetch = of_fetch.filter(|_| by == Trouble::Store && self.trouble.is_none());
+        self.trouble = Some(of_fetch.unwrap_or(by));
+    }
+
+    /// Whether the client got all that the response has, or that was cut. hyper
+    /// does not ask a body for its end after as many bytes as its
+    /// `Content-Length` says.
+    fn is_over(&self) -> bool {
+        self.has_ended
+            || self
+                .length
+                .is_some_and(|length| self.bytes as u64 >= length)
+    }
 }
 
 impl Drop for LogLine {
     fn drop(&mut self) {
+        if !self.is_over() {
+            self.trouble = Some(Trouble::ClientLeft);
+        }
         if self.status.is_none() {
             self.counts.count_without_head(self.cache);
         }
+        if let Some(followed) = &self.followed {
+            followed.is_told(self.trouble, self.status);
+        }
+        let status = self.status.map(|status| status.as_u16());
+        let status: &dyn Value = match &status {
+            Some(status) => status,
+            None => &"none",
+        };
         tracing::info!(
             method = self.method.as_str(),
             host = self.host,
             path = self.path,
-            status = self.status,
+            status,
             cache = self.cache.map(CacheResult::name),
             coding = self.coding,
             bytes = self.bytes,
             time = ?self.start.elapsed(),
             upstream = self.upstream.as_ref().map(Authority::as_str),
+            error = self.trouble.map(Trouble::word),
         );
     }
 }
@@ -1273,7 +1352,10 @@ mod tests {
             coding: None,
             bytes: 0,
             upstream: None,
-            is_client_gone: false,
+            trouble: None,
+            followed: None,
+            length: None,
+            has_ended: false,
             counts: Arc::default(),
         }
     }
@@ -1320,6 +1402,32 @@ mod tests {
             assert_eq!(headers[header::CONTENT_LENGTH], length, "{accepted}");
             assert_eq!(headers[header::ETAG], etag, "{accepted}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_not_written_to_its_end_is_an_error_of_the_store() {
+        let dir = TempDir::new().unwrap();
+        let coding = |_: &Head| Some(Coding::Identity);
+        let opened = Store::open(
+            dir.path(),
+            u64::MAX,
+            NOW,
+            |_| None,
+            coding,
+            |_, _| None::<()>,
+        );
+        let store = opened.unwrap().0;
+        let id = id(&Key::new("www.example.com", "/"));
+        let writer = store.write(&id, head(), Coding::Identity).await.unwrap();
+        let mut body = Body {
+            content: Content::Object(ObjectBody::new(writer.source().reader())),
+            log: log(),
+        };
+        drop(writer);
+        let frame = body.frame().await.expect("the body does not end");
+        assert_eq!(frame.unwrap_err(), Trouble::Store);
+        assert_eq!(body.log.trouble, Some(Trouble::Store));
+        assert!(body.log.is_over());
     }
 
     /// Adds a form with this coding and this body to the object with this key.

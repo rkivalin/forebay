@@ -15,6 +15,7 @@ pub mod route;
 pub mod server;
 pub mod store;
 pub mod token;
+mod trouble;
 mod unstored;
 mod upstream;
 mod websocket;

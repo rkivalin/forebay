@@ -643,13 +643,19 @@ async fn a_body_that_the_client_does_not_send_is_no_failure_of_the_address() {
     drop(client);
     is_told(&forebay, &status("none"), 1.0).await;
     check(&forebay, &[(&status("5xx"), 0.0)]).await;
-    let logged = log::lines().pop().unwrap();
-    assert!(logged.contains("status=502"), "{logged}");
+    // The last line of a request, by its status and its error.
+    let check_logged = |status: &str, error: &str| {
+        let logged = log::lines().pop().unwrap();
+        assert!(logged.contains(&format!(" status={status} ")), "{logged}");
+        assert!(logged.ends_with(&format!(" error=\"{error}\"")), "{logged}");
+    };
+    check_logged("\"none\"", "client-left");
 
     let mut client = post(&forebay, "transfer-encoding: chunked", "3\r\nabc\r\n").await;
     let _second = origin.request().await;
     client.write_all(b"x\r\n").await.unwrap();
     assert_eq!(status_line(&mut client).await, "HTTP/1.1 502 Bad Gateway");
+    check_logged("502", "client-bad-body");
     check(&forebay, &[(&status("5xx"), 1.0)]).await;
 
     let mut client = post(&forebay, LENGTH, "abc").await;
@@ -658,6 +664,7 @@ async fn a_body_that_the_client_does_not_send_is_no_failure_of_the_address() {
     let line = status_line(&mut client).await;
     resume();
     assert_eq!(line, "HTTP/1.1 504 Gateway Timeout");
+    check_logged("504", "client-timeout");
     check(&forebay, &[(&status("5xx"), 2.0), (&status("none"), 1.0)]).await;
     let metrics = metrics(&forebay).await;
     for series in metrics.series(of_address) {
