@@ -531,6 +531,36 @@ async fn a_hit_whose_body_cannot_be_read_breaks_and_the_next_request_fetches() {
 }
 
 #[tokio::test]
+async fn a_stale_object_whose_body_cannot_be_read_says_that_and_not_why_it_is_stale() {
+    let mut origin = Origin::start().await;
+    let forebay = start_large(&origin).await;
+    let lines = [("cache-control", "max-age=60, stale-if-error=600")];
+    let uri = "/stale-and-damaged";
+    let mut client = Client::connect(forebay.address()).await;
+    let stored = exchange(&mut client, &mut origin, get(uri), large(&lines)).await;
+    assert!(client::body(stored).await.unwrap() == *LARGE);
+    forebay.no_fetch_runs().await;
+    forebay.clock.advance(60);
+    let mut waiting = send_all(&forebay, [get(uri)]).await;
+    drop(origin.request().await);
+    drop(origin.request().await);
+    let response = waiting.remove(0).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    cut(&object_files(forebay.dir.path())[0]);
+    assert!(client::body(response).await.is_err());
+    forebay.has_no_object().await;
+    let lines = log::lines();
+    let [.., line, warning] = &lines[..] else {
+        panic!("{lines:#?}");
+    };
+    assert!(line.contains(r#" cache="stale" "#), "{line}");
+    assert!(line.ends_with(r#" error="store""#), "{line}");
+    // No line of a request says it.
+    assert!(warning.contains("a fetch failed"), "{warning}");
+    assert!(warning.ends_with(r#" error="broken""#), "{warning}");
+}
+
+#[tokio::test]
 async fn a_far_part_of_a_damaged_file_is_passed_and_the_object_is_removed() {
     let mut origin = Origin::start().await;
     let forebay = start_large(&origin).await;

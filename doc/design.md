@@ -1057,8 +1057,8 @@ hold of the cache, and there is no setting for it.
 
 The index holds, for each object in memory, its name, its size, when it was
 born, its four times, its `eviction_order`, when it was last used and when a
-fetch for it last failed. The size is that of the file, with all its forms,
-and the index knows nothing else of them. For each key that has variants it
+fetch for it last failed and why. The size is that of the file, with all its
+forms, and the index knows nothing else of them. For each key that has variants it
 holds their list of names and which objects they are. So a lookup reads no
 file: it asks for the key, learns the names, takes their values from the
 request and asks for the variant. A hit reads the header, the meta and a
@@ -1264,7 +1264,8 @@ the host and the path, the status, what the cache did, the coding of the
 form that was sent where it has one, the bytes and the time it took, and
 the address that gave the response where the request waited for the
 upstream. The status is `none` where the client was gone before the response
-had a head, so every other status was sent. A request that asked for a
+had a head, so every other status was sent. A client that closes its side within
+the body of its request counts as gone. A request that asked for a
 WebSocket has its line when the 101 is sent, and the end of the connection has
 none.
 
@@ -1286,16 +1287,19 @@ words and never text of an origin or a client:
 | `client-bad-body` | The client sent a body that cannot be read. |
 
 A stale object that a request gets as its fetch failed or is late has the word
-for that. It has none where the origin answered with a 500, 502, 503 or 504: no
-word says that, and the line has the address. Where the response is cut or the client leaves
-after that, the line says this instead. forebay knows that a client left from
-what it could not give to its HTTP library. The end of a response, which may
-still be on its way then, counts as sent.
+for that, and so has one that it gets at once in the 10 seconds after a failure
+(§7) by the if-error time. It has none where the origin answered with a 500,
+502, 503 or 504: no word says that, and the line of a request that waited has
+the address. Where the response is cut or the client leaves after that, the line
+says this instead. forebay knows that a client left from what it could not give
+to its HTTP library. The end of a response, which may still be on its way then,
+counts as sent.
 
 A fetch that fails has a warning where no line of a request says why, as when
 it ran in the background or its clients have gone: the host and the path,
 without the query, the address that was asked last, if one was, and the same
-word, or the status where the origin answered with one of these four. The line
+word, or the status where the origin answered with one of these four and the
+address that gave it. The line
 of a request that got a stale object for such a status does not name it, and so
 the fetch has its warning. A fetch has one at most, which is written when the
 last request that waited for the fetch is over. While an origin is down, the 10

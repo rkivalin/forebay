@@ -32,6 +32,7 @@ use crate::{
     policy::{
         self, Coding, Form, Key, MAX_VARIANTS, Names, ObjectId, ObjectState, Part, Times, Variant,
     },
+    trouble::Trouble,
 };
 
 // The header, with its numbers in little-endian order:
@@ -288,11 +289,17 @@ impl Store {
         *self.files.before_addition.lock().unwrap() = Some(Box::new(work));
     }
 
-    /// Notes that a fetch for an object failed at `now`, if the object is there.
-    /// The note goes away when the object is replaced or removed, and with the
-    /// store.
-    pub fn mark_failed(&self, id: &ObjectId, now: SystemTime) {
-        self.files.index.mark_failed(id_of(id), now);
+    /// Notes that a fetch for an object failed at `now`, if the object is there,
+    /// for `trouble` where the log has a word for it. The note goes away when the
+    /// object is replaced or removed, and with the store.
+    pub fn mark_failed(&self, id: &ObjectId, now: SystemTime, trouble: Option<Trouble>) {
+        self.files.index.mark_failed(id_of(id), now, trouble);
+    }
+
+    /// For what the last fetch for an object failed, as it was
+    /// [noted](Self::mark_failed).
+    pub fn trouble(&self, id: &ObjectId) -> Option<Trouble> {
+        self.files.index.trouble(id_of(id))
     }
 
     /// Marks an object, if it is there, as used at `now` by a request whose route
@@ -2632,18 +2639,18 @@ mod tests {
             times: head().times,
             failed: Some(*NOW),
         });
-        store.mark_failed(&key("/"), *NOW);
+        store.mark_failed(&key("/"), *NOW, None);
         assert_eq!(store.state(&key("/")), None);
         for _ in 0..2 {
             put(&store, &key("/"), head(), &[b"body"]).await;
             assert_eq!(store.state(&key("/")), fine);
-            store.mark_failed(&key("/"), *NOW);
+            store.mark_failed(&key("/"), *NOW, None);
             assert_eq!(store.state(&key("/")), failed);
         }
         store.remove(&key("/")).await.unwrap();
         put(&store, &key("/"), head(), &[b"body"]).await;
         assert_eq!(store.state(&key("/")), fine);
-        store.mark_failed(&key("/"), *NOW);
+        store.mark_failed(&key("/"), *NOW, None);
         drop(store);
         assert_eq!(open(&dir).state(&key("/")), fine);
     }
@@ -3589,7 +3596,7 @@ mod tests {
         let number = old.body_number().unwrap();
         let form = brotli_form(&store, &brotli).await;
         store.mark_used(&key("/"), *NOW + DAY, -7);
-        store.mark_failed(&key("/"), *NOW);
+        store.mark_failed(&key("/"), *NOW, None);
         let before = index_entry(&store, &key("/"));
         let is_wanted = |new: &Head| *new == head();
         let now = *NOW + 2 * DAY;
@@ -4437,7 +4444,7 @@ mod tests {
                 NotModified.happen(&store).await;
             }
             store.mark_used(&key("/"), *NOW + DAY, -7);
-            store.mark_failed(&key("/"), *NOW);
+            store.mark_failed(&key("/"), *NOW, None);
             let before = index_entry(&store, &key("/"));
             let left = before_additions(&store, &vec![NotModified; during]);
             let added = store

@@ -679,7 +679,7 @@ impl Fetcher {
     async fn fail(&self, place: &Place, object: Option<Reader>, why: WhyStale) -> Option<Outcome> {
         let now = (self.clock)();
         let _change = place.link.change().await?;
-        self.store.mark_failed(&place.id, now);
+        self.store.mark_failed(&place.id, now, place.link.trouble());
         let object = object.filter(|object| object.head().times.is_served_on_failure(now))?;
         Some(Outcome::Stale {
             object: object.source(),
@@ -1335,10 +1335,7 @@ impl Followed {
     /// Why the fetch gave no response or no whole body. `None` as long as it has
     /// not failed so.
     pub fn trouble(&self) -> Option<Trouble> {
-        match self.0.failed.get()?.by {
-            FailedBy::Trouble(trouble) => Some(trouble),
-            FailedBy::Status(_) => None,
-        }
+        self.0.trouble()
     }
 
     /// Notes that the line of a request says this. A fetch that fails so, before
@@ -1401,6 +1398,14 @@ impl Drop for Link {
 }
 
 impl Link {
+    /// Why the fetch gave no response or no whole body.
+    fn trouble(&self) -> Option<Trouble> {
+        match self.failed.get()?.by {
+            FailedBy::Trouble(trouble) => Some(trouble),
+            FailedBy::Status(_) => None,
+        }
+    }
+
     fn set_eviction_order(&self, order: i32) {
         self.eviction_order.store(order, Ordering::Relaxed);
     }
@@ -2832,7 +2837,7 @@ mod tests {
             .await
             .unwrap();
         writer.end(now, || 0).await.unwrap();
-        store.mark_failed(&id, now);
+        store.mark_failed(&id, now, None);
         let object = |failed| Some(ObjectState { times, failed });
         assert!(join(None).is_none());
         assert!(join(object(None)).is_none());

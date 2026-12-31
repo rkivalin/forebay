@@ -416,6 +416,9 @@ impl Handler {
                     {
                         log.cache = Some(CacheResult::Stale);
                         member.detail = Some(reason.token());
+                        if reason == StaleReason::IfError {
+                            log.trouble = self.store.trouble(&id);
+                        }
                         if needs_fetch {
                             start_fetch();
                         }

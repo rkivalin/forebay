@@ -67,7 +67,7 @@ from them, it says so, and the design holds.
   and the count of the objects that it removed and of what the system refused.
 - `src/index.rs` keeps in memory what is stored: the size of each object,
   its times, its `eviction_order`, when it was last used, when a fetch for
-  it last failed and the numbers of its file and of its body, which tell
+  it last failed and why, and the numbers of its file and of its body, which tell
   whether it has changed, which objects are the variants of a key and by which
   names, those that must go when another is stored, and the order in which
   objects are evicted. It knows nothing of forms.

@@ -11,7 +11,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::policy::{MAX_VARIANTS, Names, ObjectState, Times};
+use crate::{
+    policy::{MAX_VARIANTS, Names, ObjectState, Times},
+    trouble::Trouble,
+};
 
 /// What is known of an object without reading its file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +159,8 @@ struct Entry {
     times: Times,
     /// In nanoseconds from 1970, or `NEVER`.
     failed: AtomicI64,
+    /// How the last fetch failed, where the log has a word for it.
+    trouble: Mutex<Option<Trouble>>,
     /// In nanoseconds from 1970.
     last_used: AtomicI64,
     /// An `i32`, or `NO_ROUTE`.
@@ -257,6 +262,7 @@ impl Index {
             version,
             times: object.state.times,
             failed: object.state.failed.map_or(NEVER, failure).into(),
+            trouble: Mutex::default(),
             last_used: nanoseconds(object.last_used).into(),
             eviction_order: object.eviction_order.map_or(NO_ROUTE, i64::from).into(),
         };
@@ -313,11 +319,21 @@ impl Index {
     }
 
     /// Marks the object that `id` has, if it has one: a fetch for it failed
-    /// at `now`. Like a use, that can be marked next to a lookup.
-    pub fn mark_failed(&self, id: u128, now: SystemTime) {
+    /// at `now`, for `trouble` where the log has a word for it. Like a use, that
+    /// can be marked next to a lookup.
+    pub fn mark_failed(&self, id: u128, now: SystemTime, trouble: Option<Trouble>) {
         if let Some(entry) = self.read().entries.get(&id) {
             entry.failed.store(failure(now), Ordering::Relaxed);
+            *entry.trouble.lock().unwrap_or_else(PoisonError::into_inner) = trouble;
         }
+    }
+
+    /// For what the last fetch for the object that `id` has failed, as it was
+    /// [marked](Self::mark_failed).
+    pub fn trouble(&self, id: u128) -> Option<Trouble> {
+        let objects = self.read();
+        let trouble = &objects.entries.get(&id)?.trouble;
+        *trouble.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// How many objects there are, and the sum of their sizes.
@@ -563,7 +579,7 @@ mod tests {
         index.insert(1, object(10, 100));
         index.insert(2, object(20, 200));
         index.mark_used(1, UNIX_EPOCH, -7);
-        index.mark_failed(1, UNIX_EPOCH);
+        index.mark_failed(1, UNIX_EPOCH, None);
         let before = index.get(1).unwrap();
         for size in [3000, 4] {
             index.resize(1, size);
@@ -614,7 +630,7 @@ mod tests {
         check(None);
         let version = index.version(1);
         index.mark_used(1, UNIX_EPOCH, 1);
-        index.mark_failed(1, UNIX_EPOCH);
+        index.mark_failed(1, UNIX_EPOCH, None);
         assert_eq!(index.version(1), version, "a mark changes nothing");
         assert_eq!(index.version(2), Some(of_other));
     }
@@ -747,13 +763,13 @@ mod tests {
         index.insert(2, object(20, 200));
         for seconds in [300, 400] {
             let now = UNIX_EPOCH + Duration::from_secs(seconds);
-            index.mark_failed(1, now);
+            index.mark_failed(1, now, None);
             assert_eq!(index.get(1).unwrap().state.failed, Some(now));
         }
         assert_eq!(index.get(2), Some(object(20, 200)));
         index.insert(1, object(10, 100));
         assert_eq!(index.get(1), Some(object(10, 100)));
-        index.mark_failed(3, UNIX_EPOCH);
+        index.mark_failed(3, UNIX_EPOCH, None);
         assert_eq!(index.get(3), None);
     }
 
@@ -766,7 +782,7 @@ mod tests {
             let (done, is_done) = mpsc::channel();
             scope.spawn(move || {
                 index.mark_used(1, UNIX_EPOCH, 0);
-                index.mark_failed(1, UNIX_EPOCH);
+                index.mark_failed(1, UNIX_EPOCH, None);
                 done.send(())
             });
             let marked = is_done.recv_timeout(Duration::from_secs(10));
@@ -809,7 +825,7 @@ mod tests {
         assert_eq!(index.get(1).unwrap().last_used, nearest);
         index.mark_used(1, UNIX_EPOCH - far, 0);
         assert_eq!(index.get(1).unwrap().last_used, UNIX_EPOCH - limit);
-        index.mark_failed(1, UNIX_EPOCH - far);
+        index.mark_failed(1, UNIX_EPOCH - far, None);
         let nearest = UNIX_EPOCH - (limit - Duration::from_nanos(1));
         assert_eq!(index.get(1).unwrap().state.failed, Some(nearest));
     }

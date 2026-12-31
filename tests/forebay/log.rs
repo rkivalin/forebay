@@ -548,6 +548,27 @@ async fn a_line_of_a_request_that_went_well_has_no_error() {
     assert!(!told.iter().any(has_error), "{told:#?}");
 }
 
+#[tokio::test]
+async fn a_body_with_trailers_that_is_sent_whole_has_no_error() {
+    let answer = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n\
+                  5\r\nhello\r\n0\r\nx-sum: 1\r\n\r\n";
+    let address = start_raw(answer).await;
+    let forebay = start_for(address).await;
+    let logged = lines().len();
+    for request in [passed("/"), get("/")] {
+        let mut client = Client::connect(forebay.address()).await;
+        assert_eq!(status_and_text(client.send(request).await).await.1, "hello");
+        forebay.no_fetch_runs().await;
+    }
+    forebay.shutdown().await;
+    let expected = ["pass", "miss"].map(|cache| {
+        line_of_get(&format!(
+            r#"status=200 cache="{cache}" bytes=5 upstream="{address}""#
+        ))
+    });
+    assert_eq!(told(logged), expected);
+}
+
 /// Starts forebay with a stale object for `/` whose if-error time has 5 minutes
 /// left and whose while-revalidate time is over, unless `is_revalidated`.
 async fn start_stale(origin: &mut Origin, is_revalidated: bool) -> Forebay {
@@ -611,18 +632,45 @@ async fn a_line_says_why_the_object_was_stale_where_a_failure_has_a_word() {
         for response in waiting {
             assert_eq!(status_and_text(response.await.unwrap()).await.1, "old");
         }
+        // A request that waits for no fetch, as one has just failed.
+        status_and_text(forebay.get_after_fetch("/").await).await;
         forebay.shutdown().await;
         let line = r#"status=200 cache="stale" bytes=3"#;
         let expected = if error.is_empty() {
             // The status of the origin is in no line of a request.
-            let line = line_of_get(&format!(r#"{line} upstream="{address}""#));
+            let waited = line_of_get(&format!(r#"{line} upstream="{address}""#));
             let warning = warning(&format!(r#"status=500 upstream="{address}""#));
-            vec![line.clone(), line, warning]
+            vec![waited.clone(), waited, warning, line_of_get(line)]
         } else {
-            vec![line_of_get(&format!(r#"{line} error="{error}""#)); 2]
+            vec![line_of_get(&format!(r#"{line} error="{error}""#)); 3]
         };
         assert_eq!(told(logged), expected);
     }
+}
+
+#[tokio::test]
+async fn a_failure_with_a_status_takes_the_place_of_the_word_of_an_earlier_one() {
+    let mut origin = Origin::start().await;
+    let forebay = start_stale(&mut origin, false).await;
+    let logged = lines().len();
+    for how in [End::Broken, End::Status] {
+        let waiting = send_all(&forebay, [get("/")]).await;
+        let exchange = origin.request().await;
+        end(&forebay, &mut origin, exchange, how).await;
+        for response in waiting {
+            status_and_text(response.await.unwrap()).await;
+        }
+        status_and_text(forebay.get_after_fetch("/").await).await;
+        forebay.clock.advance(10);
+    }
+    forebay.shutdown().await;
+    let at_once = r#"status=200 cache="stale" bytes=3"#;
+    let told = told(logged);
+    assert_eq!(
+        told[1],
+        line_of_get(&format!(r#"{at_once} error="broken""#))
+    );
+    assert_eq!(told.last(), Some(&line_of_get(at_once)), "{told:#?}");
 }
 
 #[tokio::test]
