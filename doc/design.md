@@ -84,7 +84,8 @@ resolver  the lookup of a name, and the addresses that it had last (§7)
 probe     the probes: when one is sent, and which addresses fail them
 unstored  which requests had a response that was not stored, in memory (§7)
 fetch     requests to the upstream, shared by the requests for an object
-forms     the forms that the origin did not send: the queue and the job (§8)
+forms     the forms that the origin did not send: the queues and the jobs (§8)
+encoder   the process that compresses, and the bytes to it and back (§8)
 websocket the bytes between a client and an upstream that speak WebSocket (§7)
 handler   one request, from the route to the response
 metrics   the numbers that forebay keeps of its work, and their text (§10)
@@ -817,7 +818,7 @@ purge has cut off (§9): the object is gone for those who wait.
 
 Where a fetch gives those who wait the object that is there, refreshed or as
 it failed or is late, they get it as the store has it at that moment, and not
-as it was when the fetch began: with a form that the job (§8) has added since,
+as it was when the fetch began: with a form that a job (§8) has added since,
 and with a newer body if it has one. One that was stored or refreshed after
 the fetch had failed or was late is served by its own if-error time, at the
 moment when a request gets it. Where the store has none any more, as after an
@@ -1032,7 +1033,7 @@ read, and is removed at start.
 
 **The bytes of a file never change once it has its name.** It is written
 under `tmp/`, synced, and renamed into place, and that is the only way an
-object comes to be: from a response, from the job that adds a form, and from
+object comes to be: from a response, from a job that adds a form, and from
 a 304 that needs a copy (both below), which copy the forms that are there
 with `copy_file_range`. Removing an object unlinks its file. A client that
 reads a file keeps reading it after it is replaced or removed. So nothing
@@ -1183,12 +1184,12 @@ small cache is not emptied for one decoded body.
 A body that is longer than that when it is decoded gives no identity form,
 nor does one that cannot be decoded to its end: one that is cut short, is
 damaged or has bytes after its last gzip member. A gzip body is read with
-every member that it has. That a body gave none is logged once, and the
-job (below) does not try that body again while forebay runs: `forms` keeps
-in memory the last 10000 bodies that gave none, and tries one that it has
-forgotten once more. An origin's form without a byte, as that of a 301
-that has a `Content-Encoding` all the same, is not decoded and gives an
-identity form without a byte.
+every member that it has. That a body gave none is logged once, and that
+body is not tried again while forebay runs: `forms` keeps in memory the last
+10000 bodies that gave no identity form, or no Brotli form (below), and
+tries one that it has forgotten once more. An origin's form without a byte,
+as that of a 301 that has a `Content-Encoding` all the same, is not decoded
+and gives an identity form without a byte.
 
 An origin that sends a file that is compressed in itself, as a `.tar.gz`,
 with `Content-Encoding: gzip` has said that the file is the tar, and the
@@ -1210,13 +1211,44 @@ form is one, when all of this holds:
 There is no setting for any of this. forebay does not compress again what
 the origin compressed with Brotli, and it makes no gzip form.
 
-A job of `forms` makes the forms that an object lacks, one at a time: the
-identity form first, from the origin's form, and then the Brotli form,
-from the identity form, with Brotli at quality 11 and a window of 4 MiB
-(22 bits). One job runs at a time, on one thread of its own at the lowest
-priority: it takes a core only when no request wants it.
+Two jobs of `forms` make the forms that an object lacks, each one at a time
+and from a queue of its own. The first makes the identity form from the
+origin's form. It decodes in forebay itself, on one thread of its own at the
+lowest priority, which takes a core only when no request wants it. The
+second makes the Brotli form from the identity form, at quality 11 and with
+a window of 4 MiB (22 bits). So an identity form waits for no Brotli form,
+which takes minutes for a large body.
 
-The job writes each form into a file of its own under `tmp/`. That may
+**forebay compresses in a process of its own, and never in the one that
+answers requests.** Compression takes some 80 MB of memory for a large body.
+An encoder that gets none, or that the kernel kills for what it has, takes
+its process with it. The process is the program of the forebay that starts
+it, by `/proc/self/exe`, also after an upgrade has replaced the file, and
+runs with an option that `--help` does not name, under the name
+`forebay-encoder`. It reads no configuration and opens no file of the cache.
+The body comes to it by its standard input and the form goes back by its
+standard output, in frames of at most 64 KiB, and each end checks what it
+reads. Of forebay's files and sockets it has only standard error besides. It
+gets a part of the body each time that it asks for one: so neither end waits
+for the other to read, and forebay holds one part or one piece at a time.
+
+It starts with the first Brotli form that waits, makes one after the other,
+and ends when none has waited for 10 seconds, for which forebay closes its
+input. It gives itself the lowest priority, and 1000 as its `oom_score_adj`,
+with which the kernel takes it before all others when memory runs out. Where
+the system refuses one of the two it goes on. It ignores SIGTERM, SIGINT and
+SIGHUP, which a service manager or a terminal sends to all processes, and
+ends when its input does, also in the middle of a form. So none is left when
+forebay is killed.
+
+A process that ends in the middle of a form, or that sends what cannot be
+right, gives none. That is logged with how it ended, the body is not tried
+again (above), and the next form gets a new process. When none can be
+started, or it ends before it has asked for the body, the body is not to
+blame: the form counts as failed, and forebay waits 10 seconds before it
+starts a process for the next one.
+
+A job writes each form into a file of its own under `tmp/`. That may
 take long, and a 304 that refreshes the object meanwhile costs it nothing:
 a 304 changes no byte of the body, so the form still fits. Then the job
 writes the object again as every writer does: a file with a header of one
@@ -1239,20 +1271,17 @@ The Brotli form is kept whatever its size. One that is not smaller than the
 identity form is never sent (§5), and as it is there, the object is not
 compressed again.
 
-The queue of the job is in memory, and tells a variant from another of its
+The queues of the jobs are in memory, and tell a variant from another of its
 key by its names and values. An object that lacks a form that it is to have
-joins it when it gets its name from a response, when a 304 has refreshed it,
-and when no form of it answers a request (§5). One with an identity form
-to make goes before those that lack only the Brotli form, as decoding is
-cheap and saves the origin requests. It goes first in the queue only: it
-waits for the form that is being made, which takes minutes for a Brotli form
-of a large body. With its identity form made, the object goes back into the
-queue, among those that lack only the Brotli form.
+joins one when it gets its name from a response, when a 304 has refreshed it,
+and when no form of it answers a request (§5). It waits in one queue at a
+time: in that for the identity form until it has one, and then in that for
+the Brotli form.
 
-A start queues the ones that it finds, in each of the two groups behind
-those that a fetch or a request brings. An object that goes back into the
-queue keeps to the side that it came from. The start knows the objects by
-the header and the meta, and reads no body for it.
+A start queues the ones that it finds, in each of the two queues behind
+those that a fetch or a request brings. An object that goes on into the
+other queue keeps to the side that it came from. The start knows the objects
+by the header and the meta, and reads no body for it.
 
 ## 9. Purge
 
@@ -1449,12 +1478,18 @@ and one that begins during the stop right after its 101. The listener of the
 metrics stops with the other, and its connections are closed at once, whatever
 is on them: nobody needs the metrics of a forebay that stops.
 
-The job that makes a form is abandoned at once and does not delay the stop,
-and the next start finds again what was queued (§8). Only where the job has
-written the whole file does a stop wait for its sync, as it does for a fetch
-that ends: the file has its name before another forebay takes the directory.
-A fetch that is cut leaves a file under `tmp/` for the next start to remove,
-and the job one or two. A stop does not wait for a probe.
+The jobs that make forms are abandoned at once and do not delay the stop:
+forebay kills the process that compresses (§8) and waits for no form. The
+next start finds again what was queued. Only where a job has written the
+whole file does a stop wait for its sync, as it does for a fetch that ends:
+the file has its name before another forebay takes the directory. A fetch
+that is cut leaves a file under `tmp/` for the next start to remove, and
+each job one or two. A stop does not wait for a probe.
+
+When the kernel kills the process that compresses for want of memory,
+forebay goes on, logs the form that failed and counts it. systemd stops all
+of a unit then unless it has `OOMPolicy=continue`, as that of `examples/`
+has.
 
 A forebay that listens on an address of its own takes no connection from
 then until the next one has read the directory (§8). That is as long as
@@ -1505,11 +1540,14 @@ and the next start refuses it.
 - `store` is tested in a temporary directory: write, follow, replace,
   refresh, also where the attribute is refused or damaged, remove, start
   again, and files that are cut short or damaged.
-- The job of `forms` is tested with an object in, for each coding of the
+- The jobs of `forms` are tested with an object in, for each coding of the
   origin's form, and a file with the forms that it lacked out, with a body
-  that gives no identity form, with a new response and a purge that come
-  while it runs and win, and with a 304 that comes then and costs it
-  nothing.
+  that gives no identity form, with a process that ends in the middle of a
+  form, sends nonsense or cannot be started, with a new response and a purge
+  that come while one runs and win, and with a 304 that comes then and costs
+  it nothing. The process that compresses is a thread there, which runs the
+  same code over the same pipes. That it starts, that it is gone after
+  forebay and that forebay goes on without it is tested with the program.
 - forebay as a whole is tested in one process against an origin that the
   test scripts, with a clock that the test moves. The cases are the lines of
   this document: one request to the origin for many clients, a stale
