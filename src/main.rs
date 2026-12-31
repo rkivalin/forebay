@@ -35,25 +35,18 @@ struct Options {
 
 /// The size from which on glibc has a block of memory mapped on its own, and
 /// unmapped when it is freed.
-///
-/// It is above the size of the buffers that hyper reads a body into, which today
-/// grow to some 400 KiB. Below it a body that is passed would have each of them
-/// mapped and unmapped, which costs much time of the kernel.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const MAPPED_BLOCK_SIZE: libc::c_int = 512 << 10;
 
 /// How much freed memory glibc may keep at the end of each of its arenas, so
 /// that the bound for all of them grows with their number.
-///
-/// With less, a large body costs more time of the kernel, one that is passed as
-/// well as one that is sent from its file.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const MAX_KEPT_IN_ARENA: libc::c_int = 4 << 20;
 
 fn main() -> ExitCode {
     let options = Options::parse();
-    limit_unused_memory();
     if options.compress {
+        limit_unused_memory();
         return end(encoder::run());
     }
     tracing_subscriber::fmt()
@@ -85,10 +78,12 @@ fn end(result: io::Result<()>) -> ExitCode {
     }
 }
 
-/// Has glibc give the memory of a form back to the system. When neither size is
-/// set, it raises both as larger blocks are freed, up to 32 MiB and 64 MiB, and
-/// keeps that much. This replaces what `MALLOC_MMAP_THRESHOLD_` and
-/// `MALLOC_TRIM_THRESHOLD_` of the environment set.
+/// Has glibc give the memory of a form back to the system once it is made. It is
+/// for the process that compresses alone: all that the one that answers requests
+/// frees in large blocks is the window of a Brotli body that it decodes. When
+/// neither size is set, glibc raises both as larger blocks are freed, up to 32 MiB
+/// and 64 MiB, and keeps that much. This replaces what `MALLOC_MMAP_THRESHOLD_`
+/// and `MALLOC_TRIM_THRESHOLD_` of the environment set.
 fn limit_unused_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: the calls take two numbers each and no pointer, and no other thread

@@ -27,9 +27,9 @@ from them, it says so, and the design holds.
   line here when it exists, and so does every file that a change adds
   outside them.
 - `src/main.rs` is the command line, with the hidden option that has the
-  program compress for another forebay. It also bounds the freed memory that
-  glibc keeps, and `src/lib.rs` the library, which holds everything else, and the
-  type of the clock and the version.
+  program compress for another forebay. For that it bounds the freed memory
+  that glibc keeps, too. `src/lib.rs` is the library, which holds everything
+  else, and the type of the clock and the version.
 - `src/config.rs` reads the configuration file.
 - `src/server.rs` has the listener, on an address or on a socket that systemd
   hands over, that of the metrics, the connections of clients and the
