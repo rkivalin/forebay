@@ -207,6 +207,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
 ]

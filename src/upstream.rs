@@ -4,26 +4,38 @@
 use std::{
     collections::HashMap,
     error::Error,
+    fmt::{self, Display, Formatter},
+    future::{Ready, ready},
     io, iter, mem,
     net::SocketAddr,
+    pin::Pin,
     sync::{Arc, Mutex, PoisonError, Weak},
+    task::{Context, Poll},
     time::Duration,
+    vec,
 };
 
-use hyper::{header::HeaderValue, http::uri::Authority};
-use tokio::{
-    net::{TcpStream, lookup_host},
-    sync::watch,
-    time::{sleep, timeout},
+use hyper::{Uri, header::HeaderValue, http::uri::Authority};
+use hyper_util::{
+    client::legacy::connect::{HttpConnector, dns},
+    rt::TokioIo,
 };
+use tokio::{
+    net::TcpStream,
+    sync::watch,
+    task_local,
+    time::{Instant, sleep, timeout, timeout_at},
+};
+use tower_service::Service;
 
 use crate::{
     config::UpstreamOrder,
     metrics::AddressCounts,
     probe::{Probe, ProbeId, Probing, RouteProbe},
+    resolver::{Found, Name, Resolver},
 };
 
-/// How long a connection to an address has to open.
+/// How long a connection to an address has to open, with the lookup of its name.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long forebay waits before each connection of its own to an address that
@@ -101,9 +113,20 @@ pub struct Upstreams {
     /// In the order of the routes.
     of_routes: Vec<Upstream>,
     probing: HashMap<ProbeId, Arc<Probing>>,
+    resolver: Resolver,
 }
 
 impl Upstreams {
+    /// None yet. Those that are made with these as the known ones look names up with
+    /// this.
+    #[cfg(test)]
+    pub fn with_resolver(resolver: Resolver) -> Self {
+        Self {
+            resolver,
+            ..Self::default()
+        }
+    }
+
     /// An upstream for each of `routes`, whose turns begin at the first address.
     /// An address is the same one in each route that names it, and the one that
     /// `known` has, if that does. Any other is up. Likewise for a probe: one of
@@ -132,6 +155,7 @@ impl Upstreams {
         Self {
             of_routes,
             probing: probing.collect(),
+            resolver: known.resolver.clone(),
         }
     }
 
@@ -183,7 +207,9 @@ impl<'a> Named<'a> {
     fn list(&mut self, addresses: &[Authority], of_route: Option<&RouteProbe<'_>>) -> Vec<Listed> {
         let listed = |authority: &Authority| {
             let known = self.addresses.entry(authority.clone());
-            let address = known.or_insert_with(|| Arc::new(Address::new(authority.clone())));
+            let resolver = &self.known.resolver;
+            let address =
+                known.or_insert_with(|| Arc::new(Address::new(authority.clone(), resolver)));
             let (address, host) = (address.clone(), own_host(authority));
             let probe = of_route.map(|of_route| self.probe(&address, &host, of_route));
             Listed {
@@ -249,9 +275,15 @@ impl Upstream {
 /// One address of the upstreams.
 pub struct Address {
     authority: Authority,
+    host: Host,
     reach: watch::Sender<Reach>,
     /// What is counted of the requests to it. A probe is none.
     pub counts: AddressCounts,
+}
+
+enum Host {
+    Ip(SocketAddr),
+    Name(Arc<Name>),
 }
 
 /// Whether connections to an address open.
@@ -264,13 +296,18 @@ struct Reach {
 }
 
 impl Address {
-    fn new(authority: Authority) -> Self {
+    fn new(authority: Authority, resolver: &Resolver) -> Self {
+        let host = match authority.as_str().parse() {
+            Ok(address) => Host::Ip(address),
+            Err(_) => Host::Name(Arc::new(Name::new(authority.clone(), resolver.clone()))),
+        };
         let reach = Reach {
             is_down: false,
             period: 1,
         };
         Self {
             authority,
+            host,
             reach: watch::Sender::new(reach),
             counts: AddressCounts::default(),
         }
@@ -337,37 +374,45 @@ impl Address {
         });
     }
 
-    /// The IP addresses to connect to.
-    pub async fn look_up(&self) -> io::Result<Vec<SocketAddr>> {
-        Ok(lookup_host(self.authority.as_str()).await?.collect())
+    /// Runs what asks a client with a [`Connector`] for a connection to this
+    /// address.
+    pub fn connecting<F: Future>(self: &Arc<Self>, client: F) -> impl Future<Output = F::Output> {
+        CONNECTING_TO.scope(self.clone(), client)
     }
 
-    /// Opens a connection of forebay's own, to one of the IP addresses that
-    /// [`look_up`](Self::look_up) gave. They share the time that it has. When none
-    /// opens, the address is down from here on, if the last error tells what the
-    /// address did.
-    pub async fn connect(self: &Arc<Self>, found: &[SocketAddr]) -> io::Result<TcpStream> {
-        let mut last = io::Error::other("the name has no address");
-        for &address in found {
-            let share = CONNECT_TIMEOUT / found.len() as u32;
+    /// Opens a connection of forebay's own. The lookup of the name and the IP
+    /// addresses that it gives share the [`CONNECT_TIMEOUT`]. When none opens, the
+    /// address is down from here on, if the last error tells what the address did.
+    /// An error says why there is no connection.
+    pub async fn connect(self: &Arc<Self>) -> Result<TcpStream, String> {
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let found = match &self.host {
+            Host::Ip(address) => Found {
+                addresses: [*address].into(),
+                is_in_time: true,
+            },
+            Host::Name(name) => name.look_up().await.map_err(|error| error.to_string())?,
+        };
+        let share = deadline.saturating_duration_since(Instant::now());
+        let share = share / found.addresses.len() as u32;
+        let mut last = None;
+        for &address in &*found.addresses {
             match timeout(share, TcpStream::connect(address)).await {
                 Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(error)) => last = error,
-                Err(late) => last = late.into(),
+                Ok(Err(error)) => last = Some(error),
+                Err(late) => last = Some(late.into()),
             }
         }
-        if FAULTS.contains(&last.kind()) {
+        let last = last.expect("a lookup gives an address");
+        if FAULTS.contains(&last.kind()) && had_its_time(&last, &found) {
             self.goes_down(&last);
         }
-        Err(last)
+        Err(format!("cannot connect: {last}"))
     }
 
     /// Whether a connection opens. It is closed at once.
     async fn opens(self: &Arc<Self>) -> bool {
-        match self.look_up().await {
-            Ok(found) => self.connect(&found).await.is_ok(),
-            Err(_) => false,
-        }
+        self.connect().await.is_ok()
     }
 }
 
@@ -379,13 +424,123 @@ fn own_host(authority: &Authority) -> HeaderValue {
     HeaderValue::from_str(host).expect("a host is visible ASCII")
 }
 
+task_local! {
+    /// The address that a [`Connector`] is asked to connect to. It gets only a URI.
+    static CONNECTING_TO: Arc<Address>;
+}
+
+/// Opens the connections of a client whose requests run in
+/// [`Address::connecting`], within the [`CONNECT_TIMEOUT`].
+#[derive(Clone)]
+pub struct Connector {
+    /// For an IP address.
+    http: HttpConnector,
+}
+
+impl Connector {
+    pub fn new() -> Self {
+        Self {
+            http: with_settings(HttpConnector::new(), CONNECT_TIMEOUT),
+        }
+    }
+}
+
+impl Service<Uri> for Connector {
+    type Response = TokioIo<TcpStream>;
+    type Error = Box<dyn Error + Send + Sync>;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        match &CONNECTING_TO.get().host {
+            Host::Ip(_) => {
+                let connecting = self.http.call(uri);
+                Box::pin(async { Ok(connecting.await?) })
+            }
+            Host::Name(name) => Box::pin(connect_to_name(name.clone(), uri)),
+        }
+    }
+}
+
+async fn connect_to_name(
+    name: Arc<Name>,
+    uri: Uri,
+) -> Result<TokioIo<TcpStream>, Box<dyn Error + Send + Sync>> {
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let found = name.look_up().await?;
+    let given = HttpConnector::new_with_resolver(Given(found.addresses.to_vec()));
+    let mut http = with_settings(given, deadline.saturating_duration_since(Instant::now()));
+    // The addresses of the second family begin later, and end later too.
+    let error: Box<dyn Error + Send + Sync> = match timeout_at(deadline, http.call(uri)).await {
+        Ok(Ok(stream)) => return Ok(stream),
+        Ok(Err(error)) => error.into(),
+        Err(late) => NotOpenedInTime(late.into()).into(),
+    };
+    match fault(&*error) {
+        Some(fault) if !had_its_time(fault, &found) => {
+            let why = "the lookup of the name left the connection too little time";
+            Err(io::Error::new(io::ErrorKind::TimedOut, why).into())
+        }
+        _ => Err(error),
+    }
+}
+
+/// Whether this error tells what the address did: one that did not answer had most
+/// of the [`CONNECT_TIMEOUT`] for that.
+fn had_its_time(error: &io::Error, found: &Found) -> bool {
+    error.kind() != io::ErrorKind::TimedOut || found.is_in_time
+}
+
+fn with_settings<R>(mut http: HttpConnector<R>, connect_timeout: Duration) -> HttpConnector<R> {
+    http.set_connect_timeout(Some(connect_timeout));
+    http.set_nodelay(true);
+    http
+}
+
+/// Gives the addresses that a lookup found.
+#[derive(Clone)]
+struct Given(Vec<SocketAddr>);
+
+impl Service<dns::Name> for Given {
+    type Response = vec::IntoIter<SocketAddr>;
+    type Error = io::Error;
+    type Future = Ready<io::Result<Self::Response>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: dns::Name) -> Self::Future {
+        ready(Ok(self.0.clone().into_iter()))
+    }
+}
+
+/// None of the IP addresses of a name opened a connection in the time that all
+/// have together.
+#[derive(Debug)]
+struct NotOpenedInTime(io::Error);
+
+impl Display for NotOpenedInTime {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("no connection opened in time")
+    }
+}
+
+impl Error for NotOpenedInTime {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 /// What the address did, when a connection did not open with this error, or
 /// `None` when the error does not tell.
 fn fault<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a io::Error> {
     // hyper-util says only with this text that the system was asked to connect.
-    // A lookup of a name may fail with an error of the same kind.
     let connecting = iter::successors(Some(error), |&error| error.source())
-        .find(|error| error.to_string() == "tcp connect error")?;
+        .find(|error| error.is::<NotOpenedInTime>() || error.to_string() == "tcp connect error")?;
     let error = connecting.source()?.downcast_ref::<io::Error>()?;
     FAULTS.contains(&error.kind()).then_some(error)
 }
@@ -408,13 +563,12 @@ async fn put_back(address: Weak<Address>) {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fmt::{self, Display, Formatter},
-        sync::Barrier,
-        thread,
-    };
+    use std::{sync::Barrier, thread};
 
     use hyper::http::uri::PathAndQuery;
+    use tokio::net::TcpListener;
+
+    use crate::resolver::script::{Answer, FAILS, HANGS, Script, gives, is_about, silent};
 
     use super::*;
 
@@ -835,5 +989,185 @@ mod tests {
             assert_eq!(fault(&error).is_some(), expected, "{what}: {error:?}");
         }
         assert!(fault(&system(111)).is_none(), "no layer says what it was");
+    }
+
+    /// The address with the name `origin.example.com` and this port, and the script
+    /// for it.
+    fn named(port: u16) -> (Arc<Address>, Script) {
+        let script = Script::default();
+        let authority = format!("origin.example.com:{port}").parse().unwrap();
+        let address = Address::new(authority, &script.resolver());
+        (Arc::new(address), script)
+    }
+
+    /// Opens a connection as a request does, whose error the address gets, or as
+    /// forebay does by itself. Gives whether it opened, whether that is a matter of
+    /// the time, and after how long.
+    async fn open(address: &Arc<Address>, is_own: bool) -> (Result<(), bool>, Duration) {
+        let start = Instant::now();
+        let result = if is_own {
+            let result = address.connect().await;
+            result.map(drop).map_err(|why| !why.contains("refused"))
+        } else {
+            let uri = format!("http://{}/", address.authority);
+            let connecting = async { Connector::new().call(uri.parse().unwrap()).await };
+            let result = address.connecting(connecting).await;
+            result.map(drop).map_err(|error| {
+                address.did_not_open(&*error);
+                let first: &(dyn Error + 'static) = &*error;
+                let mut chain = iter::successors(Some(first), |&error| error.source());
+                chain.any(|error| {
+                    let error = error.downcast_ref::<io::Error>();
+                    error.is_some_and(|error| error.kind() == io::ErrorKind::TimedOut)
+                })
+            })
+        };
+        (result, start.elapsed())
+    }
+
+    /// Checks that a connection to a name with these answers fails after 5 seconds,
+    /// and whether the address is down then.
+    async fn check_silent(port: u16, cases: &[(Answer, bool)]) {
+        for is_own in [true, false] {
+            for (answer, is_down) in cases {
+                let (address, script) = named(port);
+                script.set("origin.example.com", [answer.clone()]);
+                let (result, elapsed) = open(&address, is_own).await;
+                let what = format!("{answer:?}, by itself: {is_own}");
+                assert_eq!(result, Err(true), "{what}");
+                assert!(is_about(elapsed, 5), "{elapsed:?} for {what}");
+                assert_eq!(address.period().is_none(), *is_down, "{what}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_and_the_connection_have_5_seconds_together() {
+        let (_first, first) = silent("127.0.0.1:0").await;
+        let (_second, second) = silent(&format!("127.0.0.2:{}", first.port())).await;
+        // A connection that had most of the time tells of the address.
+        let cases = [
+            ((0, Ok(vec![first])), true),
+            ((1, Ok(vec![first])), true),
+            ((0, Ok(vec![first, second])), true),
+            ((1, Ok(vec![first, second])), true),
+            ((3, Ok(vec![first])), false),
+            ((3, Ok(vec![first, second])), false),
+            (HANGS, false),
+        ];
+        check_silent(first.port(), &cases).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_addresses_of_both_families_have_5_seconds_together() {
+        // A system may have no IPv6.
+        if std::net::TcpListener::bind("[::1]:0").is_err() {
+            return;
+        }
+        let (_first, first) = silent("127.0.0.1:0").await;
+        let (_second, second) = silent(&format!("[::1]:{}", first.port())).await;
+        let cases = [
+            ((1, Ok(vec![second, first])), true),
+            ((3, Ok(vec![second, first])), false),
+        ];
+        check_silent(first.port(), &cases).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_addresses_of_a_name_share_the_time_that_the_lookup_left() {
+        let (_silent, silent) = silent("127.0.0.1:0").await;
+        let opening = TcpListener::bind(("127.0.0.2", silent.port())).await;
+        let opening = opening.unwrap();
+        for is_own in [true, false] {
+            let (address, script) = named(silent.port());
+            let found = vec![silent, opening.local_addr().unwrap()];
+            script.set("origin.example.com", [(3, Ok(found))]);
+            let (result, elapsed) = open(&address, is_own).await;
+            assert_eq!(result, Ok(()));
+            assert!(is_about(elapsed, 4), "{elapsed:?}, by itself: {is_own}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_addresses_say_of_the_address_what_those_of_a_lookup_do() {
+        let (_silent, silent) = silent("127.0.0.1:0").await;
+        let port = silent.port();
+        let refusing = SocketAddr::from(([127, 0, 0, 2], port));
+        let opening = TcpListener::bind(("127.0.0.3", port)).await.unwrap();
+        let opening = opening.local_addr().unwrap();
+        for is_own in [true, false] {
+            for (last, answer, result, seconds) in [
+                (opening, FAILS, Ok(()), 0),
+                (opening, HANGS, Ok(()), 2),
+                (refusing, FAILS, Err(false), 0),
+                (refusing, HANGS, Err(false), 2),
+                (silent, FAILS, Err(true), 5),
+                (silent, HANGS, Err(true), 5),
+            ] {
+                let (address, script) = named(port);
+                script.set("origin.example.com", [gives(&[last]), answer.clone()]);
+                let Host::Name(name) = &address.host else {
+                    unreachable!()
+                };
+                name.look_up().await.unwrap();
+                let what = format!("{last} and {answer:?}, by itself: {is_own}");
+                let (given, elapsed) = open(&address, is_own).await;
+                assert_eq!(given, result, "{what}");
+                assert!(is_about(elapsed, seconds), "{elapsed:?} for {what}");
+                assert_eq!(address.period().is_none(), result.is_err(), "{what}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_address_is_put_back_by_new_and_by_last_addresses_of_its_name() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let opening = listener.local_addr().unwrap();
+        let refusing = SocketAddr::from(([127, 0, 0, 2], opening.port()));
+        let late: Answer = (3, Ok(vec![opening]));
+        for (answers, seconds) in [
+            (vec![gives(&[refusing]), gives(&[opening])], 2),
+            // The first try is refused after 2 seconds, and the second one has what
+            // the lookup of the first gave.
+            (vec![gives(&[refusing]), late, HANGS], 2 + 2 + 2 + 2),
+        ] {
+            let (address, script) = named(opening.port());
+            script.set("origin.example.com", answers);
+            assert_eq!(open(&address, false).await.0, Err(false));
+            assert_eq!(address.period(), None);
+            let start = Instant::now();
+            let is_up = timeout(Duration::from_secs(60), address.is_up());
+            assert_eq!(is_up.await.expect("it is put back"), 2);
+            let elapsed = start.elapsed();
+            assert!(is_about(elapsed, seconds), "{elapsed:?}, not {seconds} s");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reload_keeps_what_is_known_of_a_name() {
+        let script = Script::default();
+        let address: SocketAddr = ([192, 0, 2, 10], 80).into();
+        script.set("a.example.com", [gives(&[address]), FAILS]);
+        script.set("b.example.com", [gives(&[address])]);
+        let mut known = Upstreams::with_resolver(script.resolver());
+        for names in [
+            &["a.example.com:80"][..],
+            &["a.example.com:80", "b.example.com:80"],
+        ] {
+            let named: Vec<_> = names.iter().map(|&a| Authority::from_static(a)).collect();
+            let route = RouteAddresses {
+                upstream: &named,
+                order: UpstreamOrder::List,
+                backup: &[],
+                probe: None,
+            };
+            known = Upstreams::new([route], &known);
+            for address_of_route in known.addresses() {
+                let Host::Name(name) = &address_of_route.host else {
+                    unreachable!()
+                };
+                assert_eq!(*name.look_up().await.unwrap().addresses, [address]);
+            }
+        }
     }
 }

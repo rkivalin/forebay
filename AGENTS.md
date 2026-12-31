@@ -76,7 +76,13 @@ from them, it says so, and the design holds.
   without those that fail the probe of the route. It keeps which of them are
   down, and tries to connect to those until it can. It says which routes share a
   probe, and what a reload keeps of the addresses and the probes. An address has
-  what is counted of the requests to it.
+  what is counted of the requests to it. It opens the connections, those of the
+  clients in `fetch` too, within the time that they have with the lookup.
+- `src/resolver.rs` looks the name of an address up, once for all who need it at
+  the same time, and keeps the addresses that it had last for when a lookup fails
+  or is late. It leaves a name alone for a while that has none, and logs when a
+  name cannot be looked up and when it can be again. Its `script` is the resolver
+  that a unit test scripts.
 - `src/probe.rs` has the probes: it sends them, says which are good, keeps
   whether an address fails one, and logs when that changes.
 - `src/unstored.rs` keeps in memory what the responses that were not stored were
@@ -196,9 +202,9 @@ Conventional commits: `type(scope): summary`, e.g.
 - `type` is one of `feat`, `fix`, `docs`, `refactor`, `perf`, `test`,
   `build`, `ci`, `chore`.
 - `scope` is the module touched: `config`, `server`, `route`, `policy`,
-  `store`, `index`, `upstream`, `probe`, `unstored`, `fetch`, `forms`,
-  `websocket`, `handler`, `metrics`, `token`. Reuse the scopes already in
-  `git log`, and leave the scope out when a change spans several.
+  `store`, `index`, `upstream`, `resolver`, `probe`, `unstored`, `fetch`,
+  `forms`, `websocket`, `handler`, `metrics`, `token`. Reuse the scopes
+  already in `git log`, and leave the scope out when a change spans several.
 - The summary is imperative, starts in lower case, has no final period and
   keeps the whole line within 72 characters. It says what the commit does,
   not how.

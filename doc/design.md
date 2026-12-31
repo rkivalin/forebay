@@ -80,6 +80,7 @@ policy    the rules of RFC 9111 as functions: no I/O, the time is an argument
 store     the object files
 index     what is stored, in memory: times, sizes, variants, eviction
 upstream  the addresses of the upstreams, their order, which of them are down
+resolver  the lookup of a name, and the addresses that it had last (§7)
 probe     the probes: when one is sent, and which addresses fail them
 unstored  which requests had a response that was not stored, in memory (§7)
 fetch     requests to the upstream, shared by the requests for an object
@@ -185,11 +186,11 @@ late_after = "8s"
   takes the request, and a request that no route takes gets a 404.
 - An upstream is one address or a list of them. An address is a name or
   an IP address with a port, spoken to in plain HTTP/1.1 over connections
-  that are kept and reused. A name is resolved when a connection is made. A
-  connection that carried a HEAD is not used again: an upstream that sends a
-  body to a HEAD would have it taken for the next response. A request with
-  another method than GET or HEAD, or with a body, has a connection of its
-  own (§7).
+  that are kept and reused. A name is looked up when a connection is made
+  (§7). A connection that carried a HEAD is not used again: an upstream that
+  sends a body to a HEAD would have it taken for the next response. A request
+  with another method than GET or HEAD, or with a body, has a connection of
+  its own (§7).
 - A request is sent only to an address that is up. §7 says when an address
   is up and when a request goes on to the next one. An empty list is
   refused, and so is one that names an address twice.
@@ -242,14 +243,12 @@ late_after = "8s"
   (§7), and is 15 seconds unless the route says otherwise. The three are
   written as `lifetime` is, and zero is refused. More than a year counts
   as a year.
-- A connection to the upstream has 5 seconds to open. That is fixed: it is
-  of an address, and an address is the same one in every route that names
-  it (§7). Looking up a name and opening the connection count into the
-  time of the head. So a `head_timeout` of 5 seconds or less is refused:
-  it would always end before an address that takes no connection is found
-  out, and the request would never go on to the next. One that is little
-  longer can still end first, where a name is slow to look up or has
-  addresses of both families, each of which has the 5 seconds.
+- A connection to the upstream has 5 seconds to open, and the lookup of a
+  name is in them. That is fixed: it is of an address, and an address
+  is the same one in every route that names it (§7). The 5 seconds count
+  into the time of the head. So a `head_timeout` of 5 seconds or less is
+  refused: it would always end before an address that takes no connection
+  is found out, and the request would never go on to the next.
 - forebay makes `dir` when it is not there, and writes a file
   `forebay_marker` into a directory that it made or found empty. It does
   not start on a directory that has anything in it and no such file: a
@@ -890,14 +889,34 @@ list up takes none. They are of the route, also where another route names
 the same addresses, and begin anew when the configuration is read again
 (§10).
 
+The name of an address is looked up for each new connection, by the
+system's resolver. forebay keeps what the last lookup gave that did not
+fail. When a lookup fails or has not ended after 2 seconds, forebay connects
+to those addresses, so that a resolver that is out takes no origin away. The
+lookup goes on, and what it gives is kept for the next connection. Whoever
+needs the same address meanwhile waits for that lookup and starts none, and
+once it is late uses the last addresses at once. What is kept is of the
+address, as long as a route names it, and is lost with a restart.
+
+A name that has no earlier addresses has the whole 5 seconds of the
+connection for its lookup. When that fails or does not end in them, the name
+is left alone for 2 seconds: a connection in that time fails at once, and
+the request goes on to the next address. A lookup that is still running
+after the 2 seconds is waited for again, and no second one is started.
+
 An address is **down** from the moment a connection to it does not open,
 for whatever request, and no request is sent to it while it is. What
 counts is what the address did: it refused the connection, it could not
-be reached, or it left the connection unanswered for the 5 seconds. A
+be reached, or it left the connection unanswered until the 5 seconds were
+over. That holds for the last addresses of a name too. They are what
+forebay knows of the address, and its own tries (below) look the name up
+again: they find the address where it is now once the resolver tells. A
 connection that forebay could not make for a reason of its own, such as
 no file descriptor left or a name that it could not look up, says nothing
 about the address: the request goes on as after any connection that did
-not open, and the address stays up.
+not open, and the address stays up. An address that left a connection
+unanswered after a first lookup of more than 2 seconds stays up too, as it
+had too little time.
 
 forebay tries by itself to open a connection to an address that is down,
 2 seconds after the last one failed, and the first one that opens puts
@@ -947,9 +966,9 @@ one was good. If the first one is not good, the address fails the probe
 without a second.
 
 Apart from a fetch that is late, the upstream's timeouts are the only
-limit on how long a request waits for a fetch. The 5 seconds to open and
-the time of the head count anew for each address that is asked, and for a
-request that is sent once more.
+limit on how long a request waits for a fetch. The 5 seconds to open, with
+the lookup, and the time of the head count anew for each address that is
+asked, and for a request that is sent once more.
 
 ## 8. The store
 
@@ -1252,7 +1271,9 @@ why none did, and when the address is back by a good one. After an address
 was down that begins anew: the good probe that it needs gives no line, and
 one that is not good gives the line of a failure, also where the address had
 failed the probe before. When forebay cannot send a probe it logs why, and
-nothing more of that until it has sent one.
+nothing more of that until it has sent one. When a name cannot be looked up
+(§7) it logs why and whether the last addresses are used, and nothing more of
+that until a lookup ends in its time again, which gives a line too.
 
 With `[metrics]` (§4) forebay answers a GET for `/metrics` on a listener of its
 own, in the text format of Prometheus, version 0.0.4, and any other request
@@ -1357,19 +1378,20 @@ from then on. A request in progress and a fetch that runs end by the route
 that they began with, and a request that joins such a fetch gets its
 response. A connection that carries a WebSocket goes on, whatever the new
 file says. An address that the new file names too keeps what is known of it:
-that it is down, the tries to reach it, the connections that are kept (§7)
-and what is counted of it. One that it names no more is forgotten when the
-requests of before have ended, and a new one counts as up. A probe goes on
-with what it found where a route of the new file has the same address,
-`Host` and path, also with another interval, and ends at once where none
-has. The turns of a route (§7) begin anew. What is counted of a route goes
-on where the new file has one with the same label, and ends where it has
-none, as what is counted of an address does that no route names any more. An
-object stays as it was stored, and gets the `eviction_order` of its route
-with the next request for it (§8). A file that a start would refuse, or one
-that has another `listen`, `[cache]` or `[metrics]`, or has `[metrics]`
-where the start had none or the other way round, changes nothing: forebay
-logs why and goes on as it was. It logs that it took a file over, too.
+that it is down, the tries to reach it, the last addresses of its name, the
+connections that are kept (§7) and what is counted of it. One that it names
+no more is forgotten when the requests of before have ended, and a new one
+counts as up. A probe goes on with what it found where a route of the new
+file has the same address, `Host` and path, also with another interval, and
+ends at once where none has. The turns of a route (§7) begin anew. What is
+counted of a route goes on where the new file has one with the same label,
+and ends where it has none, as what is counted of an address does that no
+route names any more. An object stays as it was stored, and gets the
+`eviction_order` of its route with the next request for it (§8). A file that
+a start would refuse, or one that has another `listen`, `[cache]` or
+`[metrics]`, or has `[metrics]` where the start had none or the other way
+round, changes nothing: forebay logs why and goes on as it was. It logs that
+it took a file over, too.
 
 `forebay --check` reads the configuration and the token as a start does,
 opens nothing, and says by its exit status whether forebay can use them. A

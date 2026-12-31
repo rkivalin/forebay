@@ -199,6 +199,11 @@ one without an answer for 5 seconds. It gets no requests until forebay can
 connect to it again, which it tries 2 seconds after each connection that
 failed.
 
+An address may be a name, which is looked up for each new connection, within
+the 5 seconds. When the resolver fails or takes more than 2 seconds, forebay
+connects to the addresses that the name had last. The log says when a name
+cannot be looked up and when it can be again.
+
 A server may take connections and no longer answer them well. With a `probe`
 forebay sends a GET for that path to every address of the route, every 10
 seconds or as often as `probe_interval` says. After two in a row without a

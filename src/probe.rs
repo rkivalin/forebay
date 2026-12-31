@@ -2,8 +2,7 @@
 //! there answers well.
 
 use std::{
-    io, mem,
-    net::SocketAddr,
+    mem,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -136,7 +135,7 @@ impl Probe {
             let period = self.address.is_up().await;
             let begin = Instant::now();
             let result = tokio::select! {
-                result = self.send(self.address.look_up()) => result,
+                result = self.send() => result,
                 () = self.address.is_down_since(period) => continue,
             };
             // It may have taken the address down itself.
@@ -200,19 +199,11 @@ impl Probe {
         }
     }
 
-    /// Sends one to an address that `look_up` gives.
-    async fn send(&self, look_up: impl Future<Output = io::Result<Vec<SocketAddr>>>) -> Sent {
+    async fn send(&self) -> Sent {
         let deadline = Instant::now() + TIMEOUT;
-        let found = match timeout_at(deadline, look_up).await {
-            Ok(Ok(found)) => found,
-            Ok(Err(error)) => return Sent::Not(format!("cannot look up its name: {error}")),
-            Err(_) => return Sent::Not(format!("its name was not looked up in {TIMEOUT:?}")),
-        };
-        // A connection that does not open is to have all of its own time, or the
-        // address would not go down.
-        let stream = match self.address.connect(&found).await {
+        let stream = match self.address.connect().await {
             Ok(stream) => stream,
-            Err(error) => return Sent::Not(format!("cannot connect: {error}")),
+            Err(why) => return Sent::Not(why),
         };
         match timeout_at(deadline, self.status(stream)).await {
             Ok(Ok(status)) if is_good(status) => Sent::Good,
@@ -297,27 +288,26 @@ impl<T> Drop for AbortOnDrop<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::future::ready;
-
-    use tokio::{net::TcpSocket, time::sleep};
+    use tokio::net::TcpListener;
 
     use crate::{
         config::UpstreamOrder,
+        resolver::script::{FAILS, HANGS, Script, gives, is_about, silent},
         upstream::{RouteAddresses, Upstreams},
     };
 
     use super::*;
 
     /// A probe of this address, which nothing sends.
-    fn probe_of(address: &'static str) -> Probe {
-        let address = [Authority::from_static(address)];
+    fn probe_of(address: &str, script: &Script) -> Probe {
+        let address = [address.parse().unwrap()];
         let route = RouteAddresses {
             upstream: &address,
             order: UpstreamOrder::List,
             backup: &[],
             probe: None,
         };
-        let upstreams = Upstreams::new([route], &Upstreams::default());
+        let upstreams = Upstreams::new([route], &Upstreams::with_resolver(script.resolver()));
         let listed = upstreams.of_route(0).for_request().next();
         let address = listed.unwrap().address.clone();
         let target = PathAndQuery::from_static("/health");
@@ -338,7 +328,7 @@ mod tests {
             (vec![bad(), good(), not(), bad()], true),
         ] {
             let count = all.len();
-            let probe = probe_of("192.0.2.10:80");
+            let probe = probe_of("192.0.2.10:80", &Script::default());
             let mut so_far = SoFar::default();
             for sent in all {
                 probe.judge(sent, 1, &mut so_far);
@@ -347,57 +337,54 @@ mod tests {
         }
     }
 
-    /// Sends one with this lookup. Gives what became of it, and after how long.
-    async fn send_with(
-        look_up: impl Future<Output = io::Result<Vec<SocketAddr>>>,
-    ) -> (Sent, Duration) {
+    /// Sends one. Gives what became of it, and after how long.
+    async fn send(probe: &Probe) -> (Sent, Duration) {
         let start = Instant::now();
-        let sent = probe_of("origin.example.com:80").send(look_up).await;
+        let sent = probe.send().await;
         (sent, start.elapsed())
-    }
-
-    /// Whether a paused time is this one, but for the grain of the timers.
-    fn is_about(elapsed: Duration, seconds: u64) -> bool {
-        let expected = Duration::from_secs(seconds);
-        (expected..expected + Duration::from_millis(10)).contains(&elapsed)
     }
 
     #[tokio::test(start_paused = true)]
     async fn the_5_seconds_begin_before_the_lookup_and_the_connection() {
-        let listen = |backlog| {
-            let socket = TcpSocket::new_v4().unwrap();
-            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-            let listener = socket.listen(backlog).unwrap();
-            let address = listener.local_addr().unwrap();
-            (listener, address)
-        };
-        // Its one place is taken, so it leaves every other connection without an
-        // answer.
-        let (_full, silent) = listen(0);
-        let _first = TcpStream::connect(silent).await.unwrap();
+        let (_silent, silent) = silent("127.0.0.1:0").await;
         // It opens connections, and nobody answers on them.
-        let (_open, open) = listen(16);
-        let look_up = async {
-            sleep(Duration::from_secs(1)).await;
-            Ok(vec![silent, open])
-        };
-        // The second address is tried after half the time that a connection has.
-        let (sent, elapsed) = send_with(look_up).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open = listener.local_addr().unwrap();
+        let script = Script::default();
+        script.set("origin.example.com", [(1, Ok(vec![silent, open]))]);
+        // The second address is tried after half the time that the lookup left.
+        let (sent, elapsed) = send(&probe_of("origin.example.com:80", &script)).await;
         assert!(matches!(sent, Sent::NotGood(why) if why == "no response came in 5s"));
         assert!(is_about(elapsed, 5), "{elapsed:?}");
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_lookup_has_5_seconds_and_its_failure_is_no_probe() {
-        let hangs = async {
-            sleep(Duration::from_secs(60)).await;
-            Ok(Vec::new())
-        };
-        let (sent, elapsed) = send_with(hangs).await;
-        assert!(matches!(sent, Sent::Not(why) if why == "its name was not looked up in 5s"));
+        let script = Script::default();
+        for (answer, seconds, expected) in [
+            (HANGS, 5, "its name was not looked up in 5s"),
+            (FAILS, 0, "cannot look up its name: no such name"),
+        ] {
+            script.set("origin.example.com", [answer]);
+            let probe = probe_of("origin.example.com:80", &script);
+            let (sent, elapsed) = send(&probe).await;
+            assert!(matches!(sent, Sent::Not(why) if why == expected));
+            assert!(is_about(elapsed, seconds), "{elapsed:?}");
+            assert_eq!(probe.address.period(), Some(1));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_goes_to_the_last_addresses_of_a_name_whose_lookup_hangs() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let script = Script::default();
+        let answers = [gives(&[listener.local_addr().unwrap()]), HANGS];
+        script.set("origin.example.com", answers);
+        let probe = probe_of("origin.example.com:80", &script);
+        drop(probe.address.connect().await.unwrap());
+        let (sent, elapsed) = send(&probe).await;
+        assert!(matches!(sent, Sent::NotGood(why) if why == "no response came in 5s"));
         assert!(is_about(elapsed, 5), "{elapsed:?}");
-        let (sent, _) = send_with(ready(Err(io::Error::other("no such name")))).await;
-        assert!(matches!(sent, Sent::Not(why) if why == "cannot look up its name: no such name"));
     }
 
     #[test]

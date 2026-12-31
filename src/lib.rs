@@ -10,6 +10,7 @@ pub mod index;
 mod metrics;
 pub mod policy;
 mod probe;
+mod resolver;
 pub mod route;
 pub mod server;
 pub mod store;

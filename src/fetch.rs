@@ -22,7 +22,7 @@ use hyper::{
     http::uri::{Authority, PathAndQuery, Scheme},
 };
 use hyper_util::{
-    client::legacy::{self, Client, connect::HttpConnector},
+    client::legacy::{self, Client},
     rt::{TokioExecutor, TokioTimer},
 };
 use tokio::{
@@ -40,7 +40,7 @@ use crate::{
     },
     store::{CopyError, Head, Reader, Source, Store, Writer},
     unstored::{Recalled, Unstored},
-    upstream::{CONNECT_TIMEOUT, Listed, Upstream},
+    upstream::{Connector, Listed, Upstream},
 };
 
 /// How long an upstream has to send the head of its response, from when the
@@ -66,7 +66,7 @@ pub const LONGEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 pub struct Timeouts {
     /// How long the head of a response has to arrive, from when the request
     /// began or its body last moved. It has to be longer than the
-    /// [`CONNECT_TIMEOUT`], which counts into it.
+    /// [`CONNECT_TIMEOUT`](crate::upstream::CONNECT_TIMEOUT), which counts into it.
     pub head: Option<Duration>,
     /// How long the body of a response may stand still.
     pub body: Option<Duration>,
@@ -258,9 +258,9 @@ pub struct Failure {
 /// purge comes in between. A clone shares the connections and the fetches.
 #[derive(Clone)]
 pub struct Fetcher {
-    client: Client<HttpConnector, RequestBody>,
+    client: Client<Connector, RequestBody>,
     /// Opens a connection for each request, and keeps none.
-    unpooled: Client<HttpConnector, RequestBody>,
+    unpooled: Client<Connector, RequestBody>,
     store: Store,
     /// The length of the largest body that is stored.
     largest_body: u64,
@@ -272,9 +272,7 @@ pub struct Fetcher {
 impl Fetcher {
     /// `forms` gets the objects that need a form more.
     pub fn new(store: Store, clock: Clock, forms: Queue) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
-        connector.set_nodelay(true);
+        let connector = Connector::new();
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
             .build(connector.clone());
@@ -850,7 +848,7 @@ impl Fetcher {
     /// A connection that carried a HEAD is not used again: a body that the upstream
     /// sends to it would be taken for the next response. Nor is one on which a
     /// WebSocket was asked for.
-    fn client_for(&self, request: &Request<()>) -> &Client<HttpConnector, RequestBody> {
+    fn client_for(&self, request: &Request<()>) -> &Client<Connector, RequestBody> {
         if request.method() == Method::HEAD || asks_for_websocket(request) {
             &self.unpooled
         } else {
@@ -948,7 +946,7 @@ impl Fetcher {
     /// there again after such a connection, whole.
     async fn send_with(
         &self,
-        client: &Client<HttpConnector, RequestBody>,
+        client: &Client<Connector, RequestBody>,
         request: &Request<()>,
         body: &mut Option<Incoming>,
         to: &Destination,
@@ -968,7 +966,7 @@ impl Fetcher {
     /// The same, but for the count.
     async fn send_uncounted(
         &self,
-        client: &Client<HttpConnector, RequestBody>,
+        client: &Client<Connector, RequestBody>,
         request: &Request<()>,
         body: &mut Option<Incoming>,
         to: &Destination,
@@ -1007,7 +1005,7 @@ impl Fetcher {
             progress,
             untouched: Some(untouched),
         });
-        let mut response = pin!(client.request(request));
+        let mut response = pin!(address.connecting(client.request(request)));
         let mut response = loop {
             let deadline = on_its_way.borrow().moved + to.head_timeout;
             match timeout_at(deadline, &mut response).await {
@@ -1776,13 +1774,15 @@ mod tests {
     use hyper_util::rt::TokioIo;
     use tempfile::TempDir;
     use tokio::{
-        io::{AsyncWriteExt, DuplexStream, duplex},
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex},
+        net::TcpListener,
         runtime,
         task::{self, spawn_blocking},
     };
 
     use crate::{
         config::UpstreamOrder,
+        resolver::script::{FAILS, HANGS, Script, gives, is_about},
         store::Addition,
         upstream::{RouteAddresses, Upstreams},
     };
@@ -2508,6 +2508,110 @@ mod tests {
             Timeouts::default(),
             eviction_order,
         )
+    }
+
+    /// Answers every request on `listener` with this body and closes the connection.
+    async fn answer_all(listener: TcpListener, body: &'static str) {
+        loop {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let mut line = String::new();
+            while line != "\r\n" {
+                line.clear();
+                assert!(stream.read_line(&mut line).await.unwrap() > 0);
+            }
+            let length = body.len();
+            let head = format!("connection: close\r\ncontent-length: {length}");
+            let response = format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\n{body}");
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    }
+
+    /// Sends a GET to the first of these addresses that gives a response, with the
+    /// names that a script has. Each of the expected ones is what the next request
+    /// gets, and after how many seconds.
+    async fn check_names(
+        addresses: &[String],
+        script: &Script,
+        expected: &[(u64, Result<&'static str, NoResponse>)],
+    ) {
+        let addresses: Vec<Authority> = addresses.iter().map(|a| a.parse().unwrap()).collect();
+        let route = RouteAddresses {
+            upstream: &addresses,
+            order: UpstreamOrder::List,
+            backup: &[],
+            probe: None,
+        };
+        let upstreams = Upstreams::new([route], &Upstreams::with_resolver(script.resolver()));
+        let to = Destination::new(
+            None,
+            upstreams.of_route(0).clone(),
+            RouteTimes::default(),
+            Timeouts::default(),
+            0,
+        );
+        let dir = TempDir::new().unwrap();
+        let now = SystemTime::now();
+        let fetcher = Fetcher::new(open(&dir, now), Arc::new(move || now), Queue::default());
+        for (at, (seconds, expected)) in expected.iter().enumerate() {
+            let start = Instant::now();
+            let request = Request::get("/").body(()).unwrap();
+            let body = match fetcher.send_repeatable(request, &to, None).await {
+                Ok(answer) => Ok(answer.response.collect().await.unwrap().to_bytes()),
+                Err(why) => Err(why),
+            };
+            assert_eq!(body, expected.map(Bytes::from), "request {at}");
+            let elapsed = start.elapsed();
+            assert!(is_about(elapsed, *seconds), "{elapsed:?} for request {at}");
+        }
+        assert!(upstreams.addresses().all(|a| a.period() == Some(1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_goes_on_after_a_name_that_is_not_looked_up() {
+        use NoResponse::{NotOpened, NotOpenedInTime};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = listener.local_addr().unwrap().to_string();
+        tokio::spawn(answer_all(listener, "second"));
+        let names = ["a.example.com:80", "b.example.com:80"].map(str::to_owned);
+        for (answer, seconds, why) in [(HANGS, 5, NotOpenedInTime), (FAILS, 0, NotOpened)] {
+            let script = Script::default();
+            for name in ["a.example.com", "b.example.com"] {
+                script.set(name, [answer.clone()]);
+            }
+            check_names(&names, &script, &[(2 * seconds, Err(why))]).await;
+            script.set("a.example.com", [answer.clone()]);
+            let expected = [(seconds, Err(why)), (0, Err(NotOpened))];
+            check_names(&names[..1], &script, &expected).await;
+            script.set("a.example.com", [answer]);
+            let addresses = [names[0].clone(), second.clone()];
+            let expected = [(seconds, Ok("second")), (0, Ok("second"))];
+            check_names(&addresses, &script, &expected).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_goes_where_the_name_is_now_or_was_last() {
+        let one = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let of_one = one.local_addr().unwrap();
+        let two = TcpListener::bind(("127.0.0.2", of_one.port()))
+            .await
+            .unwrap();
+        let of_two = two.local_addr().unwrap();
+        tokio::spawn(answer_all(one, "one"));
+        tokio::spawn(answer_all(two, "two"));
+        let script = Script::default();
+        let answers = [gives(&[of_one]), FAILS, gives(&[of_two]), FAILS, HANGS];
+        script.set("a.example.com", answers);
+        let expected = [
+            (0, Ok("one")),
+            (0, Ok("one")),
+            (0, Ok("two")),
+            (0, Ok("two")),
+            (2, Ok("two")),
+            (0, Ok("two")),
+        ];
+        let addresses = [format!("a.example.com:{}", of_one.port())];
+        check_names(&addresses, &script, &expected).await;
     }
 
     /// The place of a fetch that runs for an object and does nothing. A request
