@@ -61,6 +61,9 @@ reaches.
 - A **validator** is the `ETag` or `Last-Modified` of an object. A
   **revalidation** asks the upstream whether the object still stands, and
   a 304 says that it does.
+- A **quota** is space of the cache that the objects of a group of routes are
+  sure of (§8). The sizes of the files that **count** to it are compared with
+  it, and the objects that count to none are the **remainder**.
 - A **fetch** is a request to the upstream whose response may be stored.
 - A **pass** is a request that goes to the upstream and back with no part
   of the cache involved.
@@ -80,6 +83,7 @@ token     the token of a purge: its file, and whether a request has it
 policy    the rules of RFC 9111 as functions: no I/O, the time is an argument
 store     the object files
 index     what is stored, in memory: times, sizes, variants, eviction
+quota     the quotas that the routes name, scaled to the cache (§4)
 room      whether there is room for a file, on the disk and next to `size` (§8)
 upstream  the addresses of the upstreams, their order, which of them are down
 resolver  the lookup of a name, and the addresses that it had last (§7)
@@ -137,6 +141,10 @@ listen = "127.0.0.1:6081"
 dir = "/var/cache/forebay"
 size = "5GB"
 
+[quota.sites]
+size = "1GB"
+max_object = "20MB"
+
 [purge]
 token_file = "/etc/forebay/purge-token"
 
@@ -160,18 +168,19 @@ probe_interval = "60s"
 [[route]]
 host = "www.example.com"
 upstream = "www"
+quota = "sites"
 
 [[route]]
 host = "files.example.com"
 path = "/pub/"
 upstream = "192.0.2.11:8080"
+quota = "sites"
 
 [[route]]
 host = "mirror.example.com"
 suffix = [".tar.zst", ".tar.zst.sig"]
 upstream = "mirrors"
 lifetime = "365d"
-eviction_order = -1
 
 [[route]]
 host = "mirror.example.com"
@@ -187,9 +196,9 @@ late_after = "8s"
   so is one without it where there is none: one place says where forebay
   listens.
 - forebay reads the file at its start, and again when it is told to (§10).
-  The upstreams, the routes and `[purge]` are then those of the new file.
-  `listen`, `[cache]` and `[metrics]` are of the start, and a file that has
-  them otherwise is refused whole when it is read again.
+  The upstreams, the quotas, the routes and `[purge]` are then those of the
+  new file. `listen`, `[cache]` and `[metrics]` are of the start, and a file
+  that has them otherwise is refused whole when it is read again.
 - A route matches on `host`, compared whole, without a port and without
   regard to case, on `path` as a prefix, on `suffix` as an end, or on any
   of them together. `suffix` is one text or a list of them, and the path
@@ -258,9 +267,23 @@ late_after = "8s"
   response of the route may be served stale, as by the directive of that
   name, when its `Cache-Control` has none (§6). They are written as
   `lifetime` is.
-- `eviction_order` says whose objects go first when room is needed (§8):
-  those of the route with the lowest number. It is a whole number, 0
-  unless the route says otherwise, and may be below 0.
+- `[quota.NAME]` is a quota (§2), which every route may name with `quota`. A
+  route names one at most, and any number of routes the same one: what they
+  store shares it. A route that names one that the file does not have is
+  refused. Its name is written as that of an upstream.
+- `size` of a quota is how much its objects may have before they compete for
+  room with those of all others (§8). It is a floor and not a limit: as long as
+  nothing else needs the room, they may have more. An object whose file, with
+  all its forms, is larger than `max_object` does not count to the quota, so
+  that a large one does not push many small ones out of it. Without `max_object`
+  every object of the routes counts. Both are written as `size` of `[cache]`
+  is, and zero is refused.
+- The quotas together get at most 80% of `size` of `[cache]`. Where they are
+  larger, each is scaled down by the same factor, and forebay logs that when it
+  starts and when it reads the file again, with the sum and with what the sum
+  may be. An eviction for `size` goes down to nine tenths (§8), so it always
+  finds enough beside them. A quota that no route names does nothing, and is not
+  in the sum.
 - `head_timeout` is how long the head of a response has to arrive,
   counted from when the request began or its body last moved, and
   `body_timeout` is how long a body may stand still. Each is 60 seconds
@@ -1141,7 +1164,7 @@ others that was used longest ago is removed. That bounds what one URL may
 hold of the cache, and there is no setting for it.
 
 The index holds, for each object in memory, its name, its size, when it was
-born, its four times, its `eviction_order`, when it was last used and when a
+born, its four times, its quota, when it was last used and when a
 fetch for it last failed and why. The size is that of the file, with all its
 forms, and the index knows nothing else of them. For each key that has variants it
 holds their list of names and which objects they are. So a lookup reads no
@@ -1191,25 +1214,41 @@ removes the rest. Of more than 32 variants of a key it removes those that
 were born first. It listens when that is done.
 
 When the files together pass `size`, forebay removes objects until they are
-at nine tenths of it: first those past their keep time, then those with the
-lowest `eviction_order` (§4), and among these the ones that were used
-longest ago. So an object goes for room only when none with a lower number
-is left, and a route with a low number may keep nothing while the others
-fill the cache. The room that is made is the same whatever the numbers are:
-where the objects of the low numbers are not enough to come down to nine
-tenths, those of the next go too. A variant goes as any object does, and the
-others of its key stay. A hit writes the time of use without a lock, and so
-does a request that is passed as no form of the object answers it (§5). A
+at nine tenths of it. The next to go is always the first of these:
+
+1. One past its keep time, whatever quota it counts to.
+2. One whose key no route takes.
+3. The one used longest ago of the remainder and of all quotas that are
+   **passed**, taken together. A quota is passed when the objects that count to
+   it are together larger than it.
+4. The one used longest ago of the quota that is fullest in proportion to its
+   size.
+
+An object counts to the quota of its route (§4) where its file is no larger
+than the `max_object` of that, and is in the remainder otherwise. So a group of
+routes within its quota loses nothing while others store much. Beyond it the
+last use decides, as it does for all others: after a new version of a site its
+old files go, and the files that are asked for stay. What counts to a quota is
+looked at again for each object that goes, and a group is left alone as soon as
+it is no longer over its quota. It may end below that by the one object that
+crossed the line. The fourth case is only for a disk that is short (below), as
+the quotas have at most 80% of `size` (§4).
+
+A variant goes as any object does, and the others of its key stay. A hit writes
+the time of use without a lock, unless it gives the object another quota, and
+so does a request that is passed as no form of the object answers it (§5). A
 new object counts as last used when its body ended, one that a 304 refreshed
 when it got its new times, and after a restart an
 object counts as last used when it was born.
 
-An object has the `eviction_order` of the route that the last request for
-it took. The number is in the index and not in the file: at a start an
-object gets that of the route that takes its key, and goes before all
-others when no route does. So after a configuration that was read again
-(§10), an object that no request asks for keeps the number that it had
-until the next start.
+The quota of an object is that of the route that the last request for it took.
+It is in the index and not in the file: at a start an object gets that of the
+route that takes its key. After a configuration that was read again (§10) the
+new sizes and the new `max_object` hold at once, and nothing is removed for
+that by itself. An object that no request asks for stays with its quota, by the
+name of that, until the next start. It is in the remainder where no route names
+a quota of that name any more. That no route takes its key only a start finds
+out.
 
 **No response is promised from a file that has no place.** Before a file is
 made under `tmp/`, and so before a client gets the head of a response from it,
@@ -1244,14 +1283,14 @@ it is written. **Not done**: a bound for such a body. A very long one is
 written to its end (§7), so it can use up the floor and then fill the disk.
 
 **When a write fails all the same**, or a sync, that of an attribute too, a
-rename or a new file as the disk is full or the quota is used up, forebay
+rename or a new file as the disk is full or a disk quota is used up, forebay
 stores nothing for 10 seconds. The clients that read the file lose their
 connection, as the response cannot be completed. The requests after them are
 passed and get theirs, where each would otherwise break in the same way.
 
 A disk may be full whatever is free on it, as when the file system can have no
-more files, when a quota is used up, or when a body without a length needs more
-than there is. So after `ENOSPC` or `EDQUOT` the first file that is to be
+more files, when a disk quota is used up, or when a body without a length needs
+more than there is. So after `ENOSPC` or `EDQUOT` the first file that is to be
 written after the 10 seconds has forebay remove objects first, in the order
 above: a tenth of them, by their number and by their sizes, and at least as
 much as the file had that failed with the part that was refused. That is done
@@ -1291,8 +1330,8 @@ of `statvfs`. The look, the eviction and the reservation are one step, so that
 no two responses take the same room, and a client may wait for them before it
 gets its head. Hits do not wait: of the threads of tokio in which files are
 opened and read, those that make a file take no more than 64 at once. Where the
-reservation is refused though the disk has the room, as for a quota, forebay
-evicts as much as the file needs and tries once more.
+reservation is refused though the disk has the room, as for a disk quota,
+forebay evicts as much as the file needs and tries once more.
 
 The files that forebay writes on its own keep to the same rules: a form that a
 job makes, and the copy of an object that gets one or that a 304 has copied.
@@ -1379,7 +1418,7 @@ a 304 changes no byte of the body, so the form still fits. Then the job
 writes the object again as every writer does: a file with a header of one
 form more, the meta and the forms of the object as it is by then, and the
 made form after them, all forms copied with `copy_file_range`. It makes
-room as every writer does, and the object keeps its `eviction_order` and
+room as every writer does, and the object keeps its quota and
 the times of its last use and its last failure, as no request asked for
 it.
 
@@ -1557,6 +1596,8 @@ start, and these are all the metrics:
 | `forebay_store_objects` | gauge | The objects in the store. |
 | `forebay_store_bytes` | gauge | The sizes of their files together. |
 | `forebay_store_size_bytes` | gauge | The `size` that they may have. |
+| `forebay_quota_bytes{quota}` | gauge | The sizes together of the files that count to the quota (§8). |
+| `forebay_quota_size_bytes{quota}` | gauge | The size of the quota, scaled down where it was (§4). |
 | `forebay_store_evicted_objects_total` | counter | The objects that were removed to make room (§8), those past their keep time among them. |
 | `forebay_store_refused_responses_total` | counter | The responses that were not stored for lack of room (§8). The requests that are passed as they waited for one are not counted, nor are forms and copies. One whose write failed is an error below. |
 | `forebay_store_errors_total{kind}` | counter | What the system did not do with a file of the store: `read` for an object that could not be read or whose file is damaged (§8), and `write` for a file that could not be written or get its name and for an object that could not be removed. A file that is no object any more and could not be removed is only in the log, such as that of a variant that a new object displaced or one that a start was to remove. |
@@ -1579,6 +1620,8 @@ start, and these are all the metrics:
 - `upstream` is the name of the upstream (§4). There is a series for each
   address of each upstream that has a probe and that a route names, the backups
   among them.
+- `quota` is the name of a quota that a route names. One that no route names has
+  no series.
 - `cache` is what the log says that the cache did: `hit`, `stale`,
   `revalidated`, `miss`, `pass` or `purged`, and `none` where the log says
   nothing, as for a refusal.
@@ -1604,12 +1647,12 @@ its 101 is not counted. A request that forebay's HTTP library answers by itself
 is neither counted nor logged, such as one whose head cannot be read, with a
 400, or is too large, with a 431.
 
-How many series there are is bounded by the routes, the upstreams and the
-addresses of the configuration. No label has anything that a client sent,
-or that an origin did but for the class of its status. A route has its
-series for a value of `cache` from the first request with that value on,
-and then those of every `status`: so a dashboard sees the first error of a
-route that has answered before, and a route has none for what it never
+How many series there are is bounded by the routes, the upstreams, the
+quotas and the addresses of the configuration. No label has anything that a
+client sent, or that an origin did but for the class of its status. A route
+has its series for a value of `cache` from the first request with that value
+on, and then those of every `status`: so a dashboard sees the first error of
+a route that has answered before, and a route has none for what it never
 does. Every other series is there from the start.
 
 On SIGTERM forebay stops listening, lets the requests in progress finish
@@ -1645,8 +1688,8 @@ there, and the forebay that starts answers it. So a client waits through a
 restart, for as long as the stop and the start take, and is not refused.
 
 On SIGHUP forebay reads its configuration and the token of a purge again.
-The upstreams, the routes and the token of the new file hold for every
-request that comes from then on. A request in progress and a fetch that
+The upstreams, the quotas, the routes and the token of the new file hold for
+every request that comes from then on. A request in progress and a fetch that
 runs end by the route that they began with, and a request that joins such a
 fetch gets its response. A connection that carries a WebSocket goes on,
 whatever the new file says. An address that a route of the new file has too
@@ -1659,12 +1702,12 @@ address, `Host` and path, also with another interval, and ends at once
 where none has. The turns of an upstream (§7) begin anew. What is counted
 of a route goes on where the new file has one with the same label, and ends
 where it has none, as what is counted of an address does that no route has
-any more. An object stays as it was stored, and gets the `eviction_order`
-of its route with the next request for it (§8). A file that a start would
-refuse, or one that has another `listen`, `[cache]` or `[metrics]`, or has
-`[metrics]` where the start had none or the other way round, changes
-nothing: forebay logs why and goes on as it was. It logs that it took a
-file over, too.
+any more. An object stays as it was stored, with its quota by the name of
+that, and gets the quota of its route with the next request for it (§8). A
+file that a start would refuse, or one that has another `listen`, `[cache]`
+or `[metrics]`, or has `[metrics]` where the start had none or the other way
+round, changes nothing: forebay logs why and goes on as it was. It logs that
+it took a file over, too.
 
 `forebay --check` reads the configuration and the token as a start does,
 opens nothing, and says by its exit status whether forebay can use them. A
@@ -1719,7 +1762,8 @@ and the next start refuses it.
 7. **Restarts.** A socket that systemd hands over, so that a restart
    refuses no connection, and a configuration that is read again without
    one.
-8. **What goes first.** An order of eviction by route.
+8. **What goes first.** Quotas that routes share, and an eviction that spares
+   what is within them.
 9. **Forms.** The body of an object in more than one content coding in its
    one file, and the Brotli form that forebay makes of what is worth
    compressing.
@@ -1754,11 +1798,11 @@ or takes up a download where it broke off. The sixth is what files take
 that servers of others hold: such a server gives no lifetime, and is known
 by a name of its own. The seventh is for a front proxy that has no other
 server to go to while forebay is away: every client of it meets a restart.
-The eighth is for a cache that large files share with small ones that
-matter more. The ninth is for origins that send their files uncompressed,
-where the front proxy otherwise compresses each response anew and at its
-fastest level. The tenth is for origins that compress what they send: a
-response that is not stored, as most of an application are, reaches the
+The eighth is for a cache that large files share with small ones, which
+they would push out. The ninth is for origins that send their files
+uncompressed, where the front proxy otherwise compresses each response anew
+and at its fastest level. The tenth is for origins that compress what they
+send: a response that is not stored, as most of an application are, reaches the
 client compressed, and one that is stored does so before forebay has made a
 form. The eleventh is for responses that an application makes by a request
 header, such as the `Origin` of a page that asks or the language of a reader.
@@ -1802,7 +1846,8 @@ Each says where it would meet the code that the prototype has.
   or ignores the header; a floor, a cap or a fixed value for each of the
   four times, also against what the origin says; a lifetime for a status
   other than 200; headers to drop; a page for an error; the largest object
-  to store.
+  to store; a list of quotas, of which the first whose `max_object` fits takes
+  an object.
 - **A script**, in Rhai, for what settings cannot say. A route names a
   function for a decision of §3. The function gets the request, the
   response where there is one and the decision that the rules took, and

@@ -8,7 +8,7 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, ready},
     time::{Duration, SystemTime},
@@ -33,6 +33,7 @@ use tokio::{
 use crate::{
     Clock,
     forms::Queue,
+    index::{AtomicQuotaGroup, QuotaGroup},
     policy::{
         self, Asked, AskedCodings, CONDITIONS, CONNECTION_HEADERS, Coding, FetchDecision, Form,
         Key, MemoryDecision, Names, NotStoredReason, ObjectDecision, ObjectId, ObjectState,
@@ -81,7 +82,7 @@ pub struct Timeouts {
 pub const NO_ROOM: &str = "no-room";
 
 /// Where a request goes, and what its route says of the response, of how long
-/// it may take and of when its object goes.
+/// it may take and of the quota of its object.
 #[derive(Clone)]
 pub struct Destination {
     /// `None` where each address gets its own.
@@ -91,7 +92,8 @@ pub struct Destination {
     head_timeout: Duration,
     body_timeout: Duration,
     late_after: Duration,
-    pub eviction_order: i32,
+    /// That of the objects that its requests use.
+    pub group: QuotaGroup,
 }
 
 impl Destination {
@@ -102,7 +104,7 @@ impl Destination {
         upstream: Upstream,
         times: RouteTimes,
         timeouts: Timeouts,
-        eviction_order: i32,
+        group: QuotaGroup,
     ) -> Self {
         let host = host.map(|host| HeaderValue::from_str(host).expect("a host is visible ASCII"));
         let or = |of_route: Option<Duration>, default| of_route.unwrap_or(default).min(LONGEST);
@@ -113,7 +115,7 @@ impl Destination {
             head_timeout: or(timeouts.head, HEAD_TIMEOUT),
             body_timeout: or(timeouts.body, BODY_TIMEOUT),
             late_after: or(timeouts.late_after, LATE_AFTER),
-            eviction_order,
+            group,
         }
     }
 }
@@ -450,7 +452,7 @@ impl Fetcher {
             return None;
         }
         if let Some(Fetch { outcome, link, .. }) = running.fetch_for(id) {
-            link.set_eviction_order(to.eviction_order);
+            link.group.store(to.group);
             self.mark_used(id, to);
             return Some(Waiting {
                 outcome: outcome.clone(),
@@ -469,7 +471,7 @@ impl Fetcher {
         let (outcome, receiver) = watch::channel(None);
         let (own, own_receiver) = oneshot::channel();
         let link = Arc::new(Link::default());
-        link.set_eviction_order(to.eviction_order);
+        link.group.store(to.group);
         running.add(
             &id.key,
             Fetch {
@@ -509,7 +511,7 @@ impl Fetcher {
 
     fn mark_used(&self, id: &ObjectId, to: &Destination) {
         let now = (self.clock)();
-        self.store.mark_used(id, now, to.eviction_order);
+        self.store.mark_used(id, now, to.group);
     }
 
     /// Returns when the purge that runs for `key` is over, or at once when
@@ -738,9 +740,9 @@ impl Fetcher {
         let ended = match place.link.change().await {
             Some(_change) => {
                 let link = place.link.clone();
-                let order = move || link.eviction_order.load(Ordering::Relaxed);
+                let group = move || link.group.load();
                 let object = writer.source().reader();
-                let ended = writer.end((self.clock)(), order).await;
+                let ended = writer.end((self.clock)(), group).await;
                 if ended.is_ok() {
                     self.forms.add(id, &object);
                 }
@@ -779,13 +781,13 @@ impl Fetcher {
         };
         let kept = |forms: &[Form]| policy::decide_kept_forms(head.status, &head.headers, forms);
         let link = place.link.clone();
-        let order = move || link.eviction_order.load(Ordering::Relaxed);
+        let group = move || link.group.load();
         let Some(change) = place.link.change().await else {
             return waiters.tell(Outcome::Nothing);
         };
         let now = (self.clock)();
         let (id, store) = (&place.id, &self.store);
-        let refreshed = store.refresh(id, &object, &head, kept, now, order.clone());
+        let refreshed = store.refresh(id, &object, &head, kept, now, group.clone());
         let refreshed = refreshed.await.unwrap_or_else(|error| {
             log_not_stored(&id.key, &error);
             Refresh::OtherBody
@@ -805,7 +807,7 @@ impl Fetcher {
             Refresh::NeedsCopy(refreshed) => {
                 tell(&refreshed);
                 // One that is purged meanwhile is gone, and the copy of it too.
-                let copied = store.refresh_by_copy(id, &object, &head, kept, now, order);
+                let copied = store.refresh_by_copy(id, &object, &head, kept, now, group);
                 match copied.await {
                     // The store sees to an object that cannot be read.
                     Ok(()) | Err(CopyError::NotRead(_)) => {}
@@ -1404,7 +1406,7 @@ struct Link {
     /// It is read as the object that is written goes into the index. A request
     /// sets it before it marks the object that is there, so one that joins too
     /// late for that marks the new object.
-    eviction_order: AtomicI32,
+    group: AtomicQuotaGroup,
     failed: OnceLock<FailedFetch>,
     /// What the lines of requests have said, each once.
     told: Mutex<Vec<FailedBy>>,
@@ -1442,10 +1444,6 @@ impl Link {
             FailedBy::Trouble(trouble) => Some(trouble),
             FailedBy::Status(_) => None,
         }
-    }
-
-    fn set_eviction_order(&self, order: i32) {
-        self.eviction_order.store(order, Ordering::Relaxed);
     }
 
     fn is_cut(&self) -> bool {
@@ -2093,6 +2091,7 @@ mod tests {
             dir.path(),
             u64::MAX,
             now,
+            &[],
             |_| None,
             coding,
             |_, _| None::<()>,
@@ -2247,7 +2246,7 @@ mod tests {
         let in_gzip = head(served_on_failure(now));
         let writer = store.write(&id, in_gzip, Coding::Gzip).await.unwrap();
         let object = writer.source();
-        writer.end(now, || 0).await.unwrap();
+        writer.end(now, QuotaGroup::default).await.unwrap();
         let from = Authority::from_static("192.0.2.10:8080");
         let failure = Failure {
             status: StatusCode::BAD_GATEWAY,
@@ -2324,7 +2323,7 @@ mod tests {
         let id = id("/");
         let in_gzip = head(served_on_failure(now));
         let gzip = store.write(&id, in_gzip, Coding::Gzip).await;
-        gzip.unwrap().end(now, || 0).await.unwrap();
+        gzip.unwrap().end(now, QuotaGroup::default).await.unwrap();
         let identity = store.write(&id, head(over_at(now)), Coding::Identity).await;
         for is_told in [true, false] {
             let (told, receiver) = watch::channel(Some(Outcome::Late { served: None }));
@@ -2517,7 +2516,7 @@ mod tests {
             .await
             .unwrap();
         writer.write(body.into()).await.unwrap();
-        writer.end(times.born, || 0).await.unwrap();
+        writer.end(times.born, QuotaGroup::default).await.unwrap();
     }
 
     /// The body of an object.
@@ -2578,7 +2577,7 @@ mod tests {
                 put(&store, &id, over_at(now), "old").await;
                 let object = store.read(&id).await.unwrap().unwrap();
                 let link = Arc::new(Link::default());
-                let place = running_with(&fetcher, &id, link.clone(), 0);
+                let place = running_with(&fetcher, &id, link.clone(), QuotaGroup::default());
                 match change {
                     "a new one" => put(&store, &id, fresh(now), "new").await,
                     "a new one that is stale" => put(&store, &id, over_at(now), "new").await,
@@ -2627,7 +2626,7 @@ mod tests {
         put(&store, &id, over_at(now), "body").await;
         let object = store.read(&id).await.unwrap().unwrap();
         let link = Arc::new(Link::default());
-        let place = running_with(&fetcher, &id, link.clone(), 0);
+        let place = running_with(&fetcher, &id, link.clone(), QuotaGroup::default());
         // It is refused first, and then the copy is about to get its name.
         let (say, said) = mpsc::channel();
         store.before_change(move || say.send(link.changing.try_lock().is_err()).unwrap());
@@ -2663,7 +2662,7 @@ mod tests {
             let id = id("/");
             put(&store, &id, served_on_failure(now), "body").await;
             let object = store.read(&id).await.unwrap().unwrap();
-            let place = running_with(&fetcher, &id, Arc::default(), 0);
+            let place = running_with(&fetcher, &id, Arc::default(), QuotaGroup::default());
             let (outcome, told) = watch::channel(None);
             let (own, _) = oneshot::channel();
             let waiters = Waiters { outcome, own };
@@ -2708,7 +2707,7 @@ mod tests {
             let id = id("/");
             put(&store, &id, over_at(now), "old").await;
             let object = store.read(&id).await.unwrap().unwrap();
-            let place = running_with(&fetcher, &id, Arc::default(), 0);
+            let place = running_with(&fetcher, &id, Arc::default(), QuotaGroup::default());
             // It is to be revalidated each time, and is given all the same.
             let headers = HeaderMap::new();
             let told = not_modified(&fetcher, place, object, over_at(now), &headers).await;
@@ -2773,12 +2772,12 @@ mod tests {
             .await;
         let mut writer = writer.unwrap();
         writer.write("body".into()).await.unwrap();
-        writer.end(now, || 0).await.unwrap();
+        writer.end(now, QuotaGroup::default).await.unwrap();
         add_brotli(&store, &id, now).await;
 
         let object = store.read(&id).await.unwrap().unwrap();
         let body = object.body_number();
-        let place = running_with(&fetcher, &id, Arc::default(), 0);
+        let place = running_with(&fetcher, &id, Arc::default(), QuotaGroup::default());
         let times = over_at(now + Duration::from_secs(1));
         let mut told = not_modified(&fetcher, place, object, times, &headers).await;
         let Some(Outcome::Refreshed { object, .. }) = told.borrow_and_update().clone() else {
@@ -2817,7 +2816,7 @@ mod tests {
             let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), forms.clone());
             let id = id("/");
             let link = Arc::new(Link::default());
-            let place = running_with(&fetcher, &id, link.clone(), 0);
+            let place = running_with(&fetcher, &id, link.clone(), QuotaGroup::default());
             let writer = store
                 .write(&id, head_of(content_type, now), Coding::Identity)
                 .await;
@@ -2863,7 +2862,7 @@ mod tests {
                 .await;
             let mut writer = writer.unwrap();
             writer.write(Bytes::from_static(LARGE)).await.unwrap();
-            writer.end(now, || 0).await.unwrap();
+            writer.end(now, QuotaGroup::default).await.unwrap();
             if is_there {
                 add_brotli(&store, &id, now).await;
             }
@@ -2872,7 +2871,7 @@ mod tests {
                 add_brotli(&store, &id, now).await;
             }
             store.refuse_attributes(is_copied.then_some(libc::EOPNOTSUPP));
-            let place = running_with(&fetcher, &id, Arc::default(), 0);
+            let place = running_with(&fetcher, &id, Arc::default(), QuotaGroup::default());
             let headers = header_map(&[header]);
             not_modified(&fetcher, place, object, over_at(now), &headers).await;
             let name = format!("{header:?}, there: {is_there}, comes: {comes}, {is_copied}");
@@ -2922,15 +2921,15 @@ mod tests {
         put(&store, &id, over_at(now), "old").await;
         let object = store.read(&id).await.unwrap().unwrap();
         assert_eq!(object.head().headers, HeaderMap::new());
-        let place = running_with(&fetcher, &id, Arc::default(), 0);
+        let place = running_with(&fetcher, &id, Arc::default(), QuotaGroup::default());
         let headers = HeaderMap::new();
         not_modified(&fetcher, place, object, over_at(now), &headers).await;
         let refreshed = store.read(&id).await.unwrap().unwrap();
         assert_eq!(refreshed.head().headers[header::CONTENT_LENGTH], "3");
     }
 
-    /// Where a request goes whose route has this `eviction_order`.
-    fn to_with(eviction_order: i32) -> Destination {
+    /// Where a request goes whose route has this group.
+    fn to_with(group: QuotaGroup) -> Destination {
         let upstream = Upstream::of_addresses(vec![Authority::from_static("127.0.0.1:1")]);
         let upstreams = Upstreams::new([&upstream], &Upstreams::default());
         Destination::new(
@@ -2938,7 +2937,7 @@ mod tests {
             upstreams.of_route(0).clone(),
             RouteTimes::default(),
             Timeouts::default(),
-            eviction_order,
+            group,
         )
     }
 
@@ -2974,7 +2973,7 @@ mod tests {
             upstreams.of_route(0).clone(),
             RouteTimes::default(),
             Timeouts::default(),
-            0,
+            QuotaGroup::default(),
         );
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
@@ -3042,14 +3041,9 @@ mod tests {
     }
 
     /// The place of a fetch that runs for an object and does nothing. A request
-    /// with this `eviction_order` has started it.
-    fn running_with(
-        fetcher: &Fetcher,
-        id: &ObjectId,
-        link: Arc<Link>,
-        eviction_order: i32,
-    ) -> Place {
-        link.set_eviction_order(eviction_order);
+    /// of this group has started it.
+    fn running_with(fetcher: &Fetcher, id: &ObjectId, link: Arc<Link>, group: QuotaGroup) -> Place {
+        link.group.store(group);
         let fetch = Fetch {
             variant: id.variant.clone(),
             has_head: false,
@@ -3066,31 +3060,31 @@ mod tests {
     }
 
     #[test]
-    fn a_request_gives_its_number_to_the_fetch_before_it_marks_the_object() {
+    fn a_request_gives_its_group_to_the_fetch_before_it_marks_the_object() {
         let dir = TempDir::new().unwrap();
         let now = SystemTime::now();
         let store = open(&dir, now);
+        let [first, last] = ["a", "b"].map(|quota| store.group(Some(quota)));
         let link = Arc::new(Link::default());
         // The time of the use is asked for just before the mark.
         let seen = Arc::new(Mutex::new(Vec::new()));
         let clock = {
             let (link, seen) = (link.clone(), seen.clone());
             move || {
-                let order = link.eviction_order.load(Ordering::Relaxed);
-                seen.lock().unwrap().push(order);
+                seen.lock().unwrap().push(link.group.load());
                 now
             }
         };
         let fetcher = Fetcher::new(store, Arc::new(clock), Queue::default());
         let id = id("/");
-        let _place = running_with(&fetcher, &id, link, 1);
-        let joined = fetcher.join(&id, None, &Request::new(()), &to_with(-1));
+        let _place = running_with(&fetcher, &id, link, first);
+        let joined = fetcher.join(&id, None, &Request::new(()), &to_with(last));
         assert!(joined.is_some_and(|waiting| waiting.has_joined()));
-        assert_eq!(*seen.lock().unwrap(), [-1]);
+        assert_eq!(*seen.lock().unwrap(), [last]);
     }
 
     #[test]
-    fn a_fetch_that_is_joined_while_its_file_is_synced_stores_the_last_number() {
+    fn a_fetch_that_is_joined_while_its_file_is_synced_stores_the_last_group() {
         // The files have one thread.
         let runtime = runtime::Builder::new_current_thread()
             .max_blocking_threads(1)
@@ -3100,6 +3094,7 @@ mod tests {
             let dir = TempDir::new().unwrap();
             let now = SystemTime::now();
             let store = open(&dir, now);
+            let [first, last] = ["a", "b"].map(|quota| store.group(Some(quota)));
             let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
             let id = id("/");
             let writer = store
@@ -3107,7 +3102,7 @@ mod tests {
                 .await
                 .unwrap();
             let link = Arc::new(Link::default());
-            let place = running_with(&fetcher, &id, link, 1);
+            let place = running_with(&fetcher, &id, link, first);
             let (release, released) = mpsc::channel::<()>();
             let busy = spawn_blocking(move || released.recv());
             let mut end = pin!(fetcher.end(&place, &id, writer));
@@ -3116,12 +3111,12 @@ mod tests {
                 () = &mut end => panic!("the only thread is busy"),
                 () = ready(()) => {}
             }
-            let joined = fetcher.join(&id, None, &Request::new(()), &to_with(-1));
+            let joined = fetcher.join(&id, None, &Request::new(()), &to_with(last));
             assert!(joined.is_some_and(|waiting| waiting.has_joined()));
             drop(release);
             end.await;
             assert!(busy.await.unwrap().is_err());
-            assert_eq!(store.eviction_order(&id), Some(-1));
+            assert_eq!(store.group_of(&id), Some(last));
         });
     }
 
@@ -3132,7 +3127,7 @@ mod tests {
         let store = open(&dir, now);
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
         let id = id("/");
-        let to = to_with(0);
+        let to = to_with(QuotaGroup::default());
         let join = |object| fetcher.join(&id, object, &Request::new(()), &to);
 
         let times = over_at(now);
@@ -3140,7 +3135,7 @@ mod tests {
             .write(&id, head(times), Coding::Identity)
             .await
             .unwrap();
-        writer.end(now, || 0).await.unwrap();
+        writer.end(now, QuotaGroup::default).await.unwrap();
         store.mark_failed(&id, now, None);
         let object = |failed| Some(ObjectState { times, failed });
         assert!(join(None).is_none());
@@ -3161,7 +3156,14 @@ mod tests {
         let own = variant("a");
         put(&store, &own, over_at(now), "new").await;
         assert_eq!(store.state(&found), state, "the state alone tells nothing");
-        let join = |id, state| fetcher.join(id, state, &Request::new(()), &to_with(0));
+        let join = |id, state| {
+            fetcher.join(
+                id,
+                state,
+                &Request::new(()),
+                &to_with(QuotaGroup::default()),
+            )
+        };
         assert!(join(&found, state).is_none());
         assert_eq!(fetcher.running(), 0);
         assert!(join(&own, store.state(&own)).is_some_and(|waiting| !waiting.has_joined()));
@@ -3179,7 +3181,7 @@ mod tests {
             running.unstored.remember(&id.key, &id.variant, now);
         };
         unstored(&id);
-        let to = to_with(0);
+        let to = to_with(QuotaGroup::default());
         let join = |state| fetcher.join_or_pass(&id, state, &Request::new(()), &to);
         assert!(matches!(join(None), Some(Joined::IsPassed(_))));
         let times = over_at(now);
@@ -3199,7 +3201,7 @@ mod tests {
         let store = open(&dir, now);
         let fetcher = Fetcher::new(store, Arc::new(move || now), Queue::default());
         let (id, a, b) = (id("/"), variant("a"), variant("b"));
-        let place = running_with(&fetcher, &id, Arc::default(), 0);
+        let place = running_with(&fetcher, &id, Arc::default(), QuotaGroup::default());
         {
             let mut running = fetcher.running.lock();
             let since = now - Duration::from_secs(60);
@@ -3210,7 +3212,7 @@ mod tests {
             };
             fetches[0].again = again;
         }
-        let to = to_with(0);
+        let to = to_with(QuotaGroup::default());
         let join = |id| fetcher.join_or_pass(id, None, &Request::new(()), &to);
         assert!(matches!(join(&id), Some(Joined::IsPassed(_))));
         place.writes(&a.variant, || {});
@@ -3227,7 +3229,7 @@ mod tests {
             let running = fetcher.running.lock();
             running.fetch_for(id).is_some()
         };
-        let place = |id| running_with(&fetcher, id, Arc::default(), 0);
+        let place = |id| running_with(&fetcher, id, Arc::default(), QuotaGroup::default());
         let (a, b) = (variant("a"), variant("b"));
         let of_a = [place(&a), place(&a)];
         let of_b = place(&b);
@@ -3261,7 +3263,7 @@ mod tests {
             }
             let links = [Arc::new(Link::default()), Arc::default()];
             let places = [(&a, &links[0]), (&b, &links[1])]
-                .map(|(id, link)| running_with(&fetcher, id, link.clone(), 0));
+                .map(|(id, link)| running_with(&fetcher, id, link.clone(), QuotaGroup::default()));
             let mut change = Some(links[1].change().await.unwrap());
 
             let mut purge = pin!(fetcher.purge(&a.key));
@@ -3280,7 +3282,7 @@ mod tests {
             assert_eq!(fetcher.running(), 0);
             let state = store.state(&a);
             assert!(state.is_some());
-            let to = to_with(0);
+            let to = to_with(QuotaGroup::default());
             assert!(fetcher.join(&a, state, &Request::new(()), &to).is_none());
             assert!(fetcher.join(&c, None, &Request::new(()), &to).is_none());
 
@@ -3355,7 +3357,7 @@ mod tests {
         let writer = store.write(id, head(over_at(now)), Coding::Gzip).await;
         let writer = writer.unwrap();
         let object = writer.source();
-        writer.end(now, || 0).await.unwrap();
+        writer.end(now, QuotaGroup::default).await.unwrap();
         object
     }
 
@@ -3401,7 +3403,7 @@ mod tests {
         let now = SystemTime::now();
         let store = open(&dir, now);
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
-        let place = |id| running_with(&fetcher, id, Arc::default(), 0);
+        let place = |id| running_with(&fetcher, id, Arc::default(), QuotaGroup::default());
         let (old, a, b) = (id("/"), variant("a"), variant("b"));
         let of = |place: &Place| {
             let running = fetcher.running.lock();
@@ -3466,7 +3468,7 @@ mod tests {
         put(&store, &new, over_at(now), "new").await;
 
         let link = Arc::new(Link::default());
-        let place = running_with(&fetcher, &a, link.clone(), 0);
+        let place = running_with(&fetcher, &a, link.clone(), QuotaGroup::default());
         let headers = HeaderMap::new();
         // The refresh does not end before this is dropped.
         let changing = link.changing.lock().await;
@@ -3474,7 +3476,7 @@ mod tests {
         let look = async {
             yield_now().await;
             assert_eq!(fetcher.names(&a.key), Names::default(), "it brings a list");
-            let to = to_with(0);
+            let to = to_with(QuotaGroup::default());
             let started = fetcher.join(&new, store.state(&new), &Request::new(()), &to);
             assert!(started.is_some_and(|waiting| !waiting.has_joined()));
             drop(changing);
@@ -3491,13 +3493,13 @@ mod tests {
         let store = open(&dir, now);
         let fetcher = Fetcher::new(store.clone(), Arc::new(move || now), Queue::default());
         let (old, a, b) = (id("/"), variant("a"), variant("b"));
-        let to = to_with(0);
+        let to = to_with(QuotaGroup::default());
         let join = |id: &ObjectId| fetcher.join(id, store.state(id), &Request::new(()), &to);
         let has_started = |waiting: Option<Waiting>| waiting.map(|waiting| !waiting.has_joined());
 
         put(&store, &old, over_at(now), "old").await;
         assert_eq!(has_started(join(&b)), None, "the store has no names");
-        let place = running_with(&fetcher, &old, Arc::default(), 0);
+        let place = running_with(&fetcher, &old, Arc::default(), QuotaGroup::default());
         place.writes(&a.variant, || {});
         assert_eq!(has_started(join(&old)), None, "the head has names");
         assert_eq!(has_started(join(&a)), Some(false));

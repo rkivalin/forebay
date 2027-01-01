@@ -29,12 +29,14 @@ use crate::{
         NotStored, Timeouts, UpstreamBody, add_date, ask_for, has_unknown_coding,
     },
     forms::Queue,
+    index::QuotaGroup,
     metrics::{CacheResult, RouteCounts, Routes, Text},
     policy::{
         self, AskedCodings, Coding, Key, LookedUpPass, Names, ObjectDecision, ObjectId,
         ObjectState, Part, PartDecision, PassReason, RequestDecision, RouteTimes, StaleReason,
         UnansweredDecision,
     },
+    quota::Quota,
     route,
     store::{Reader, Store},
     token::Token,
@@ -123,6 +125,8 @@ pub struct Body {
 #[derive(Default)]
 struct Rules {
     routes: Vec<Route>,
+    /// That of the objects of each route.
+    groups: Vec<QuotaGroup>,
     upstreams: Upstreams,
     counts: Routes,
     /// Without it nothing can be purged.
@@ -132,12 +136,17 @@ struct Rules {
 impl Rules {
     /// An address, a probe or a label of a route that `known` has too goes on with
     /// what is known of it.
-    fn new(routes: Vec<Route>, purge_token: Option<Token>, known: &Self) -> Self {
+    fn new(routes: Vec<Route>, purge_token: Option<Token>, store: &Store, known: &Self) -> Self {
+        let groups = routes
+            .iter()
+            .map(|route| store.group(route.quota.as_deref()));
+        let groups = groups.collect();
         let of_routes = routes.iter().map(|route| &route.upstream);
         Self {
             upstreams: Upstreams::new(of_routes, &known.upstreams),
             counts: Routes::new(routes.iter().map(route::label), &known.counts),
             routes,
+            groups,
             purge_token,
         }
     }
@@ -162,13 +171,7 @@ impl Rules {
             late_after: route.late_after,
         };
         let upstream = self.upstreams.of_route(at).clone();
-        let to = Destination::new(
-            host_for_all,
-            upstream,
-            times,
-            timeouts,
-            route.eviction_order,
-        );
+        let to = Destination::new(host_for_all, upstream, times, timeouts, self.groups[at]);
         Some((to, self.counts.counts(at).clone()))
     }
 
@@ -200,8 +203,9 @@ impl Handler {
         clock: Clock,
         forms: Queue,
     ) -> Self {
+        let rules = Rules::new(routes, purge_token, &store, &Rules::default());
         Self {
-            rules: RwLock::new(Arc::new(Rules::new(routes, purge_token, &Rules::default()))),
+            rules: RwLock::new(Arc::new(rules)),
             unrouted: Arc::default(),
             fetcher: Fetcher::new(store.clone(), clock.clone(), forms.clone()),
             forms,
@@ -215,10 +219,12 @@ impl Handler {
     /// token. What is in progress ends by the route that it began with, and a
     /// request that joins a fetch from before gets the response of that. An
     /// address, a probe or a route that was there before, by what the metrics call
-    /// it, keeps what is known of it, and a probe that is no longer there ends.
-    pub fn change(&self, routes: Vec<Route>, purge_token: Option<Token>) {
+    /// it, keeps what is known of it, and a probe that is no longer there ends. The
+    /// quotas are these from here on, also for what is in progress.
+    pub fn change(&self, routes: Vec<Route>, quotas: &[Quota], purge_token: Option<Token>) {
+        self.store.set_quotas(quotas);
         let mut rules = self.rules.write().unwrap_or_else(PoisonError::into_inner);
-        *rules = Arc::new(Rules::new(routes, purge_token, &rules));
+        *rules = Arc::new(Rules::new(routes, purge_token, &self.store, &rules));
     }
 
     /// The metrics, as text.
@@ -370,8 +376,7 @@ impl Handler {
             };
             let mut has_no_form = false;
             if let Some(object) = object
-                && let Some((reader, decision)) =
-                    self.read(&id, object, now, to.eviction_order).await
+                && let Some((reader, decision)) = self.read(&id, object, now, to.group).await
             {
                 // When the store or the list has changed, a fetch or a purge has
                 // just ended or a head has come, and when a purge runs, the object
@@ -570,14 +575,14 @@ impl Handler {
         id: &ObjectId,
         state: ObjectState,
         now: SystemTime,
-        eviction_order: i32,
+        group: QuotaGroup,
     ) -> Option<(Reader, ObjectDecision)> {
         if policy::decide_object(&state, now) == ObjectDecision::NeedsFetch {
             return None;
         }
         // The store has logged an error.
         let reader = self.store.read(id).await.unwrap_or_default()?;
-        self.store.mark_used(id, now, eviction_order);
+        self.store.mark_used(id, now, group);
         // It may have been replaced since.
         let times = reader.head().times;
         let decision = policy::decide_object(&ObjectState { times, ..state }, now);
@@ -1370,6 +1375,7 @@ mod tests {
             dir.path(),
             u64::MAX,
             NOW,
+            &[],
             |_| None,
             coding,
             |_, _| None::<()>,
@@ -1406,6 +1412,7 @@ mod tests {
             dir.path(),
             u64::MAX,
             NOW,
+            &[],
             |_| None,
             coding,
             |_, _| None::<()>,
@@ -1418,7 +1425,7 @@ mod tests {
         in_gzip.headers.insert(header::CONTENT_LENGTH, 7.into());
         let mut writer = store.write(&id(&key), in_gzip, Coding::Gzip).await.unwrap();
         writer.write("in gzip".into()).await.unwrap();
-        writer.end(NOW, || 0).await.unwrap();
+        writer.end(NOW, QuotaGroup::default).await.unwrap();
         add_form(&store, &key, Coding::Identity, "the whole text").await;
         add_form(&store, &key, Coding::Brotli, "small").await;
 

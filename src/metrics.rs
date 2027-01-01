@@ -391,6 +391,24 @@ impl Text {
         ] {
             self.single(name, "gauge", help, value);
         }
+        let mut quotas = store.quota_sizes();
+        quotas.sort_unstable();
+        let mut family = self.family(
+            "forebay_quota_bytes",
+            "gauge",
+            "Bytes of the files that count to a quota.",
+        );
+        for (name, bytes, _) in &quotas {
+            family.sample(&[("quota", name)], bytes);
+        }
+        let mut family = self.family(
+            "forebay_quota_size_bytes",
+            "gauge",
+            "Bytes that the files of a quota may have before they compete for room.",
+        );
+        for (name, _, size) in &quotas {
+            family.sample(&[("quota", name)], size);
+        }
         self.single(
             "forebay_store_evicted_objects_total",
             "counter",
@@ -559,6 +577,7 @@ mod tests {
 
     use crate::{
         forms::next_form,
+        index::QuotaGroup,
         policy::{Coding, Key, ObjectId, Times},
         store::Head,
     };
@@ -740,7 +759,7 @@ forebay_build_info{version="0.143"} 1
     async fn the_objects_that_wait_for_a_form_are_told_while_they_do() {
         let dir = TempDir::new().unwrap();
         let (now, coding) = (SystemTime::now(), |_: &Head| Some(Coding::Identity));
-        let opened = Store::open(dir.path(), u64::MAX, now, |_| None, coding, next_form);
+        let opened = Store::open(dir.path(), u64::MAX, now, &[], |_| None, coding, next_form);
         let (store, _) = opened.unwrap();
         // No job takes them from here.
         let queue = Queue::default();
@@ -761,7 +780,7 @@ forebay_build_info{version="0.143"} 1
             let id = ObjectId::without_names(Key::new("www.example.com", path));
             let mut writer = store.write(&id, head, Coding::Identity).await.unwrap();
             writer.write(vec![b'a'; 1000].into()).await.unwrap();
-            writer.end(now, || 0).await.unwrap();
+            writer.end(now, QuotaGroup::default).await.unwrap();
             queue.add(&id, &store.read(&id).await.unwrap().unwrap());
         }
         let expected = r#"# HELP forebay_forms_queued Objects that wait for a form.

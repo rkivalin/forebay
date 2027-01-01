@@ -219,29 +219,41 @@ async fn a_start_with_a_smaller_size_makes_room_before_it_listens() {
     }
 }
 
-/// A route to `origin` for each path, with its `eviction_order`.
-fn ordered(origin: &Origin, routes: &[(&str, i32)]) -> String {
-    let route = |(path, order): &(&str, i32)| {
+/// Quotas, each with its `size`, and a route to `origin` for each path, with the
+/// quota that it names, if that is no empty text.
+struct Quotas<'a> {
+    quotas: &'a [(&'a str, &'a str)],
+    routes: &'a [(&'a str, &'a str)],
+}
+
+impl Quotas<'_> {
+    fn text(&self, origin: &Origin) -> String {
         let upstream = origin.address();
-        format!(
-            "[[route]]\npath = \"{path}\"\nupstream = \"{upstream}\"\neviction_order = {order}\n"
-        )
-    };
-    routes.iter().map(route).collect()
-}
+        let mut text = String::new();
+        for (name, size) in self.quotas {
+            text += &format!("[quota.{name}]\nsize = \"{size}\"\n");
+        }
+        for (path, quota) in self.routes {
+            text += &format!("[[route]]\npath = \"{path}\"\nupstream = \"{upstream}\"\n");
+            if !quota.is_empty() {
+                text += &format!("quota = \"{quota}\"\n");
+            }
+        }
+        text
+    }
 
-/// Starts forebay on a directory of its own with room for nine objects.
-async fn start_ordered(origin: &Origin, routes: &[(&str, i32)]) -> Forebay {
-    let dir = TempDir::new().unwrap();
-    start_with(dir, TestClock::new(), "100kB", &ordered(origin, routes)).await
-}
+    /// Starts forebay on a directory of its own with room for nine objects.
+    async fn start(&self, origin: &Origin) -> Forebay {
+        let dir = TempDir::new().unwrap();
+        start_with(dir, TestClock::new(), "100kB", &self.text(origin)).await
+    }
 
-/// Has a forebay of `start_ordered` read these routes again.
-fn reload(forebay: &Forebay, origin: &Origin, routes: &[(&str, i32)]) {
-    let listen = "127.0.0.1:0".parse().unwrap();
-    let routes = ordered(origin, routes);
-    let config = config(listen, forebay.dir.path(), "100kB", &routes);
-    forebay.reload_file(&config).unwrap();
+    /// Has a forebay that `start` started read these again.
+    fn reload(&self, forebay: &Forebay, origin: &Origin) {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let config = config(listen, forebay.dir.path(), "100kB", &self.text(origin));
+        forebay.reload_file(&config).unwrap();
+    }
 }
 
 /// Which of `uris` have an object, and nothing else has. Another forebay says
@@ -262,53 +274,75 @@ async fn left<'a>(forebay: Forebay, origin: &mut Origin, uris: &[&'a str]) -> Ve
 }
 
 #[tokio::test]
-async fn the_objects_of_the_lower_number_go_first_though_they_were_used_last() {
+async fn routes_that_share_a_quota_lose_nothing_while_another_stores_much() {
     let mut origin = Origin::start().await;
-    let forebay = start_ordered(&origin, &[("/low", -1), ("/high", 1)]).await;
+    let quotas = Quotas {
+        quotas: &[("sites", "35kB")],
+        routes: &[("/a", "sites"), ("/b", "sites"), ("/", "")],
+    };
+    let forebay = quotas.start(&origin).await;
     let uris = [
-        "/high/0", "/high/1", "/high/2", "/high/3", "/high/4", "/low/0", "/low/1", "/low/2",
-        "/low/3", "/high/5",
-    ];
-    for uri in &uris[..9] {
-        store(&forebay, &mut origin, uri).await;
-    }
-    // Among them the one used longest ago goes first.
-    for uri in ["/low/0", "/low/2"] {
-        forebay.clock.advance(1);
-        assert!(is_hit(&forebay, &mut origin, uri).await);
-    }
-    store(&forebay, &mut origin, "/high/5").await;
-    let mut expected = uris.to_vec();
-    expected.retain(|uri| !["/low/1", "/low/3"].contains(uri));
-    assert_eq!(left(forebay, &mut origin, &uris).await, expected);
-}
-
-#[tokio::test]
-async fn a_route_with_the_lowest_number_keeps_nothing_while_another_fills_the_cache() {
-    let mut origin = Origin::start().await;
-    let forebay = start_ordered(&origin, &[("/low", -1), ("/", 0)]).await;
-    let uris = [
-        "/0", "/1", "/2", "/3", "/4", "/5", "/6", "/7", "/low/0", "/low/1", "/low/2", "/low/3",
+        "/a/0", "/b/0", "/a/1", "/0", "/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8", "/9",
     ];
     for uri in uris {
         store(&forebay, &mut origin, uri).await;
     }
-    assert_eq!(left(forebay, &mut origin, &uris).await, uris[..8]);
+    let expected = [&uris[..3], &uris[7..]].concat();
+    assert_eq!(left(forebay, &mut origin, &uris).await, expected[..]);
 }
 
 #[tokio::test]
-async fn the_order_holds_after_a_restart_and_what_no_route_takes_goes_first() {
+async fn a_group_over_its_quota_loses_what_was_used_longest_ago_and_keeps_the_rest() {
     let mut origin = Origin::start().await;
-    let routes = [("/none", 9), ("/high", 1), ("/low", -1)];
-    let forebay = start_ordered(&origin, &routes).await;
+    let quotas = Quotas {
+        quotas: &[("sites", "35kB")],
+        routes: &[("/site", "sites"), ("/", "")],
+    };
+    let forebay = quotas.start(&origin).await;
+    // The files of an old version and then those of a new one.
+    let uris = [
+        "/site/old/0",
+        "/site/old/1",
+        "/0",
+        "/1",
+        "/site/new/0",
+        "/site/new/1",
+        "/site/new/2",
+        "/2",
+        "/3",
+        "/4",
+        "/5",
+        "/6",
+        "/7",
+        "/8",
+    ];
+    for uri in uris {
+        store(&forebay, &mut origin, uri).await;
+    }
+    // The old ones go before those that were used later, and no new one goes.
+    let expected = [&uris[4..7], &uris[9..]].concat();
+    assert_eq!(left(forebay, &mut origin, &uris).await, expected[..]);
+}
+
+#[tokio::test]
+async fn the_quotas_hold_after_a_restart_and_what_no_route_takes_goes_first() {
+    let mut origin = Origin::start().await;
+    let quotas = Quotas {
+        quotas: &[("sites", "24kB")],
+        routes: &[("/none", "sites"), ("/site", "sites"), ("/", "")],
+    };
+    let forebay = quotas.start(&origin).await;
     // The first that is stored is of those that stay.
-    let uris = [
-        "/high/0", "/high/1", "/low/0", "/low/1", "/none/0", "/none/1",
-    ];
+    let uris = ["/site/0", "/site/1", "/0", "/1", "/none/0", "/none/1"];
     for uri in uris {
         store(&forebay, &mut origin, uri).await;
     }
-    let routes = ordered(&origin, &routes[1..]);
+    let routes = Quotas {
+        quotas: quotas.quotas,
+        // Nothing but a prefix of their paths takes these.
+        routes: &[("/site", "sites"), ("/0", ""), ("/1", "")],
+    };
+    let routes = routes.text(&origin);
     let forebay = restart_with(forebay, "50kB", &routes).await;
     assert_eq!(object_files(forebay.dir.path()).len(), 4);
     for uri in &uris[..4] {
@@ -319,20 +353,70 @@ async fn the_order_holds_after_a_restart_and_what_no_route_takes_goes_first() {
 }
 
 #[tokio::test]
-async fn an_object_gets_a_new_number_with_the_next_request_for_it() {
+async fn an_object_leaves_the_quota_that_its_route_names_no_more_with_the_next_request() {
     let mut origin = Origin::start().await;
-    let forebay = start_ordered(&origin, &[("/a", 1), ("/", 0)]).await;
+    let quotas = [("sites", "35kB")];
+    let before = Quotas {
+        quotas: &quotas,
+        routes: &[("/a", "sites"), ("/", "")],
+    };
+    let after = Quotas {
+        quotas: &quotas,
+        routes: &[("/a", ""), ("/b", "sites"), ("/", "")],
+    };
+    let forebay = before.start(&origin).await;
     let uris = [
-        "/a/1", "/2", "/a/0", "/3", "/4", "/5", "/6", "/7", "/8", "/9",
+        "/a/0", "/a/1", "/0", "/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8", "/9", "/10", "/11",
+        "/12", "/13",
     ];
-    for uri in &uris[..9] {
+    for uri in &uris[..2] {
         store(&forebay, &mut origin, uri).await;
     }
-    reload(&forebay, &origin, &[("/a", -1), ("/", 0)]);
+    after.reload(&forebay, &origin);
     forebay.clock.advance(1);
     assert!(is_hit(&forebay, &mut origin, "/a/1").await);
-    store(&forebay, &mut origin, "/9").await;
-    assert_eq!(left(forebay, &mut origin, &uris).await, uris[2..]);
+    for uri in &uris[2..] {
+        store(&forebay, &mut origin, uri).await;
+    }
+    let expected = [&uris[..1], &uris[9..]].concat();
+    assert_eq!(left(forebay, &mut origin, &uris).await, expected[..]);
+}
+
+#[tokio::test]
+async fn a_reload_removes_nothing_and_its_quotas_hold_for_the_next_removal() {
+    for (what, quotas, routes, keeps) in [
+        ("stays", ("sites", "35kB"), "sites", true),
+        ("is smaller", ("sites", "15kB"), "sites", false),
+        ("has another name", ("other", "35kB"), "other", false),
+        ("is named by no route", ("sites", "35kB"), "", false),
+    ] {
+        let mut origin = Origin::start().await;
+        let before = Quotas {
+            quotas: &[("sites", "35kB")],
+            routes: &[("/a", "sites"), ("/", "")],
+        };
+        let forebay = before.start(&origin).await;
+        let uris = [
+            "/a/0", "/a/1", "/a/2", "/0", "/1", "/2", "/3", "/4", "/5", "/6",
+        ];
+        for uri in &uris[..9] {
+            store(&forebay, &mut origin, uri).await;
+        }
+        let after = Quotas {
+            quotas: &[quotas],
+            routes: &[("/a", routes), ("/", "")],
+        };
+        after.reload(&forebay, &origin);
+        assert_eq!(object_files(forebay.dir.path()).len(), 9, "{what}");
+        store(&forebay, &mut origin, "/6").await;
+        let expected = if keeps {
+            [&uris[..3], &uris[5..]].concat()
+        } else {
+            uris[2..].to_vec()
+        };
+        let left = left(forebay, &mut origin, &uris).await;
+        assert_eq!(left, expected, "a quota that {what}");
+    }
 }
 
 /// A response that says what is done once it is stale.
@@ -345,16 +429,19 @@ fn short(cache_control: &'static str) -> Response<Body> {
 }
 
 #[tokio::test]
-async fn an_object_keeps_its_number_when_a_fetch_for_it_fails() {
+async fn an_object_keeps_its_quota_when_a_fetch_for_it_fails() {
     let mut origin = Origin::start().await;
-    let routes = [("/low", -1), ("/high", 1), ("/", 0)];
-    let forebay = start_ordered(&origin, &routes).await;
+    let quotas = Quotas {
+        quotas: &[("sites", "15kB")],
+        routes: &[("/site", "sites"), ("/", "")],
+    };
+    let forebay = quotas.start(&origin).await;
     let uris = [
-        "/low", "/1", "/high", "/2", "/3", "/4", "/5", "/6", "/7", "/8",
+        "/other", "/1", "/site", "/2", "/3", "/4", "/5", "/6", "/7", "/8",
     ];
     let mut client = Client::connect(forebay.address()).await;
     for status in [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE] {
-        for uri in ["/low", "/high"] {
+        for uri in ["/other", "/site"] {
             let mut answer = short("max-age=60, stale-if-error=3600");
             *answer.status_mut() = status;
             let response = exchange(&mut client, &mut origin, get(uri), answer).await;
@@ -371,7 +458,7 @@ async fn an_object_keeps_its_number_when_a_fetch_for_it_fails() {
 }
 
 #[tokio::test]
-async fn a_fetch_gives_its_object_the_number_of_the_last_request_for_it() {
+async fn a_fetch_gives_its_object_the_quota_of_the_last_request_for_it() {
     let waits = "max-age=60";
     let in_background = "max-age=60, stale-while-revalidate=60";
     let on_failure = "max-age=60, stale-if-error=3600";
@@ -393,12 +480,15 @@ async fn a_fetch_gives_its_object_the_number_of_the_last_request_for_it() {
         ),
     ] {
         let mut origin = Origin::start().await;
-        let (before, after) = ([("/a", 1), ("/", 0)], [("/a", -1), ("/", 0)]);
-        let forebay = start_ordered(&origin, &before).await;
-        let uris = ["/a", "/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8", "/9"];
-        for uri in &uris[1..9] {
-            store(&forebay, &mut origin, uri).await;
-        }
+        let before = Quotas {
+            quotas: &[],
+            routes: &[("/", "")],
+        };
+        let after = Quotas {
+            quotas: &[("sites", "15kB")],
+            routes: &[("/a", "sites"), ("/", "")],
+        };
+        let forebay = before.start(&origin).await;
         let mut client = Client::connect(forebay.address()).await;
         let first = exchange(&mut client, &mut origin, get("/a"), short(cache_control)).await;
         client::body(first).await.unwrap();
@@ -414,7 +504,7 @@ async fn a_fetch_gives_its_object_the_number_of_the_last_request_for_it() {
         if what.ends_with("is joined") {
             responses.extend(send_all(&forebay, [get("/a")]).await);
         }
-        reload(&forebay, &origin, &after);
+        after.reload(&forebay, &origin);
         responses.extend(send_all(&forebay, [get("/a")]).await);
         origin.request().await.answer(answer);
         for response in responses {
@@ -423,8 +513,12 @@ async fn a_fetch_gives_its_object_the_number_of_the_last_request_for_it() {
         forebay.no_fetch_runs().await;
         origin.got_nothing();
 
-        store(&forebay, &mut origin, "/9").await;
+        let uris = ["/a", "/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8", "/9"];
+        for uri in &uris[1..] {
+            store(&forebay, &mut origin, uri).await;
+        }
         let left = left(forebay, &mut origin, &uris).await;
-        assert_eq!(left, uris[2..], "a fetch that {what}");
+        let expected = [&uris[..1], &uris[3..]].concat();
+        assert_eq!(left, expected, "a fetch that {what}");
     }
 }

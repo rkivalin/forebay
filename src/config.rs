@@ -37,12 +37,14 @@ pub struct Config {
     pub purge: Option<Purge>,
     /// Without it forebay tells no metrics.
     pub metrics: Option<Metrics>,
+    /// The quotas by their names.
+    pub quotas: BTreeMap<String, Quota>,
     /// The routes in the order of the file. There is at least one.
     pub routes: Vec<Route>,
 }
 
-/// The file as it is written. A route may name an upstream there that the file
-/// does not have.
+/// The file as it is written. A route may name an upstream or a quota there that
+/// the file does not have.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
@@ -50,6 +52,8 @@ struct File {
     cache: Cache,
     purge: Option<Purge>,
     metrics: Option<Metrics>,
+    #[serde(default, rename = "quota", deserialize_with = "quotas")]
+    quotas: BTreeMap<String, Quota>,
     #[serde(default, rename = "upstream", deserialize_with = "upstreams")]
     upstreams: BTreeMap<String, Upstream>,
     #[serde(rename = "route", deserialize_with = "routes")]
@@ -87,6 +91,23 @@ pub struct Metrics {
     /// The address of their listener. It is another than that of the requests,
     /// unless the port is 0.
     pub listen: SocketAddr,
+}
+
+/// Space of the cache that the objects of some routes are sure of.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "a table with a name, as in `[quota.NAME]`"
+)]
+pub struct Quota {
+    /// The sizes of their files together that it has room for, in bytes. It is
+    /// above zero.
+    #[serde(deserialize_with = "size")]
+    pub size: u64,
+    /// The size of the largest file that counts to it, in bytes. It is above zero.
+    /// `None` has files of every size count.
+    #[serde(default, deserialize_with = "max_object")]
+    pub max_object: Option<u64>,
 }
 
 /// Which requests go to an upstream, and by what rules.
@@ -129,10 +150,10 @@ pub struct Route<U = Upstream> {
     /// default. It is above zero.
     #[serde(default, deserialize_with = "late_after")]
     pub late_after: Option<Duration>,
-    /// Whose objects go first when room is needed: those of the route with the
-    /// lowest number.
-    #[serde(default, deserialize_with = "eviction_order")]
-    pub eviction_order: i32,
+    /// The name of the quota that its objects count to, if any. The configuration
+    /// has it.
+    #[serde(default, deserialize_with = "quota")]
+    pub quota: Option<String>,
 }
 
 impl<U> Route<U> {
@@ -149,7 +170,7 @@ impl<U> Route<U> {
             head_timeout: self.head_timeout,
             body_timeout: self.body_timeout,
             late_after: self.late_after,
-            eviction_order: self.eviction_order,
+            quota: self.quota,
         }
     }
 }
@@ -330,16 +351,24 @@ impl FromStr for Config {
         }
         let mut routes = Vec::new();
         for route in file.routes {
+            let number = routes.len() + 1;
+            if let Some(quota) = &route.quota
+                && !file.quotas.contains_key(quota)
+            {
+                return Err(de::Error::custom(format!(
+                    "`quota` of route {number} is {quota:?}, and the file has no \
+                     `[quota.{quota}]`"
+                )));
+            }
             let upstream = match &route.upstream {
                 UpstreamOfRoute::Addresses(addresses) => Upstream::of_addresses(addresses.clone()),
                 UpstreamOfRoute::Name(name) => {
                     let named = file.upstreams.get(name).cloned();
                     named.ok_or_else(|| {
                         de::Error::custom(format!(
-                            "`upstream` of route {} is {name:?}, and the file has no \
+                            "`upstream` of route {number} is {name:?}, and the file has no \
                              `[upstream.{name}]`: a text without a colon is the name of an \
-                             upstream, and {NEEDS_PORT}",
-                            routes.len() + 1
+                             upstream, and {NEEDS_PORT}"
                         ))
                     })?
                 }
@@ -351,6 +380,7 @@ impl FromStr for Config {
             cache: file.cache,
             purge: file.purge,
             metrics: file.metrics,
+            quotas: file.quotas,
             routes,
         })
     }
@@ -397,51 +427,80 @@ fn routes<'de, D: Deserializer<'de>>(
 fn upstreams<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<String, Upstream>, D::Error> {
-    deserializer.deserialize_map(Upstreams)
+    deserializer.deserialize_map(Blocks {
+        key: "upstream",
+        one: "an upstream",
+        read: |name, block: UpstreamBlock| block.named(name),
+    })
 }
 
-struct Upstreams;
+fn quotas<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, Quota>, D::Error> {
+    deserializer.deserialize_map(Blocks {
+        key: "quota",
+        one: "a quota",
+        read: |_, quota| Ok(quota),
+    })
+}
 
-impl<'de> Visitor<'de> for Upstreams {
-    type Value = BTreeMap<String, Upstream>;
+/// Reads all blocks `[KEY.NAME]` of one key, each of which is written as a `B` and
+/// gives a `T`.
+struct Blocks<B, T> {
+    key: &'static str,
+    /// What an error calls that which a block describes.
+    one: &'static str,
+    /// What a block with this name describes, or what is wrong with its keys
+    /// together.
+    read: fn(&str, B) -> Result<T, String>,
+}
+
+impl<'de, B: Deserialize<'de>, T> Visitor<'de> for Blocks<B, T> {
+    type Value = BTreeMap<String, T>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a table for each upstream, as in `[upstream.NAME]`")
+        let key = self.key;
+        write!(f, "a table for each {key}, as in `[{key}.NAME]`")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut blocks: A) -> Result<Self::Value, A::Error> {
-        let mut upstreams = BTreeMap::new();
+        let mut named = BTreeMap::new();
         while let Some(name) = blocks.next_key::<String>()? {
-            let upstream = blocks.next_value_seed(UpstreamNamed(&name))?;
-            upstreams.insert(name, upstream);
+            let block = Block {
+                name: &name,
+                of: &self,
+            };
+            let value = blocks.next_value_seed(block)?;
+            named.insert(name, value);
         }
-        Ok(upstreams)
+        Ok(named)
     }
 }
 
-/// Reads the upstream that has this name, so that an error is one of its block.
-struct UpstreamNamed<'a>(&'a str);
+/// Reads the block that has this name, so that an error is at the block.
+struct Block<'a, B, T> {
+    name: &'a str,
+    of: &'a Blocks<B, T>,
+}
 
-impl<'de> DeserializeSeed<'de> for UpstreamNamed<'_> {
-    type Value = Upstream;
+impl<'de, B: Deserialize<'de>, T> DeserializeSeed<'de> for Block<'_, B, T> {
+    type Value = T;
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Upstream, D::Error> {
-        let Self(name) = self;
-        if !is_upstream_name(name) {
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+        let Self { name, of } = self;
+        if !is_name(name) {
             return Err(de::Error::custom(format!(
-                "{name:?} is no name of an upstream: {NAME_HAS}"
+                "{name:?} is no name of {}: {NAME_HAS}",
+                of.one
             )));
         }
-        let block = UpstreamBlock::deserialize(deserializer)?;
-        block.named(name).map_err(de::Error::custom)
+        (of.read)(name, B::deserialize(deserializer)?).map_err(de::Error::custom)
     }
 }
 
-/// What an error says that the name of an upstream has.
+/// What an error says that the name of an upstream or a quota has.
 const NAME_HAS: &str = "a name has one or more ASCII letters, digits, \"-\" and \"_\", \
                         and nothing else";
 
-fn is_upstream_name(name: &str) -> bool {
+fn is_name(name: &str) -> bool {
     let is_in_name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
     !name.is_empty() && name.bytes().all(is_in_name)
 }
@@ -481,12 +540,30 @@ fn min_free<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error>
     })
 }
 
+fn quota<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    if !is_name(&name) {
+        return Err(de::Error::custom(format!(
+            "`quota` is {name:?}: {NAME_HAS}"
+        )));
+    }
+    Ok(Some(name))
+}
+
+fn max_object<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    size_above_zero("max_object", deserializer).map(Some)
+}
+
 fn size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    size_above_zero("size", deserializer)
+}
+
+fn size_above_zero<'de, D: Deserializer<'de>>(key: &str, deserializer: D) -> Result<u64, D::Error> {
     let size = String::deserialize(deserializer)?;
     let parsed = parse_size(&size).filter(|&size| size > 0);
     parsed.ok_or_else(|| {
         de::Error::custom(format!(
-            "`size` is {size:?}: it must be a whole number above zero with a \
+            "`{key}` is {size:?}: it must be a whole number above zero with a \
              unit, one of kB, MB, GB, TB, KiB, MiB, GiB and TiB, as in \"5GB\""
         ))
     })
@@ -659,7 +736,7 @@ impl<'de> Visitor<'de> for NameOrAddresses {
         if text.contains(':') {
             return addresses("upstream", vec![text.to_owned()]).map(UpstreamOfRoute::Addresses);
         }
-        if !is_upstream_name(text) {
+        if !is_name(text) {
             return Err(E::custom(format!(
                 "`upstream` is {text:?}: a text without a colon is the name of an upstream, \
                  but {NAME_HAS}; {NEEDS_PORT}"
@@ -770,30 +847,6 @@ fn probe_host<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Heade
     Ok(Some(host))
 }
 
-fn eviction_order<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
-    deserializer.deserialize_any(EvictionOrder)
-}
-
-struct EvictionOrder;
-
-impl Visitor<'_> for EvictionOrder {
-    type Value = i32;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "a whole number from {} to {}", i32::MIN, i32::MAX)
-    }
-
-    fn visit_i64<E: de::Error>(self, order: i64) -> Result<i32, E> {
-        i32::try_from(order).map_err(|_| {
-            E::custom(format!(
-                "`eviction_order` is {order}: it must be a whole number from {} to {}",
-                i32::MIN,
-                i32::MAX
-            ))
-        })
-    }
-}
-
 /// Takes one text or a list of them, which may be empty. It holds what an
 /// error says that it takes.
 struct OneOrList(&'static str);
@@ -855,6 +908,10 @@ listen = "127.0.0.1:6081"
 dir = "/var/cache/forebay"
 size = "5GB"
 
+[quota.sites]
+size = "1GB"
+max_object = "20MB"
+
 [purge]
 token_file = "/etc/forebay/purge-token"
 
@@ -878,18 +935,19 @@ probe_interval = "60s"
 [[route]]
 host = "www.example.com"
 upstream = "www"
+quota = "sites"
 
 [[route]]
 host = "files.example.com"
 path = "/pub/"
 upstream = "192.0.2.11:8080"
+quota = "sites"
 
 [[route]]
 host = "mirror.example.com"
 suffix = [".tar.zst", ".tar.zst.sig"]
 upstream = "mirrors"
 lifetime = "365d"
-eviction_order = -1
 
 [[route]]
 host = "mirror.example.com"
@@ -932,6 +990,13 @@ late_after = "8s"
                 metrics: Some(Metrics {
                     listen: "127.0.0.1:6082".parse().unwrap(),
                 }),
+                quotas: BTreeMap::from([(
+                    "sites".to_owned(),
+                    Quota {
+                        size: 1_000_000_000,
+                        max_object: Some(20_000_000),
+                    },
+                )]),
                 routes: vec![
                     Route {
                         host: Some("www.example.com".to_owned()),
@@ -958,7 +1023,7 @@ late_after = "8s"
                         head_timeout: None,
                         body_timeout: None,
                         late_after: None,
-                        eviction_order: 0,
+                        quota: Some("sites".to_owned()),
                     },
                     Route {
                         host: Some("files.example.com".to_owned()),
@@ -978,7 +1043,7 @@ late_after = "8s"
                         head_timeout: None,
                         body_timeout: None,
                         late_after: None,
-                        eviction_order: 0,
+                        quota: Some("sites".to_owned()),
                     },
                     Route {
                         host: Some("mirror.example.com".to_owned()),
@@ -991,7 +1056,7 @@ late_after = "8s"
                         head_timeout: None,
                         body_timeout: None,
                         late_after: None,
-                        eviction_order: -1,
+                        quota: None,
                     },
                     Route {
                         host: Some("mirror.example.com".to_owned()),
@@ -1004,7 +1069,7 @@ late_after = "8s"
                         head_timeout: None,
                         body_timeout: None,
                         late_after: Some(Duration::from_secs(8)),
-                        eviction_order: 0,
+                        quota: None,
                     },
                 ],
             }
@@ -1031,7 +1096,7 @@ late_after = "8s"
         assert_eq!(config.routes[0].head_timeout, None);
         assert_eq!(config.routes[0].body_timeout, None);
         assert_eq!(config.routes[0].late_after, None);
-        assert_eq!(config.routes[0].eviction_order, 0);
+        assert_eq!(config.routes[0].quota, None);
     }
 
     #[test]
@@ -1206,24 +1271,85 @@ late_after = "8s"
     }
 
     #[test]
-    fn an_eviction_order_is_a_whole_number_of_32_bits() {
-        for order in [0, 7, -7, i32::MIN, i32::MAX] {
-            let config = with_key(&format!("eviction_order = {order}")).unwrap();
-            assert_eq!(config.routes[1].eviction_order, order);
-        }
-        let range = "a whole number from -2147483648 to 2147483647";
-        for (value, expected) in [
-            ("2147483648", "`eviction_order` is 2147483648: it must be"),
-            ("-2147483649", "`eviction_order` is -2147483649: it must be"),
-            ("\"1\"", "invalid type: string \"1\", expected"),
-            ("1.0", "invalid type: floating point `1.0`, expected"),
-            ("[1]", "invalid type: sequence, expected"),
+    fn a_quota_has_a_size_and_may_have_a_largest_object() {
+        let with_quotas = |quotas: &str| {
+            let from = "[quota.sites]\nsize = \"1GB\"\nmax_object = \"20MB\"";
+            assert!(EXAMPLE.contains(from));
+            EXAMPLE.replacen(from, quotas, 1).parse::<Config>()
+        };
+        let text = r#"
+            [quota.sites]
+            size = "2TB"
+            [quota.A-b_9]
+            size = "1kB"
+            max_object = "1KiB"
+        "#;
+        let (a, sites) = ((1000, Some(1024)), (2_000_000_000_000, None));
+        let quota = |(size, max_object)| Quota { size, max_object };
+        let expected = [("A-b_9", quota(a)), ("sites", quota(sites))];
+        let expected = expected.map(|(name, quota)| (name.to_owned(), quota));
+        assert_eq!(with_quotas(text).unwrap().quotas, expected.into());
+
+        let sites = "[quota.sites]\nsize = \"1GB\"\n";
+        let needs = "it must be a whole number above zero with a unit";
+        let name = "a name has one or more ASCII letters, digits, \"-\" and \"_\", and \
+                    nothing else";
+        for (quotas, expected) in [
+            (
+                String::new(),
+                "`quota` of route 1 is \"sites\", and the file has no `[quota.sites]`".to_owned(),
+            ),
+            (
+                "[quota.Sites]\nsize = \"1GB\"".to_owned(),
+                "`quota` of route 1 is \"sites\", and the file has no".to_owned(),
+            ),
+            (
+                "[quota.sites]".to_owned(),
+                "missing field `size`".to_owned(),
+            ),
+            (
+                "[quota.sites]\nsize = \"0GB\"".to_owned(),
+                format!("`size` is \"0GB\": {needs}"),
+            ),
+            (
+                "[quota.sites]\nsize = 5".to_owned(),
+                "invalid type: integer `5`, expected a string".to_owned(),
+            ),
+            (
+                format!("{sites}max_object = \"0MB\""),
+                format!("`max_object` is \"0MB\": {needs}"),
+            ),
+            (
+                format!("{sites}max_object = \"5\""),
+                format!("`max_object` is \"5\": {needs}"),
+            ),
+            (
+                format!("{sites}max = \"5MB\""),
+                "unknown field `max`".to_owned(),
+            ),
+            (
+                format!("{sites}[quota.\"a b\"]\nsize = \"1GB\""),
+                format!("\"a b\" is no name of a quota: {name}"),
+            ),
+            (
+                format!("{sites}[quota.\"\"]\nsize = \"1GB\""),
+                format!("\"\" is no name of a quota: {name}"),
+            ),
+            (
+                format!("{sites}[quota.\u{22}ä\u{22}]\nsize = \"1GB\""),
+                format!("\"ä\" is no name of a quota: {name}"),
+            ),
+            (
+                "[quota]\nsize = \"1GB\"".to_owned(),
+                "expected a table with a name, as in `[quota.NAME]`".to_owned(),
+            ),
+            (
+                format!("{sites}[quota.other]"),
+                "| [quota.other]\n".to_owned(),
+            ),
         ] {
-            let error = with_key(&format!("eviction_order = {value}"));
-            let error = error.unwrap_err().to_string();
-            let expected = format!("{expected} {range}");
+            let error = with_quotas(&quotas).unwrap_err().to_string();
             assert!(error.contains(&expected), "{expected:?} is not in: {error}");
-            assert!(error.contains("eviction_order"), "{error}");
         }
     }
 
@@ -1246,6 +1372,36 @@ late_after = "8s"
     fn check_refused<T: fmt::Debug>(result: Result<T, toml::de::Error>, expected: &str) {
         let error = result.expect_err(expected).to_string();
         assert!(error.contains(expected), "{expected:?} is not in: {error}");
+    }
+
+    #[test]
+    fn a_route_names_one_quota_that_the_file_has() {
+        let config = with_key("quota = \"sites\"");
+        assert!(config.unwrap_err().to_string().contains("duplicate key"));
+        let second = |quota: &str| {
+            let text = EXAMPLE.replace("quota = \"sites\"", "");
+            let path = "path = \"/pub/\"";
+            text.replacen(path, &format!("quota = {quota}"), 1)
+                .parse::<Config>()
+        };
+        let routes = second("\"sites\"").unwrap().routes;
+        let quotas = routes.iter().map(|route| route.quota.as_deref());
+        assert!(quotas.eq([None, Some("sites"), None, None]));
+        for (quota, expected) in [
+            (
+                "\"other\"",
+                "`quota` of route 2 is \"other\", and the file has no `[quota.other]`",
+            ),
+            (
+                "\"\"",
+                "`quota` is \"\": a name has one or more ASCII letters",
+            ),
+            ("\"a b\"", "`quota` is \"a b\": a name has one or more"),
+            ("[\"sites\"]", "invalid type: sequence, expected a string"),
+        ] {
+            let error = second(quota).unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected:?} is not in: {error}");
+        }
     }
 
     #[test]

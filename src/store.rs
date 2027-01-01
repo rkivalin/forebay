@@ -34,11 +34,12 @@ use tokio::{
 };
 
 use crate::{
-    index::{Index, Object, Place, Use, Version},
+    index::{Index, Object, Place, QuotaGroup, Use, Version},
     metrics::{Counter, StoreCounts},
     policy::{
         self, Coding, Form, Key, MAX_VARIANTS, Names, ObjectId, ObjectState, Part, Times, Variant,
     },
+    quota::Quota,
     room::{Lack, Room, Shortage, State, Taken, is_no_room, is_of_a_full_disk},
     trouble::Trouble,
 };
@@ -155,17 +156,18 @@ impl Store {
     /// Opens the store in `dir`, and makes the directory if there is none.
     ///
     /// When the sizes of the objects together pass the size of `room`, the store
-    /// removes objects until they are at nine tenths of it: first those past
-    /// their keep time, then those with the lowest `eviction_order`, and among
-    /// these the ones that were used longest ago. It does so in the same order when
+    /// removes objects until they are at nine tenths of it, in the order of
+    /// [`Ranks::queue`](crate::index::Ranks::queue). It does so in the same order when
     /// less than the `min_free` of `room` is free on the disk, until there is that
     /// and a hundredth of the objects more. It logs how much it removed.
     /// A file that the system does not let it remove is logged and stays, and
     /// the next object goes in its place.
     ///
-    /// Each object that is there gets the `eviction_order` that the function of
-    /// that name gives for the text of its key. One for which that is `None`
-    /// goes before all others. The files do not have the number.
+    /// The store has these `quotas` until it gets [others](Self::set_quotas). Each
+    /// object that is there counts to the one that `quota_of` names for the text of
+    /// its key, if any. One for which that gives `None`, as no route takes its key,
+    /// goes before all others but those past their keep time. The files do not have
+    /// the name.
     ///
     /// `origin_coding` gives the coding that the origin's form of an object has
     /// by its head, or `None` where no object may have it. An object whose first
@@ -190,11 +192,12 @@ impl Store {
     /// logged and left alone, and is not in the store. Then it logs what it
     /// found, and makes room when there is too little. It blocks until all of
     /// this is done.
-    pub fn open<T>(
+    pub fn open<'a, T>(
         dir: &Path,
         room: impl Into<Room>,
         now: SystemTime,
-        eviction_order: impl Fn(&str) -> Option<i32>,
+        quotas: &[Quota],
+        quota_of: impl Fn(&str) -> Option<Option<&'a str>>,
         origin_coding: impl Fn(&Head) -> Option<Coding>,
         choice: impl Fn(&Head, &[Form]) -> Option<T>,
     ) -> io::Result<(Self, Vec<(ObjectId, T)>)> {
@@ -229,6 +232,7 @@ impl Store {
             fs::create_dir_all(dir).map_err(|error| about("make", dir, error))?;
         }
         files.room.check();
+        files.index.set_quotas(quotas);
         let left_over = files.empty_tmp()?;
         let mut chosen = Vec::new();
         let choose = |object: &ObjectFile| {
@@ -238,7 +242,7 @@ impl Store {
                 chosen.extend(key.map(|key| (ObjectId { key, variant }, chosen_for)));
             }
         };
-        let (objects, removed) = files.fill_index(now, eviction_order, origin_coding, choose)?;
+        let (objects, removed) = files.fill_index(now, quota_of, origin_coding, choose)?;
         tracing::info!(
             objects,
             bytes = files.index.size(),
@@ -286,6 +290,26 @@ impl Store {
         self.files.index.count_and_size()
     }
 
+    /// The group of the objects of a route that names this quota or none. It stays
+    /// that of the name, whatever quotas the store has.
+    pub fn group(&self, quota: Option<&str>) -> QuotaGroup {
+        self.files.index.group(quota)
+    }
+
+    /// Has these quotas in place of those that it has. An object counts to the one of
+    /// the same name as before, if there is one, until the next request for it. This
+    /// removes nothing. It may read the whole index, as
+    /// [`Index::set_quotas`] says, and no file.
+    pub fn set_quotas(&self, quotas: &[Quota]) {
+        self.files.index.set_quotas(quotas);
+    }
+
+    /// The name of each quota, with the sizes together of the files that count to it
+    /// and its own size.
+    pub(crate) fn quota_sizes(&self) -> Vec<(String, u64, u64)> {
+        self.files.index.quota_sizes()
+    }
+
     /// What has been counted since the store was opened. A failure is counted where
     /// the system did not do what the store asked of it, and not where a response
     /// did not come to its end. Files that no object has, such as one that was not
@@ -318,10 +342,10 @@ impl Store {
         Some(version.body)
     }
 
-    /// The `eviction_order` that an object has in the index.
+    /// The group that an object has in the index.
     #[cfg(test)]
-    pub fn eviction_order(&self, id: &ObjectId) -> Option<i32> {
-        self.files.index.get(id_of(id))?.eviction_order
+    pub fn group_of(&self, id: &ObjectId) -> Option<QuotaGroup> {
+        self.files.index.get(id_of(id))?.group
     }
 
     /// Has `work` done once, just before the file of an object that is read is
@@ -369,9 +393,9 @@ impl Store {
     }
 
     /// Marks an object, if it is there, as used at `now` by a request whose route
-    /// has this `eviction_order`.
-    pub fn mark_used(&self, id: &ObjectId, now: SystemTime, eviction_order: i32) {
-        self.files.index.mark_used(id_of(id), now, eviction_order);
+    /// has this group.
+    pub fn mark_used(&self, id: &ObjectId, now: SystemTime, group: QuotaGroup) {
+        self.files.index.mark_used(id_of(id), now, group);
     }
 
     /// Gives a reader of an object, or `None` when it is not there. It gives an
@@ -462,8 +486,8 @@ impl Store {
     /// of it, and the origin's in any case.
     ///
     /// The object counts as last used at `now` by a request whose route has the
-    /// `eviction_order` that the function of that name gives, and no fetch for it
-    /// has failed. No use of it is marked while that is called.
+    /// group that the function of that name gives, and no fetch for it has failed.
+    /// No use of it is marked while that is called.
     ///
     /// Where the object is used for less long with the head than with the one that it
     /// has, the head is on the disk when this is done: a power failure brings the
@@ -478,7 +502,7 @@ impl Store {
         head: &Head,
         kept: impl Fn(&[Form]) -> Vec<Coding>,
         now: SystemTime,
-        eviction_order: impl FnOnce() -> i32 + Clone + Send + 'static,
+        group: impl FnOnce() -> QuotaGroup + Clone + Send + 'static,
     ) -> io::Result<Refresh> {
         let value: Arc<[u8]> = encode_attribute(head).into();
         let new_head = Arc::new(head.clone());
@@ -493,7 +517,7 @@ impl Store {
             let (files, file) = (self.files.clone(), current.source.file.clone());
             let (id, value, times) = (id_of(id), value.clone(), head.times);
             let ends_before = times.end_before(&current.head().times);
-            let eviction_order = eviction_order.clone();
+            let group = group.clone();
             let is_set = blocking(move || {
                 #[cfg(test)]
                 files.do_before_change();
@@ -507,7 +531,7 @@ impl Store {
                 if !keeps_all || files.set_attribute(&file, &value).is_err() {
                     return Ok(Some(false));
                 }
-                files.index.refresh(id, times, now, eviction_order);
+                files.index.refresh(id, times, now, group);
                 // While another head is synced, the disk may still have one from
                 // before that is used for longer than both.
                 let is_synced = ends_before || files.syncs.load(Ordering::Acquire) > 0;
@@ -543,7 +567,7 @@ impl Store {
         head: &Head,
         kept: impl Fn(&[Form]) -> Vec<Coding>,
         now: SystemTime,
-        eviction_order: impl FnOnce() -> i32 + Clone + Send + 'static,
+        group: impl FnOnce() -> QuotaGroup + Clone + Send + 'static,
     ) -> Result<(), CopyError> {
         let new_head = Arc::new(head.clone());
         for _ in 0..MAX_TRIES {
@@ -561,10 +585,10 @@ impl Store {
             let mut writer = writer.map_err(CopyError::NotWritten)?;
             writer.copy_all(&refreshed).await?;
             let (id, times) = (id_of(id), head.times);
-            let eviction_order = eviction_order.clone();
+            let group = group.clone();
             let finish = move |file: UnfinishedFile| {
                 file.finish_copy(version, |index| {
-                    index.refresh(id, times, now, eviction_order);
+                    index.refresh(id, times, now, group);
                 })
             };
             let named = writer.end_with(now, finish).await;
@@ -624,7 +648,7 @@ impl Store {
     /// is to have the form, and may be asked again when the object changes
     /// meanwhile.
     ///
-    /// The object keeps its last use, its `eviction_order`, the note of a
+    /// The object keeps its last use, its group, the note of a
     /// failure and the number of its body. Room is made at `now` as after the
     /// [`end`](Writer::end) of a writer. Unless the form is
     /// [added](Addition::Added), the store stays as it was. The file of the form
@@ -901,7 +925,7 @@ impl Writer {
     /// the store any more.
     ///
     /// The object counts as last used at `now` by a request whose route has the
-    /// `eviction_order` that the function of that name gives. That is called when
+    /// group that the function of that name gives. That is called when
     /// the file is on the disk and the object goes into the index, and no use of
     /// the object is marked meanwhile.
     ///
@@ -919,9 +943,9 @@ impl Writer {
     pub async fn end(
         self,
         now: SystemTime,
-        eviction_order: impl FnOnce() -> i32 + Send + 'static,
+        group: impl FnOnce() -> QuotaGroup + Send + 'static,
     ) -> io::Result<()> {
-        self.end_with(now, move |file| file.finish(now, eviction_order))
+        self.end_with(now, move |file| file.finish(now, group))
             .await
     }
 
@@ -1740,10 +1764,10 @@ impl Files {
     /// `found` each object that may stay as far as its file says. An object whose
     /// first form has another coding than `origin_coding` gives for its head may
     /// not.
-    fn fill_index(
+    fn fill_index<'a>(
         &self,
         now: SystemTime,
-        eviction_order: impl Fn(&str) -> Option<i32>,
+        quota_of: impl Fn(&str) -> Option<Option<&'a str>>,
         origin_coding: impl Fn(&Head) -> Option<Coding>,
         mut found: impl FnMut(&ObjectFile),
     ) -> io::Result<(u64, u64)> {
@@ -1767,7 +1791,7 @@ impl Files {
                 };
                 let kept = read.map(|object| {
                     let object = object.filter(is_as_sent)?;
-                    let indexed = self.indexed(&path, &object, now, &eviction_order)?;
+                    let indexed = self.indexed(&path, &object, now, &quota_of)?;
                     Some((object, indexed))
                 });
                 match kept {
@@ -1798,18 +1822,19 @@ impl Files {
 
     /// What the index has of the object in the file at `path`, or `None` when it
     /// may not stay.
-    fn indexed(
+    fn indexed<'a>(
         &self,
         path: &Path,
         file: &ObjectFile,
         now: SystemTime,
-        eviction_order: impl Fn(&str) -> Option<i32>,
+        quota_of: impl Fn(&str) -> Option<Option<&'a str>>,
     ) -> Option<(Place, Object)> {
         let place = place(&file.key, &file.variant);
         let times = file.head.times;
         if path != self.path(place.id) || times.keep <= now {
             return None;
         }
+        let quota = str::from_utf8(&file.key).ok().and_then(quota_of);
         let object = Object {
             size: file.size,
             state: ObjectState {
@@ -1817,7 +1842,7 @@ impl Files {
                 failed: None,
             },
             last_used: times.born,
-            eviction_order: str::from_utf8(&file.key).ok().and_then(eviction_order),
+            group: quota.map(|name| self.index.group(name)),
         };
         Some((place, object))
     }
@@ -1920,7 +1945,7 @@ impl Files {
             return Ok(Ok((path, file)));
         };
         let reserved = self.room.disk().reserve(&file, length).or_else(|error| {
-            // Such as for a quota, which the free space does not show.
+            // Such as for a disk quota, which the free space does not show.
             if !is_of_a_full_disk(&error) || self.removable(copied) < length {
                 return Err(error);
             }
@@ -2282,7 +2307,7 @@ impl UnfinishedFile {
 
     /// Gives the file its name in the store, within a change, and removes what the
     /// key cannot have next to it.
-    fn finish(mut self, now: SystemTime, eviction_order: impl FnOnce() -> i32) -> io::Result<()> {
+    fn finish(mut self, now: SystemTime, group: impl FnOnce() -> QuotaGroup) -> io::Result<()> {
         let size = self.complete()?;
         let files = self.files.clone();
         let _names = files.lock_names();
@@ -2296,7 +2321,7 @@ impl UnfinishedFile {
                     failed: None,
                 },
                 last_used: now,
-                eviction_order: Some(eviction_order()),
+                group: Some(group()),
             });
         self.note_name();
         for id in displaced {
@@ -2990,6 +3015,7 @@ mod tests {
             dir.path(),
             size,
             *NOW,
+            &[],
             |_| None,
             coding_by_header,
             |_, _| None::<()>,
@@ -3048,7 +3074,7 @@ mod tests {
         for part in parts {
             writer.write(Bytes::copy_from_slice(part)).await.unwrap();
         }
-        writer.end(*NOW, || 0).await.unwrap();
+        writer.end(*NOW, QuotaGroup::default).await.unwrap();
     }
 
     /// The next part, or `None` at the end of the body.
@@ -3143,7 +3169,7 @@ mod tests {
             .await
             .unwrap();
         check(&store.files.tmp, 2);
-        writer.end(*NOW, || 0).await.unwrap();
+        writer.end(*NOW, QuotaGroup::default).await.unwrap();
         check(&store.files.objects, 1);
         drop(form);
     }
@@ -3232,21 +3258,22 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         let id = id_of(&key("/"));
+        let [a, b] = ["a", "b"].map(|quota| store.group(Some(quota)));
         let writer = store
             .write(&key("/"), head(), Coding::Identity)
             .await
             .unwrap();
-        writer.end(*NOW, || 7).await.unwrap();
+        writer.end(*NOW, move || a).await.unwrap();
         let object = store.files.index.get(id).unwrap();
         assert_eq!(object.last_used, *NOW);
-        assert_eq!(object.eviction_order, Some(7));
+        assert_eq!(object.group, Some(a));
         let length = fs::metadata(path(&store, &key("/"))).unwrap().len();
         assert_eq!(object.size, length);
 
-        store.mark_used(&key("/"), *NOW + DAY, -7);
+        store.mark_used(&key("/"), *NOW + DAY, b);
         let used = Object {
             last_used: *NOW + DAY,
-            eviction_order: Some(-7),
+            group: Some(b),
             ..object
         };
         assert_eq!(store.files.index.get(id), Some(used));
@@ -3255,29 +3282,30 @@ mod tests {
             ..object
         };
         drop(store);
-        for eviction_order in [Some(3), None] {
+        for quota in [Some(Some("c")), Some(None), None] {
             let store = Store::open(
                 dir.path(),
                 u64::MAX,
                 *NOW,
+                &[],
                 |key| {
                     assert_eq!(key, "www.example.com/");
-                    eviction_order
+                    quota
                 },
                 coding_by_header,
                 |_, _| None::<()>,
             );
+            let store = store.unwrap().0;
             let expected = Object {
-                eviction_order,
+                group: quota.map(|name| store.group(name)),
                 ..born
             };
-            let object = store.unwrap().0.files.index.get(id);
-            assert_eq!(object, Some(expected));
+            assert_eq!(store.files.index.get(id), Some(expected));
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_number_of_an_object_is_asked_for_as_it_goes_into_the_index() {
+    async fn the_group_of_an_object_is_asked_for_as_it_goes_into_the_index() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         let writer = store
@@ -3286,13 +3314,14 @@ mod tests {
             .unwrap();
         let path = path(&store, &key("/"));
         let files = store.files.clone();
-        let order = move || {
+        let of_quota = store.group(Some("a"));
+        let group = move || {
             assert!(path.exists(), "the file has its name");
             assert!(files.index.is_locked(), "no use can be marked");
-            7
+            of_quota
         };
-        writer.end(*NOW, order).await.unwrap();
-        assert_eq!(store.eviction_order(&key("/")), Some(7));
+        writer.end(*NOW, group).await.unwrap();
+        assert_eq!(store.group_of(&key("/")), Some(of_quota));
     }
 
     #[test]
@@ -3314,12 +3343,13 @@ mod tests {
             dir.path(),
             u64::MAX,
             *NOW,
-            |_| Some(1),
+            &[],
+            |_| Some(Some("a")),
             coding_by_header,
             |_, _| None::<()>,
         )
         .unwrap();
-        assert_eq!(store.files.index.get(id).unwrap().eviction_order, None);
+        assert_eq!(store.files.index.get(id).unwrap().group, None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3352,6 +3382,7 @@ mod tests {
             dir.path(),
             u64::MAX,
             *NOW,
+            &[],
             |_| None,
             coding_by_header,
             choice,
@@ -3364,6 +3395,7 @@ mod tests {
             dir.path(),
             size - 1,
             *NOW,
+            &[],
             |_| None,
             coding_by_header,
             choice,
@@ -3416,7 +3448,7 @@ mod tests {
         }
         assert_waits(&mut reader).await;
         assert_eq!(store.state(&key("/")), None);
-        let (end, ended) = tokio::join!(part(&mut reader), writer.end(*NOW, || 0));
+        let (end, ended) = tokio::join!(part(&mut reader), writer.end(*NOW, QuotaGroup::default));
         ended.unwrap();
         assert_eq!(end, None);
         assert_eq!(part(&mut reader).await, None, "the end stays the end");
@@ -3539,7 +3571,7 @@ mod tests {
             }
             writer.write(text.into()).await.unwrap();
         }
-        writer.end(*NOW, || 0).await.unwrap();
+        writer.end(*NOW, QuotaGroup::default).await.unwrap();
         readers.spawn(async move { body(source.reader()).await });
         let bodies = readers.join_all().await;
         assert_eq!(bodies.len(), 10);
@@ -3564,7 +3596,7 @@ mod tests {
         let early = source.reader();
 
         let names = store.files.lock_names();
-        let end = tokio::spawn(writer.end(*NOW, || 0));
+        let end = tokio::spawn(writer.end(*NOW, QuotaGroup::default));
         assert_eq!(body(early).await, b"new");
         let late = source.reader();
         assert_eq!(late.body_length(), Some(3));
@@ -3585,7 +3617,7 @@ mod tests {
             .unwrap();
         let source = writer.source();
         {
-            let mut end = pin!(writer.end(*NOW, || 0));
+            let mut end = pin!(writer.end(*NOW, QuotaGroup::default));
             tokio::select! {
                 biased;
                 _ = &mut end => {}
@@ -3661,7 +3693,7 @@ mod tests {
         }
         assert!(!writer.copy(&mut old).await.unwrap());
         writer.write(" last".into()).await.unwrap();
-        writer.end(*NOW, || 0).await.unwrap();
+        writer.end(*NOW, QuotaGroup::default).await.unwrap();
 
         assert_eq!(part(&mut reader).await.unwrap(), " last");
         let expected = [b"first ", &long[..], b" last"].concat();
@@ -3690,7 +3722,7 @@ mod tests {
             let mut old = old.source().reader();
             copies.spawn(async move {
                 while writer.copy(&mut old).await.unwrap() {}
-                writer.end(*NOW, || 0).await.unwrap();
+                writer.end(*NOW, QuotaGroup::default).await.unwrap();
             });
         }
         copies.join_all().await;
@@ -3722,7 +3754,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         assert!(writer.copy(&mut old).await.is_err());
         assert!(writer.write("more".into()).await.is_err());
-        assert!(writer.end(*NOW, || 0).await.is_err());
+        assert!(writer.end(*NOW, QuotaGroup::default).await.is_err());
         assert!(bounded(reader.part()).await.is_err());
         assert_eq!(store.state(&key("/a")), None);
         assert_eq!(files_in(&store.files.tmp), BTreeSet::new());
@@ -3781,7 +3813,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         writer.file.source.file = source.file.clone();
         assert!(writer.write("more".into()).await.is_err());
-        assert!(writer.end(*NOW, || 0).await.is_err());
+        assert!(writer.end(*NOW, QuotaGroup::default).await.is_err());
         let (body, end) = rest(&mut source.reader()).await;
         assert_eq!(body, b"new");
         assert!(end.is_err());
@@ -3866,7 +3898,7 @@ mod tests {
             let mut writer = store.write(&id, head(), Coding::Identity).await.unwrap();
             writer.write("text".into()).await.unwrap();
             let mut follower = writer.source().reader();
-            writer.end(*NOW, || 0).await.unwrap();
+            writer.end(*NOW, QuotaGroup::default).await.unwrap();
             let mut object = store.read(&id).await.unwrap().unwrap();
             let body = object.body_number().unwrap();
             cut(&store, &id);
@@ -3889,7 +3921,14 @@ mod tests {
                             vec![Coding::Identity]
                         };
                         let head = head();
-                        let copied = store.refresh_by_copy(&id, &object, &head, kept, *NOW, || 0);
+                        let copied = store.refresh_by_copy(
+                            &id,
+                            &object,
+                            &head,
+                            kept,
+                            *NOW,
+                            QuotaGroup::default,
+                        );
                         copied.await.unwrap_err().into()
                     } else {
                         let form = brotli_form(&store, b"brotli").await;
@@ -4055,7 +4094,7 @@ mod tests {
         store.files.room.forget();
         // It is not the system that refuses these.
         writer.write("more".into()).await.unwrap_err();
-        writer.end(*NOW, || 0).await.unwrap_err();
+        writer.end(*NOW, QuotaGroup::default).await.unwrap_err();
         let unfinished = store.write(&id, head(), Coding::Identity).await.unwrap();
         let mut follower = unfinished.source().reader();
         drop(unfinished);
@@ -4092,7 +4131,7 @@ mod tests {
         assert_eq!(failures(&store), (3, 3), "one that cannot be removed");
         let mut writer = store.write(&id, head(), Coding::Identity).await.unwrap();
         writer.write("new".into()).await.unwrap();
-        writer.end(*NOW, || 0).await.unwrap_err();
+        writer.end(*NOW, QuotaGroup::default).await.unwrap_err();
         assert_eq!(failures(&store), (3, 4), "one that does not get its name");
 
         fs::remove_dir_all(&store.files.tmp).unwrap();
@@ -4147,7 +4186,7 @@ mod tests {
                     drop(write);
                 }
                 assert!(writer.write("more".into()).await.is_err());
-                assert!(writer.end(*NOW, || 0).await.is_err());
+                assert!(writer.end(*NOW, QuotaGroup::default).await.is_err());
                 assert_eq!(store.state(&key("/")), None);
             }
         });
@@ -4166,7 +4205,7 @@ mod tests {
             let mut reader = writer.source().reader();
             cut_short(reader.part()).await;
             writer.write("two".into()).await.unwrap();
-            writer.end(*NOW, || 0).await.unwrap();
+            writer.end(*NOW, QuotaGroup::default).await.unwrap();
             assert_eq!(reader.part().await.unwrap().unwrap(), "onetwo");
             assert_eq!(reader.part().await.unwrap(), None);
         });
@@ -4187,7 +4226,7 @@ mod tests {
             header(&writer.file.tmp_path),
             encode_header(meta_length, &[form(Coding::Identity, u64::MAX)])
         );
-        writer.end(*NOW, || 0).await.unwrap();
+        writer.end(*NOW, QuotaGroup::default).await.unwrap();
         assert_eq!(
             header(&path(&store, &key("/"))),
             encode_header(meta_length, &[form(Coding::Identity, 4)])
@@ -4317,7 +4356,7 @@ mod tests {
         // The store does not compare the coding with the headers.
         let mut writer = store.write(&key("/a"), head, Coding::Gzip).await.unwrap();
         writer.write("gzip!".into()).await.unwrap();
-        writer.end(*NOW, || 0).await.unwrap();
+        writer.end(*NOW, QuotaGroup::default).await.unwrap();
         let number = body_number(&store, &key("/a")).await;
         let form = form_in(&store, Coding::Identity, b"body").await;
         let key_a = key("/a");
@@ -4342,12 +4381,13 @@ mod tests {
             .await
             .unwrap();
         writer.write(identity.clone().into()).await.unwrap();
-        writer.end(*NOW, || 7).await.unwrap();
+        writer.end(*NOW, QuotaGroup::default).await.unwrap();
 
         let old = store.read(&key("/")).await.unwrap().unwrap();
         let number = old.body_number().unwrap();
         let form = brotli_form(&store, &brotli).await;
-        store.mark_used(&key("/"), *NOW + DAY, -7);
+        let group = store.group(Some("a"));
+        store.mark_used(&key("/"), *NOW + DAY, group);
         store.mark_failed(&key("/"), *NOW, None);
         let before = index_entry(&store, &key("/"));
         let is_wanted = |new: &Head| *new == head();
@@ -4360,7 +4400,7 @@ mod tests {
         let size = file_length(&store, &key("/"));
         assert_eq!(size, before.size + brotli.len() as u64);
         let expected = Object { size, ..before };
-        assert_eq!(before.eviction_order, Some(-7));
+        assert_eq!(before.group, Some(group));
         assert_eq!(before.state.failed, Some(*NOW));
         assert_eq!(index_entry(&store, &key("/")), expected);
         assert_eq!(store.files.index.size(), size);
@@ -4430,7 +4470,7 @@ mod tests {
             let head = head_in(Coding::Gzip);
             let mut writer = store.write(&key, head, Coding::Gzip).await.unwrap();
             writer.write(bodies[0].into()).await.unwrap();
-            writer.end(*NOW, || 0).await.unwrap();
+            writer.end(*NOW, QuotaGroup::default).await.unwrap();
             let number = body_number(&store, &key).await;
             let made = [Coding::Identity, Coding::Brotli];
             for (coding, body) in made.into_iter().zip(&bodies[1..]) {
@@ -4791,7 +4831,10 @@ mod tests {
             let old = store.read(&id).await.unwrap().unwrap();
             let every = |forms: &[Form]| forms.iter().map(|form| form.coding).collect();
             let used = *NOW + Duration::from_secs(seconds + 1);
-            let given = store.refresh(&id, &old, &new, every, used, move || 7).await;
+            let group = store.group(Some("a"));
+            let given = store
+                .refresh(&id, &old, &new, every, used, move || group)
+                .await;
             let Ok(Refresh::Done(given)) = given else {
                 panic!("the object is not refreshed");
             };
@@ -4799,7 +4842,7 @@ mod tests {
                 size: file_length(&store, &id),
                 state: state(new.times),
                 last_used: used,
-                eviction_order: Some(7),
+                group: Some(group),
             };
             assert_eq!(index_entry(&store, &id), entry);
             let stored = store.read(&id).await.unwrap().unwrap();
@@ -4891,7 +4934,7 @@ mod tests {
         put(&store, &id, head(), &[b"body"]).await;
         let old = store.read(&id).await.unwrap().unwrap();
         let mut work = Some(within(&store, async |store| {
-            store.mark_used(&key("/"), *NOW + DAY, 0);
+            store.mark_used(&key("/"), *NOW + DAY, QuotaGroup::default());
         }));
         store.before_change(move || work.take().unwrap()());
         Way::Copy.give(&store, &old).await.unwrap();
@@ -5131,7 +5174,8 @@ mod tests {
                     let every = |forms: &[Form]| forms.iter().map(|form| form.coding).collect();
                     let head = refreshed_head();
                     let id = key("/");
-                    let copied = store.refresh_by_copy(&id, old, &head, every, *NOW, || 0);
+                    let copied =
+                        store.refresh_by_copy(&id, old, &head, every, *NOW, QuotaGroup::default);
                     copied.await?;
                 }
             }
@@ -5311,7 +5355,7 @@ mod tests {
             .await
             .unwrap();
         let written = writer.source().reader();
-        writer.end(*NOW, || 0).await.unwrap();
+        writer.end(*NOW, QuotaGroup::default).await.unwrap();
         assert_eq!(written.body_number(), None);
         let second = body_number(&store, &key("/")).await;
         assert_ne!(second, first);
@@ -5421,7 +5465,7 @@ mod tests {
         codings: &[Coding],
     ) {
         let kept = |_: &[Form]| codings.to_vec();
-        let copied = store.refresh_by_copy(key, object, &head, kept, *NOW, || 0);
+        let copied = store.refresh_by_copy(key, object, &head, kept, *NOW, QuotaGroup::default);
         copied.await.unwrap();
     }
 
@@ -5441,7 +5485,7 @@ mod tests {
         object: &Reader,
     ) -> io::Result<Refresh> {
         let every = |forms: &[Form]| forms.iter().map(|form| form.coding).collect();
-        let given = store.refresh(id, object, head, every, *NOW, || 0);
+        let given = store.refresh(id, object, head, every, *NOW, QuotaGroup::default);
         given.await
     }
 
@@ -5522,7 +5566,7 @@ mod tests {
 
         assert!(writer.copy(&mut bodies).await.unwrap());
         assert!(!writer.copy(&mut bodies).await.unwrap());
-        writer.end(*NOW, || 0).await.unwrap();
+        writer.end(*NOW, QuotaGroup::default).await.unwrap();
         let (last, end) = rest(&mut second).await;
         end.unwrap();
         second_body.extend(last);
@@ -5577,7 +5621,7 @@ mod tests {
                 }
                 let mut brotli = writer.source().reader().of_form(Coding::Brotli).unwrap();
                 let ended = if is_stored {
-                    writer.end(*NOW, || 0).await
+                    writer.end(*NOW, QuotaGroup::default).await
                 } else {
                     writer.end_without_storing()
                 };
@@ -5660,7 +5704,7 @@ mod tests {
         let first = codings[0];
         let mut writer = store.write(key, head_in(first), first).await.unwrap();
         writer.write(body_in(first).into()).await.unwrap();
-        writer.end(*NOW, || 0).await.unwrap();
+        writer.end(*NOW, QuotaGroup::default).await.unwrap();
         for &coding in &codings[1..] {
             let added = add_in(store, key, coding).await;
             assert_eq!(added.unwrap(), Addition::Added, "{coding:?} of {codings:?}");
@@ -5738,7 +5782,7 @@ mod tests {
             assert_waits(&mut second).await;
             assert_eq!((second.written(), second.body_length()), (3, None));
             writer.write("two".into()).await.unwrap();
-            writer.end(*NOW, || 0).await.unwrap();
+            writer.end(*NOW, QuotaGroup::default).await.unwrap();
             for reader in [first, second] {
                 assert_eq!(reader.forms(), [form(coding, 6)]);
                 assert_eq!(reader.body_length(), Some(6));
@@ -5796,7 +5840,7 @@ mod tests {
             for _ in 0..between {
                 NotModified.happen(&store).await;
             }
-            store.mark_used(&key("/"), *NOW + DAY, -7);
+            store.mark_used(&key("/"), *NOW + DAY, store.group(Some("a")));
             store.mark_failed(&key("/"), *NOW, None);
             let before = index_entry(&store, &key("/"));
             let left = before_changes(&store, &vec![NotModified; during]);
@@ -5888,9 +5932,18 @@ mod tests {
                     let before = tree(dir.path());
                     let id = key("/");
                     let kept = |_: &[Form]| named.clone();
-                    let given = store.refresh(&id, &last, &new_head, kept, *NOW, || 0).await;
+                    let given = store
+                        .refresh(&id, &last, &new_head, kept, *NOW, QuotaGroup::default)
+                        .await;
                     assert!(given.is_err(), "{name} are kept");
-                    let copied = store.refresh_by_copy(&id, &last, &new_head, kept, *NOW, || 0);
+                    let copied = store.refresh_by_copy(
+                        &id,
+                        &last,
+                        &new_head,
+                        kept,
+                        *NOW,
+                        QuotaGroup::default,
+                    );
                     let error = io::Error::from(copied.await.unwrap_err());
                     assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}");
                     assert!(tree(dir.path()) == before, "{name}");
@@ -5909,7 +5962,7 @@ mod tests {
         let head = head_in(Coding::Gzip);
         let mut writer = store.write(&key, head, Coding::Gzip).await.unwrap();
         writer.write(gzip.clone().into()).await.unwrap();
-        writer.end(*NOW, || 0).await.unwrap();
+        writer.end(*NOW, QuotaGroup::default).await.unwrap();
         let number = body_number(&store, &key).await;
         for (coding, body) in [
             (Coding::Identity, &identity[..]),
@@ -5941,7 +5994,7 @@ mod tests {
         assert!(writer.copy(&mut bodies).await.unwrap());
         assert_eq!(written(), [long, long, 6]);
         assert!(!writer.copy(&mut bodies).await.unwrap());
-        writer.end(*NOW, || 0).await.unwrap();
+        writer.end(*NOW, QuotaGroup::default).await.unwrap();
         assert_eq!(lengths(), [Some(long), Some(long), Some(6)]);
         for (reader, expected) in readers.into_iter().zip([&gzip[..], &identity, b"brotli"]) {
             assert!(body(reader).await == expected);
@@ -5999,6 +6052,7 @@ mod tests {
             dir.path(),
             u64::MAX,
             *NOW,
+            &[],
             |_| None,
             coding_by_header,
             |_, _| Some(()),
@@ -6045,6 +6099,7 @@ mod tests {
                 dir.path(),
                 u64::MAX,
                 *NOW,
+                &[],
                 |_| None,
                 origin_coding,
                 |_, _| None::<()>,
@@ -6078,7 +6133,7 @@ mod tests {
             length: None,
         };
         assert_eq!(reader.forms(), [unknown]);
-        writer.end(*NOW, || 0).await.unwrap();
+        writer.end(*NOW, QuotaGroup::default).await.unwrap();
         assert_eq!(reader.forms(), [form(Coding::Identity, 4)]);
     }
 
@@ -6136,7 +6191,7 @@ mod tests {
                 .await
                 .unwrap();
             let source = writer.source();
-            writer.end(*NOW, || 0).await.unwrap();
+            writer.end(*NOW, QuotaGroup::default).await.unwrap();
             check(&dir, "a source", source).await;
             let reader = store.read(&key("/")).await.unwrap().unwrap();
             check(&dir, "a reader", reader).await;
@@ -6154,7 +6209,7 @@ mod tests {
             .unwrap();
         writer.write("new".into()).await.unwrap();
         let source = writer.source();
-        assert!(writer.end(*NOW, || 0).await.is_err());
+        assert!(writer.end(*NOW, QuotaGroup::default).await.is_err());
         assert_eq!(body(source.reader()).await, b"new");
         assert_eq!(store.state(&key("/")), None);
         assert_given_up(&source).await;
@@ -6294,7 +6349,7 @@ mod tests {
                 writer.write(vec![0; change].into()).await.unwrap();
                 changes.spawn(async move {
                     barrier.wait().await;
-                    writer.end(*NOW, || 0).await
+                    writer.end(*NOW, QuotaGroup::default).await
                 });
             }
             for changed in changes.join_all().await {
@@ -6342,6 +6397,7 @@ mod tests {
                 &cache,
                 u64::MAX,
                 *NOW,
+                &[],
                 |_| None,
                 coding_by_header,
                 |_, _| None::<()>,
@@ -6356,6 +6412,7 @@ mod tests {
             &cache,
             u64::MAX,
             *NOW,
+            &[],
             |_| None,
             coding_by_header,
             |_, _| None::<()>,
@@ -6377,6 +6434,7 @@ mod tests {
                     &cache,
                     u64::MAX,
                     *NOW,
+                    &[],
                     |_| None,
                     coding_by_header,
                     |_, _| None::<()>,
@@ -6422,6 +6480,7 @@ mod tests {
                 dir.path(),
                 u64::MAX,
                 *NOW,
+                &[],
                 |_| None,
                 coding_by_header,
                 |_, _| None::<()>,
@@ -6459,6 +6518,7 @@ mod tests {
             dir,
             u64::MAX,
             *NOW,
+            &[],
             |_| None,
             coding_by_header,
             |_, _| None::<()>,
@@ -6490,7 +6550,7 @@ mod tests {
         drop(clone);
         // The writer is still there.
         let store = open(&dir);
-        assert!(writer.end(*NOW, || 0).await.is_err());
+        assert!(writer.end(*NOW, QuotaGroup::default).await.is_err());
         assert_eq!(stored(&store, &key("/")).await.unwrap(), b"old");
     }
 
@@ -6524,7 +6584,7 @@ mod tests {
             read.err().expect("the file is gone"),
         ];
         for writer in writers {
-            errors.push(writer.end(*NOW, || 0).await.unwrap_err());
+            errors.push(writer.end(*NOW, QuotaGroup::default).await.unwrap_err());
         }
         for error in errors {
             assert_eq!(error.to_string(), "the store is closed");
@@ -6561,7 +6621,7 @@ mod tests {
                 // The only thread is busy, so the file does not get its name.
                 let (release, released) = mpsc::channel::<()>();
                 let busy = spawn_blocking(move || released.recv());
-                let mut end = pin!(writer.end(*NOW, || 0));
+                let mut end = pin!(writer.end(*NOW, QuotaGroup::default));
                 tokio::select! {
                     biased;
                     _ = &mut end => panic!("the only thread is busy"),
@@ -6796,7 +6856,7 @@ mod tests {
             .await
             .unwrap();
         writer.write("body".into()).await.unwrap();
-        writer.end(now, || 0).await.unwrap();
+        writer.end(now, QuotaGroup::default).await.unwrap();
     }
 
     /// Which of `SMALL` the store has. Checks that the files are those of the
@@ -6866,7 +6926,7 @@ mod tests {
             put_small(&store, name, head(), after(i)).await;
         }
         for (name, now) in [("/1", 20), ("/0", 21)] {
-            store.mark_used(&key(name), after(now), 0);
+            store.mark_used(&key(name), after(now), QuotaGroup::default());
         }
         put_small(&store, "/a", head(), after(22)).await;
         store.close().await;
@@ -6888,6 +6948,7 @@ mod tests {
                 dir.path(),
                 size * small_size(),
                 after(20),
+                &[],
                 |_| None,
                 coding_by_header,
                 |_, _| None::<()>,
@@ -6897,39 +6958,55 @@ mod tests {
         }
     }
 
-    /// The `eviction_order` of some of `SMALL` in a test.
-    fn order_of(name: &str) -> Option<i32> {
+    /// A quota with room for so many of `SMALL`.
+    fn quota(name: &str, room: u64) -> Quota {
+        Quota {
+            name: name.to_owned(),
+            size: room * small_size(),
+            max_object: u64::MAX,
+        }
+    }
+
+    /// The quota of each of `SMALL` in a test, if its route names one, or `None`
+    /// where it has no route.
+    fn quota_of(name: &str) -> Option<Option<&'static str>> {
         match name {
-            "/2" | "/5" => Some(-1),
+            "/2" | "/5" => Some(None),
             "/4" => None,
-            "/7" => Some(1),
-            _ => Some(0),
+            "/7" => Some(Some("b")),
+            _ => Some(Some("a")),
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn room_is_made_by_the_order_and_then_by_the_use() {
+    async fn a_quota_that_is_not_passed_keeps_what_was_used_longer_ago() {
         let dir = TempDir::new().unwrap();
         let store = open_sized(&dir, 10 * small_size());
-        for (i, name) in SMALL[..10].iter().enumerate() {
+        store.set_quotas(&[quota("a", 8), quota("b", 1)]);
+        for (i, name) in SMALL.iter().enumerate() {
+            if *name == "/a" {
+                // The last use of one without a quota does not keep it.
+                store.mark_used(&key("/2"), after(20), QuotaGroup::default());
+            }
+            let group = store.group(quota_of(name).unwrap_or(Some("a")));
             let mut writer = store
                 .write(&key(name), head(), Coding::Identity)
                 .await
                 .unwrap();
             writer.write("body".into()).await.unwrap();
-            let order = order_of(name).unwrap_or(-2);
-            writer.end(after(i), move || order).await.unwrap();
+            writer.end(after(i), move || group).await.unwrap();
         }
-        // The last use of one of a low number does not keep it.
-        store.mark_used(&key("/2"), after(20), -1);
-        put_small(&store, "/a", head(), after(21)).await;
         store.close().await;
-        let expected = ["/0", "/1", "/2", "/3", "/6", "/7", "/8", "/9", "/a"];
+        let expected = ["/0", "/1", "/3", "/4", "/6", "/7", "/8", "/9", "/a"];
         assert_eq!(left(&store), expected);
+        let sizes = [("a", 8, 8), ("b", 1, 1)].map(|(name, count, size)| {
+            (name.to_owned(), count * small_size(), size * small_size())
+        });
+        assert_eq!(store.quota_sizes(), sizes);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_start_makes_room_by_the_order_that_it_is_given() {
+    async fn a_start_makes_room_by_the_quotas_that_it_is_given() {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         for (i, name) in SMALL.iter().enumerate() {
@@ -6937,15 +7014,17 @@ mod tests {
             put_small(&store, name, Head { times, ..head() }, after(i)).await;
         }
         drop(store);
+        // Three of the first quota make it small enough. In the end both are full.
         let gone = [
-            "/4", "/5", "/2", "/a", "/9", "/8", "/6", "/3", "/1", "/0", "/7",
+            "/4", "/a", "/9", "/8", "/5", "/2", "/7", "/6", "/3", "/1", "/0",
         ];
         for (size, count) in [(10, 2), (9, 2), (8, 4), (6, 6), (1, 11)] {
             let store = Store::open(
                 dir.path(),
                 size * small_size(),
                 after(20),
-                |key| order_of(key.strip_prefix("www.example.com").unwrap()),
+                &[quota("a", 4), quota("b", 1)],
+                |key| quota_of(key.strip_prefix("www.example.com").unwrap()),
                 coding_by_header,
                 |_, _| None::<()>,
             );
@@ -6953,6 +7032,41 @@ mod tests {
             expected.retain(|name| !gone[..count].contains(name));
             assert_eq!(left(&store.unwrap().0), expected, "with room for {size}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_object_leaves_its_quota_when_a_form_makes_it_too_large() {
+        let dir = TempDir::new().unwrap();
+        let store = open(&dir);
+        let group = store.group(Some("a"));
+        for path in ["/", "/other"] {
+            put(&store, &key(path), head(), &[b"body"]).await;
+            store.mark_used(&key(path), *NOW, group);
+        }
+        let (size, other) = (
+            file_length(&store, &key("/")),
+            file_length(&store, &key("/other")),
+        );
+        let of_largest = |max_object| {
+            store.set_quotas(&[Quota {
+                max_object,
+                ..quota("a", 9)
+            }]);
+            store.quota_sizes()[0].1
+        };
+        assert_eq!(of_largest(size + 6), size + other);
+        add_brotli(&store, &key("/"), b"brotli").await;
+        assert_eq!(file_length(&store, &key("/")), size + 6);
+        assert_eq!(store.quota_sizes()[0].1, size + 6 + other, "it is as large");
+        store.remove(&key("/")).await.unwrap();
+        assert_eq!(store.quota_sizes()[0].1, other);
+
+        put(&store, &key("/"), head(), &[b"body"]).await;
+        store.mark_used(&key("/"), *NOW, group);
+        add_brotli(&store, &key("/other"), b"brotli").await;
+        assert_eq!(of_largest(size + 5), size);
+        add_brotli(&store, &key("/"), b"brotli").await;
+        assert_eq!(store.quota_sizes()[0].1, 0, "it is larger");
     }
 
     #[tokio::test(start_paused = true)]
@@ -6972,7 +7086,7 @@ mod tests {
             let reader = writer.source().reader();
             writer.write(large.clone().into()).await.unwrap();
             let source = writer.source();
-            writer.end(after(1), || 0).await.unwrap();
+            writer.end(after(1), QuotaGroup::default).await.unwrap();
             store.close().await;
             assert!(left(&store).is_empty(), "after one of {length} bytes");
             assert_eq!(store.state(&key("/large")), None);
@@ -6994,7 +7108,7 @@ mod tests {
             .await
             .unwrap();
         writer.write(vec![2; 100_000].into()).await.unwrap();
-        writer.end(after(1), || 0).await.unwrap();
+        writer.end(after(1), QuotaGroup::default).await.unwrap();
         store.close().await;
         assert!(!path(&store, &key("/old")).exists());
         assert!(store.state(&key("/new")).is_some());
@@ -7041,7 +7155,7 @@ mod tests {
                 size: file_length(&store, id),
                 state: state(head().times),
                 last_used: *NOW,
-                eviction_order: None,
+                group: None,
             };
             let place = place(id.key.as_str().as_bytes(), &id.variant);
             files.index.insert_with(&place, &Use::default(), || object);
@@ -7078,9 +7192,9 @@ mod tests {
         let writer = Waiter::default();
         thread::scope(|scope| {
             let write_again = || {
-                scope.spawn(|| writer.run(|| again.finish(*NOW, || 0).unwrap()));
+                scope.spawn(|| writer.run(|| again.finish(*NOW, QuotaGroup::default).unwrap()));
                 writer.sleeps();
-                0
+                QuotaGroup::default()
             };
             displacing.finish(*NOW, write_again).unwrap();
         });
@@ -7092,13 +7206,13 @@ mod tests {
     fn open_with_all(dir: &TempDir, room: u64) -> Store {
         let store = open_sized(dir, room * small_size());
         for (i, name) in SMALL.iter().enumerate() {
-            add(&store, name, after(i), 0);
+            add(&store, name, after(i), QuotaGroup::default());
         }
         store
     }
 
     /// Puts one like those of `SMALL` into the store without making room.
-    fn add(store: &Store, name: &str, last_used: SystemTime, eviction_order: i32) {
+    fn add(store: &Store, name: &str, last_used: SystemTime, group: QuotaGroup) {
         let path = path(store, &key(name));
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, file(&key(name), &head())).unwrap();
@@ -7106,7 +7220,7 @@ mod tests {
             size: small_size(),
             state: state(head().times),
             last_used,
-            eviction_order: Some(eviction_order),
+            group: Some(group),
         };
         let id = id_of(&key(name));
         store.files.index.insert(id, object);
@@ -7157,9 +7271,13 @@ mod tests {
     }
 
     #[test]
-    fn an_object_that_is_stored_while_room_is_made_goes_before_those_of_a_higher_number() {
+    fn an_object_that_is_stored_while_room_is_made_goes_before_those_of_a_quota() {
         let dir = TempDir::new().unwrap();
         let store = open_with_all(&dir, 10);
+        store.set_quotas(&[quota("a", 11)]);
+        for (i, name) in SMALL.iter().enumerate() {
+            store.mark_used(&key(name), after(i), store.group(Some("a")));
+        }
         let files = &store.files;
         let (eviction, other) = (Waiter::default(), Waiter::default());
         thread::scope(|scope| {
@@ -7172,8 +7290,8 @@ mod tests {
             // The queue is made, and nothing is removed.
             let names = waiting.join().unwrap();
             eviction.sleeps();
-            for name in ["/low/0", "/low/1", "/low/2"] {
-                add(&store, name, after(12), -1);
+            for name in ["/other/0", "/other/1", "/other/2"] {
+                add(&store, name, after(12), QuotaGroup::default());
             }
             drop(names);
         });
@@ -7230,7 +7348,7 @@ mod tests {
                     size: small_size(),
                     state: state(head().times),
                     last_used: after(i),
-                    eviction_order: Some(0),
+                    group: Some(QuotaGroup::default()),
                 };
                 store.files.index.insert(id_of(&key(name)), object);
             }
@@ -7295,7 +7413,7 @@ mod tests {
             let after_close = tree(&files.objects);
             assert_eq!(after_close.values().flatten().count(), 9);
             ending.join().unwrap();
-            assert!(late.end(after(11), || 0).await.is_err());
+            assert!(late.end(after(11), QuotaGroup::default).await.is_err());
             assert!(store.remove(&key("/a")).await.is_err());
             assert!(tree(&files.objects) == after_close);
         });
@@ -7394,7 +7512,7 @@ mod tests {
                 let barrier = barrier.clone();
                 ends.spawn(async move {
                     barrier.wait().await;
-                    writer.end(after(round), || 0).await
+                    writer.end(after(round), QuotaGroup::default).await
                 });
             }
             for ended in ends.join_all().await {
@@ -7628,23 +7746,25 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         let id = |i: usize| by_cookie("/", &i.to_string());
-        let end = async |id: &ObjectId, now, order| {
+        let end = async |id: &ObjectId, now, group| {
             let writer = store.write(id, head(), Coding::Identity).await.unwrap();
-            writer.end(now, move || order).await.unwrap();
+            writer.end(now, move || group).await.unwrap();
         };
+        store.set_quotas(&[quota("a", 100)]);
+        let (none, a) = (QuotaGroup::default(), store.group(Some("a")));
         let other = by_cookie("/other", "a");
-        end(&other, *NOW - DAY, 0).await;
+        end(&other, *NOW - DAY, none).await;
         let mut expected: Vec<_> = (0..32).map(id).collect();
         for (i, id) in expected.iter().enumerate() {
-            // The order of the eviction does not count, and neither does the time
-            // when they were born.
-            end(id, after(i), -(i as i32)).await;
+            // What is evicted first does not count, and neither does the time when they
+            // were born.
+            end(id, after(i), if i % 2 == 0 { none } else { a }).await;
         }
-        store.mark_used(&id(0), after(100), -100);
-        store.mark_used(&id(2), after(99), 0);
+        store.mark_used(&id(0), after(100), none);
+        store.mark_used(&id(2), after(99), none);
         // None goes when one of the 32 is stored or refreshed.
         refresh(&store, &id(5)).await;
-        end(&id(5), after(101), 0).await;
+        end(&id(5), after(101), none).await;
         add_brotli(&store, &id(6), b"brotli").await;
         expected.push(other.clone());
         check_objects(&store, &expected);
@@ -7654,14 +7774,14 @@ mod tests {
             (33, after(200), 32),
             (34, after(200), 3),
         ] {
-            end(&id(new), now, 0).await;
+            end(&id(new), now, none).await;
             expected.retain(|other| *other != id(gone));
             expected.push(id(new));
             assert_eq!(expected.len(), 33);
             check_objects(&store, &expected);
         }
         // Those by another list all go for one.
-        end(&by_origin("/", "a"), *NOW, 0).await;
+        end(&by_origin("/", "a"), *NOW, none).await;
         check_objects(&store, &[other, by_origin("/", "a")]);
     }
 
@@ -7712,7 +7832,7 @@ mod tests {
                 assert!(!path(&store, id).exists());
             }
             writer.write("w".into()).await.unwrap();
-            writer.end(*NOW, || 0).await.unwrap();
+            writer.end(*NOW, QuotaGroup::default).await.unwrap();
             check_objects(&store, &[slice::from_ref(&written), &others[..]].concat());
             assert_eq!(self::stored(&store, &written).await.unwrap(), b"new");
             store.remove_all(&key("/").key).await.unwrap();
@@ -7815,7 +7935,7 @@ mod tests {
                         writer.write(vec![0; change].into()).await.unwrap();
                         changes.spawn(async move {
                             barrier.wait().await;
-                            writer.end(*NOW, || 0).await
+                            writer.end(*NOW, QuotaGroup::default).await
                         })
                     }
                 };
@@ -7844,6 +7964,7 @@ mod tests {
             dir.path(),
             u64::MAX,
             *NOW,
+            &[],
             |_| None,
             coding_by_header,
             |_, _| Some(()),
@@ -8177,7 +8298,7 @@ mod tests {
             let end = async |id: &ObjectId, now| {
                 let mut writer = store.write(id, head(), Coding::Identity).await.unwrap();
                 writer.write("body".into()).await.unwrap();
-                writer.end(after(now), || 0).await.unwrap();
+                writer.end(after(now), QuotaGroup::default).await.unwrap();
                 spawn_blocking(|| ()).await.unwrap();
             };
             let of_a: Vec<_> = (0..4).map(|i| id("/a", i)).collect();
@@ -8189,7 +8310,7 @@ mod tests {
             // Some of `/a`.
             end(&of_b[6], 10).await;
             check_objects(&store, &[&of_a[2..], &of_b[..7]].concat());
-            store.mark_used(&of_b[0], after(11), 0);
+            store.mark_used(&of_b[0], after(11), QuotaGroup::default());
             end(&of_b[7], 12).await;
             // The rest of `/a`.
             end(&of_b[8], 13).await;
@@ -8348,6 +8469,7 @@ mod tests {
                 dir.path(),
                 room,
                 *NOW,
+                &[],
                 |_| None,
                 coding_by_header,
                 |_, _| None::<()>,
@@ -8372,7 +8494,7 @@ mod tests {
             let before = holders();
             let mut writer = self.start(i).await?;
             writer.write(vec![b'a'; LENGTH as usize].into()).await?;
-            writer.end(after(i), || 0).await?;
+            writer.end(after(i), QuotaGroup::default).await?;
             // The eviction begins only after the end is told.
             spin_until(|| holders() <= before);
             Ok(())
@@ -8417,7 +8539,8 @@ mod tests {
     #[tokio::test]
     async fn the_floor_is_kept_by_a_removal_in_the_usual_order() {
         let full = Scripted::new(100, 3, 10, 7).await;
-        full.store.mark_used(&key(SMALL[0]), after(20), 0);
+        full.store
+            .mark_used(&key(SMALL[0]), after(20), QuotaGroup::default());
         full.put(7).await.unwrap();
         // One for its place, and one so that the next needs no removal.
         assert_eq!(full.left(), ["/0", "/3", "/4", "/5", "/6", "/7"]);
@@ -8425,6 +8548,42 @@ mod tests {
         assert_eq!(full.left(), ["/0", "/3", "/4", "/5", "/6", "/7", "/8"]);
         assert_eq!(full.store.counts().evicted.get(), 2);
         assert_eq!(full.store.counts().refused.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_short_disk_takes_the_fullest_quota_when_none_is_passed() {
+        for is_full in [false, true] {
+            let full = Scripted::new(100, 3, 12, 7).await;
+            let of = |name, room| Quota {
+                size: room * unit(),
+                ..quota(name, 0)
+            };
+            full.store
+                .set_quotas(&[of("a", 10), of("b", 5), of("c", 5)]);
+            let used = [("a", &SMALL[..3]), ("b", &SMALL[3..6]), ("c", &SMALL[6..7])];
+            for (name, paths) in used {
+                let group = full.store.group(Some(name));
+                for path in paths {
+                    let i = SMALL.iter().position(|small| small == path).unwrap();
+                    full.store.mark_used(&key(path), after(i), group);
+                }
+            }
+            if is_full {
+                full.disk.lock().place = 100 * unit();
+                full.store.files.evict_for_shortage(
+                    Shortage {
+                        is_new: true,
+                        length: 2 * unit(),
+                    },
+                    None,
+                );
+            } else {
+                full.disk.lock().place = 9 * unit();
+                full.store.files.evict(after(20));
+            }
+            // 3 of 5, then 2 of 5, before 3 of 10 that were used longer ago.
+            assert_eq!(full.left(), ["/0", "/1", "/2", "/5", "/6"], "{is_full}");
+        }
     }
 
     #[tokio::test]
@@ -8542,7 +8701,7 @@ mod tests {
         let mut writer = full.start(0).await.unwrap();
         assert_eq!(full.disk.lock().reserved, BTreeSet::from([unit()]));
         writer.write("short".into()).await.unwrap();
-        writer.end(after(0), || 0).await.unwrap();
+        writer.end(after(0), QuotaGroup::default).await.unwrap();
         assert_eq!(full.store.files.index.size(), unit() - LENGTH + 5);
         assert_eq!(stored(&full.store, &key("/0")).await.unwrap(), b"short");
 
@@ -8652,7 +8811,10 @@ mod tests {
             full.disk.lock().syncing = syncing;
             let written = writer.write("body".into()).await;
             assert_eq!(written.is_err(), writing.is_some(), "{what}");
-            assert!(writer.end(after(2), || 0).await.is_err(), "{what}");
+            assert!(
+                writer.end(after(2), QuotaGroup::default).await.is_err(),
+                "{what}"
+            );
             full.disk.lock().writing = None;
             full.disk.lock().syncing = None;
             if is_paused {
@@ -8687,7 +8849,7 @@ mod tests {
         let full = Scripted::new(1000, 0, 1000, 0).await;
         for i in 0..30 {
             let writer = full.start_with(&format!("/{i:02}"), head()).await.unwrap();
-            writer.end(after(i), || 0).await.unwrap();
+            writer.end(after(i), QuotaGroup::default).await.unwrap();
         }
         let refuse = async |left| {
             full.disk.lock().writing = Some(libc::ENOSPC);
@@ -8712,7 +8874,7 @@ mod tests {
         let mut large = large.await.unwrap();
         large.write(vec![b'a'; 20_000].into()).await.unwrap();
         let before = *NOW - Duration::from_secs(1);
-        large.end(before, || 0).await.unwrap();
+        large.end(before, QuotaGroup::default).await.unwrap();
         for i in 0..10 {
             full.put(i).await.unwrap();
         }
@@ -8774,9 +8936,9 @@ mod tests {
         full.disk.lock().copying = Some(libc::ENOSPC);
         let kept = |_: &[Form]| vec![Coding::Identity];
         let new = head();
-        let copied = full
-            .store
-            .refresh_by_copy(&id, &object, &new, kept, *NOW, || 0);
+        let copied =
+            full.store
+                .refresh_by_copy(&id, &object, &new, kept, *NOW, QuotaGroup::default);
         let Err(CopyError::NotWritten(error)) = copied.await else {
             panic!("the disk is full");
         };
@@ -8839,7 +9001,7 @@ mod tests {
         let kept = |_: &[Form]| vec![Coding::Identity];
         let store = &full.store;
         let head = head();
-        let copied = store.refresh_by_copy(&id, &object, &head, kept, *NOW, || 0);
+        let copied = store.refresh_by_copy(&id, &object, &head, kept, *NOW, QuotaGroup::default);
         let Err(CopyError::NotWritten(error)) = copied.await else {
             panic!("there is no room for the copy");
         };
@@ -8887,7 +9049,7 @@ mod tests {
         let body = vec![b'a'; 2 * unit() as usize];
         writer.write(body.into()).await.unwrap();
         assert_eq!(full.left(), SMALL[..6]);
-        writer.end(after(6), || 0).await.unwrap();
+        writer.end(after(6), QuotaGroup::default).await.unwrap();
         full.store.close().await;
         assert_eq!(full.left(), SMALL[2..7]);
     }

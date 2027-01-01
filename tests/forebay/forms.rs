@@ -2,6 +2,7 @@ use std::{fs, io::Read, os::unix::fs::MetadataExt, sync::LazyLock, time::Duratio
 
 use brotli::Decompressor;
 use forebay::{
+    index::QuotaGroup,
     policy::{Coding, Key, ObjectId, Times},
     store::Head,
 };
@@ -525,7 +526,7 @@ async fn an_object_that_a_start_finds_without_a_form_gets_it() {
     let id = ObjectId::without_names(Key::new("www.example.com", "/"));
     let mut writer = store.write(&id, head, Coding::Identity).await.unwrap();
     writer.write(TEXT.as_str().into()).await.unwrap();
-    writer.end(now, || 0).await.unwrap();
+    writer.end(now, QuotaGroup::default).await.unwrap();
     store.close().await;
 
     let (_socket, upstream) = no_upstream();

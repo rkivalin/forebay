@@ -805,6 +805,98 @@ async fn the_store_says_what_it_has_and_what_it_removed_for_room() {
     .await;
 }
 
+/// Three routes to `origin`, for `/a`, `/b` and the rest, with these quotas, of which
+/// the first two routes name the one of this name.
+fn with_quota(quotas: &str, name: &str, origin: &Origin) -> String {
+    let upstream = origin.address();
+    let route = |path| format!("[[route]]\npath = \"{path}\"\nupstream = \"{upstream}\"\n");
+    let quota = format!("quota = \"{name}\"\n");
+    let (a, b, rest) = (route("/a"), route("/b"), route("/"));
+    with_metrics(&format!("{quotas}{a}{quota}{b}{quota}{rest}"))
+}
+
+#[tokio::test]
+async fn a_quota_is_told_with_what_counts_to_it_from_the_start() {
+    let mut origin = Origin::start().await;
+    let quotas = "[quota.spare]\nsize = \"1MB\"\n\
+                  [quota.sites]\nsize = \"2MB\"\nmax_object = \"5kB\"\n";
+    let forebay = start(&with_quota(quotas, "sites", &origin)).await;
+    let bytes = r#"quota_bytes{quota="sites"}"#;
+    let size = r#"quota_size_bytes{quota="sites"}"#;
+    check(&forebay, &[(bytes, 0.0), (size, 2_000_000.0)]).await;
+    let told = metrics(&forebay).await;
+    let of_quotas = told.series(|series| series.contains("quota"));
+    assert_eq!(of_quotas.len(), 2, "none of the one that no route names");
+
+    let mut client = Client::connect(forebay.address()).await;
+    let large: &'static str = "a".repeat(6000).leak();
+    for (uri, body) in [("/a", "a"), ("/b", "b"), ("/c", "c"), ("/a/large", large)] {
+        let sent = exchange(&mut client, &mut origin, get(uri), fresh(body)).await;
+        assert_eq!(status_and_text(sent).await.1, body);
+    }
+    forebay.no_fetch_runs().await;
+    let lengths = object_files(forebay.dir.path()).into_iter();
+    let lengths = lengths.map(|file| file.metadata().unwrap().len());
+    let (large, small): (Vec<_>, Vec<_>) = lengths.partition(|&length| length > 6000);
+    // The three have a path of one length, and a body too.
+    assert!(large.len() == 1 && small.len() == 3);
+    let (large, small) = (large[0] as f64, small[0] as f64);
+    check(&forebay, &[(bytes, 2.0 * small)]).await;
+
+    // It holds at once for what is stored.
+    let quotas = "[quota.sites]\nsize = \"1MB\"\n";
+    forebay.reload(&with_quota(quotas, "sites", &origin));
+    let expected = [(bytes, 2.0 * small + large), (size, 1_000_000.0)];
+    check(&forebay, &expected).await;
+
+    let quotas = "[quota.other]\nsize = \"1MB\"\n";
+    let routes = with_quota(quotas, "other", &origin);
+    forebay.reload(&routes);
+    let of_other = r#"quota_bytes{quota="other"}"#;
+    check(&forebay, &[(of_other, 0.0), ("store_objects", 4.0)]).await;
+    assert_eq!(metrics(&forebay).await.get(bytes), None);
+    let hit = client.send(get("/a")).await;
+    status_and_text(hit).await;
+    check(&forebay, &[(of_other, small)]).await;
+    let forebay = forebay.restart(&routes).await;
+    check(&forebay, &[(of_other, 2.0 * small + large)]).await;
+}
+
+#[tokio::test]
+async fn quotas_that_are_too_large_are_scaled_down_which_the_log_says_each_time() {
+    let origin = Origin::start().await;
+    let quotas = |sites, other| {
+        format!("[quota.sites]\nsize = \"{sites}\"\n[quota.other]\nsize = \"{other}\"\n")
+    };
+    let other = format!(
+        "[[route]]\nhost = \"b.example.com\"\nupstream = \"{}\"\nquota = \"other\"\n",
+        origin.address()
+    );
+    let config =
+        |sites, other_size| with_quota(&quotas(sites, other_size), "sites", &origin) + &other;
+    let said = || {
+        let lines = log::lines().into_iter();
+        let is_of_quotas = |line: &String| line.contains("the quotas are together");
+        lines.filter(is_of_quotas).collect::<Vec<_>>()
+    };
+    let sites = r#"quota_size_bytes{quota="sites"}"#;
+    let of_other = r#"quota_size_bytes{quota="other"}"#;
+    let forebay = start(&config("30MB", "10MB")).await;
+    let scaled = [(sites, 12_000_000.0), (of_other, 4_000_000.0)];
+    check(&forebay, &scaled).await;
+    let line = " WARN forebay::quota: the quotas are together larger than 80% of the cache, \
+                and each is scaled down sum=40000000 most=16000000";
+    assert_eq!(said().len(), 1);
+    assert!(said()[0].ends_with(line), "{}", said()[0]);
+
+    forebay.reload(&config("12MB", "4MB"));
+    check(&forebay, &scaled).await;
+    assert_eq!(said().len(), 1, "they fit");
+    forebay.reload(&config("12MB", "12MB"));
+    check(&forebay, &[(sites, 8_000_000.0), (of_other, 8_000_000.0)]).await;
+    assert_eq!(said().len(), 2);
+}
+
 #[tokio::test]
 async fn an_object_that_a_start_cannot_read_is_an_error_of_the_store() {
     let mut origin = Origin::start().await;

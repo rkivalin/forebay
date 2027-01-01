@@ -9,6 +9,7 @@ use std::{
 };
 
 use forebay::{
+    index::QuotaGroup,
     policy::{Coding, Key, ObjectId, Times},
     store::{Head, Store, Writer},
 };
@@ -914,7 +915,7 @@ async fn write_object(store: &Store, path: &str, now: SystemTime) -> Writer {
 /// Stores an object with this path in its key and no body.
 async fn store_object(store: &Store, path: &str, now: SystemTime) {
     let writer = write_object(store, path, now).await;
-    writer.end(now, || 0).await.unwrap();
+    writer.end(now, QuotaGroup::default).await.unwrap();
 }
 
 #[tokio::test]

@@ -170,7 +170,7 @@ async fn send_all(
 /// Opens the store in `dir`, which no forebay runs on.
 fn open_store(dir: &Path, size: u64, now: SystemTime) -> Store {
     let coding = |_: &Head| Some(Coding::Identity);
-    let opened = Store::open(dir, size, now, |_| None, coding, |_, _| None::<()>);
+    let opened = Store::open(dir, size, now, &[], |_| None, coding, |_, _| None::<()>);
     opened.unwrap().0
 }
 

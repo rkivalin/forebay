@@ -5,6 +5,7 @@ use std::{fs, io::Read, panic::Location, time::Duration};
 
 use brotli::Decompressor;
 use forebay::{
+    index::QuotaGroup,
     policy::{Coding, Key, Names, ObjectId, Times},
     store::Head,
 };
@@ -1335,7 +1336,7 @@ async fn the_variants_answer_after_a_restart_and_get_the_forms_that_they_lack() 
     let text = "some text\n".repeat(200);
     let mut writer = store.write(&id(C), head, Coding::Identity).await.unwrap();
     writer.write(text.clone().into()).await.unwrap();
-    writer.end(clock.now(), || 0).await.unwrap();
+    writer.end(clock.now(), QuotaGroup::default).await.unwrap();
     store.close().await;
 
     let (_socket, upstream) = no_upstream();

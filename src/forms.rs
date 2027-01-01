@@ -910,6 +910,7 @@ mod tests {
     use crate::{
         encoder::tests::{frame, start_thread},
         fetch::Answering,
+        index::QuotaGroup,
         policy::{Key, Names, Times},
         store::Refresh,
     };
@@ -1004,7 +1005,7 @@ mod tests {
 
     fn open_sized(dir: &TempDir, size: u64) -> (Store, Vec<(ObjectId, Coding)>) {
         let coding = |head: &Head| Coding::of_body(&head.headers);
-        let opened = Store::open(dir.path(), size, NOW, |_| None, coding, next_form);
+        let opened = Store::open(dir.path(), size, NOW, &[], |_| None, coding, next_form);
         opened.unwrap()
     }
 
@@ -1078,7 +1079,7 @@ mod tests {
         let coding = Coding::of_body(&head.headers).unwrap();
         let mut writer = store.write(id, head, coding).await.unwrap();
         writer.write(body).await.unwrap();
-        writer.end(NOW, || 0).await.unwrap();
+        writer.end(NOW, QuotaGroup::default).await.unwrap();
     }
 
     /// Gives an object another head, as a 304 does. Gives the reader that its fetch
@@ -1091,11 +1092,14 @@ mod tests {
     /// The same for a fetch that has read the object before.
     async fn refresh_from(store: &Store, id: &ObjectId, head: Head, object: &Reader) -> Reader {
         let kept = |forms: &[Form]| policy::decide_kept_forms(head.status, &head.headers, forms);
-        let refreshed = store.refresh(id, object, &head, kept, NOW, || 0).await;
+        let refreshed = store
+            .refresh(id, object, &head, kept, NOW, QuotaGroup::default)
+            .await;
         match refreshed.unwrap() {
             Refresh::Done(refreshed) => refreshed,
             Refresh::NeedsCopy(refreshed) => {
-                let copied = store.refresh_by_copy(id, object, &head, kept, NOW, || 0);
+                let copied =
+                    store.refresh_by_copy(id, object, &head, kept, NOW, QuotaGroup::default);
                 copied.await.unwrap();
                 refreshed
             }
@@ -1215,7 +1219,11 @@ mod tests {
 
         let (store, found) = open_sized(&dir, size);
         for (path, used) in [("/old", 1), ("/new", 2), ("/", 3)] {
-            store.mark_used(&id(path), NOW + Duration::from_secs(used), 0);
+            store.mark_used(
+                &id(path),
+                NOW + Duration::from_secs(used),
+                QuotaGroup::default(),
+            );
         }
         let forms = start_with(&store, found);
         in_time(forms.queue().is_done()).await;

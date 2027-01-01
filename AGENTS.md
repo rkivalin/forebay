@@ -70,13 +70,17 @@ from them, it says so, and the design holds.
   for `size` and for free space, the reservation of what `room` has a place for,
   and the count of the objects that it removed, of the responses that had no
   room and of what the system refused.
-- `src/index.rs` keeps in memory what is stored: the size of each object,
-  its times, its `eviction_order`, when it was last used, when a fetch for
-  it last failed and why, and the numbers of its file, of its head and of its
-  body, which tell whether it has changed, which objects are the variants of a
-  key and by which names, those that must go when another is stored, and the
-  order in which objects are evicted. It knows which files were removed and are
-  still open. It knows nothing of forms.
+- `src/index.rs` keeps in memory what is stored: the size of each object, its
+  times, its quota, when it was last used, when a fetch for it last failed
+  and why, and the numbers of its file, of its head and of its body, which
+  tell whether it has changed, which objects are the variants of a key and by
+  which names, those that must go when another is stored, and the order in
+  which objects are evicted. It has the quotas with the sums of what counts
+  to each, and the number that the name of a quota keeps over a reload. It
+  knows which files were removed and are still open. It knows nothing of
+  forms.
+- `src/quota.rs` gives the quotas that the routes of a configuration name, each
+  with its size, and scales and logs those that are too large for the cache.
 - `src/room.rs` says whether there is room for a file: by the free space, by
   what is being written next to `size`, and by whether a write has just failed.
   It keeps what a full disk has refused, for which `store` evicts. It logs when
@@ -225,9 +229,9 @@ Conventional commits: `type(scope): summary`, e.g.
   `build`, `ci`, `chore`.
 - `scope` is the module touched: `config`, `server`, `route`, `policy`,
   `store`, `index`, `room`, `upstream`, `resolver`, `probe`, `unstored`,
-  `fetch`, `forms`, `encoder`, `websocket`, `handler`, `metrics`, `token`.
-  Reuse the scopes already in `git log`, and leave the scope out when a change
-  spans several.
+  `quota`, `fetch`, `forms`, `encoder`, `websocket`, `handler`, `metrics`,
+  `token`. Reuse the scopes already in `git log`, and leave the scope out
+  when a change spans several.
 - The summary is imperative, starts in lower case, has no final period and
   keeps the whole line within 72 characters. It says what the commit does,
   not how.

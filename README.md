@@ -64,12 +64,10 @@ It is a prototype and **not ready for use**. It has the seventeen milestones of
 - It leaves 500 MB of the file system of the cache free, or what `min_free`
   says, and removes objects for that too. A response that there is no room for
   is passed on and not stored ([below](#when-the-disk-is-full)).
-- A route may have an `eviction_order`, a whole number, also one below 0. A
-  route without the key has 0. Of the objects that are not past their keep
-  time, those of the lowest number go first, however lately they were used. So
-  a route with a low number may keep nothing while the others fill the cache.
-  Objects whose key no route takes any more go before all of these from the
-  next start on, also where no route has an `eviction_order`.
+- Routes may share a `quota`, space of the cache that their objects are sure of
+  while others store much ([below](#share-the-cache-by-quotas)). Objects whose key
+  no route takes any more go before all others but those past their keep time,
+  from the next start on.
 - An upstream may have more than one address, and another answers when the
   first is down. With `order = "turns"` the addresses share the requests, and
   those of `backup` are asked only after all others.
@@ -138,6 +136,10 @@ listen = "127.0.0.1:6081"
 dir = "/var/cache/forebay"
 size = "5GB"
 
+[quota.sites]
+size = "1GB"
+max_object = "20MB"
+
 [metrics]
 listen = "127.0.0.1:6082"
 
@@ -158,18 +160,19 @@ probe_interval = "60s"
 [[route]]
 host = "www.example.com"
 upstream = "www"
+quota = "sites"
 
 [[route]]
 host = "files.example.com"
 path = "/pub/"
 upstream = "192.0.2.11:8080"
+quota = "sites"
 
 [[route]]
 host = "mirror.example.com"
 suffix = [".tar.zst", ".tar.zst.sig"]
 upstream = "mirrors"
 lifetime = "365d"
-eviction_order = -1
 
 [[route]]
 host = "mirror.example.com"
@@ -249,6 +252,24 @@ It logs a line for each request on standard error. SIGTERM or Ctrl-C
 stops it once the requests in progress have finished. It does not wait for
 connections that carry a WebSocket.
 
+### Share the cache by quotas
+
+Without a quota the object that was used longest ago goes first, whoever it is
+of, so a route with many large files may push out everything else. In the
+configuration above the first two routes share the quota `sites`: while what
+they store is together no more than 1 GB, none of it goes to make room for the
+mirror.
+
+A quota is a floor and not a limit. Its routes may fill the rest of the cache too
+while nothing else needs it. What they have beyond the quota goes by its last
+use, as everything else does, so the files of an old version of a site go by
+themselves. An object above `max_object` does not count to the quota and gets
+nothing from it. It is the size of the file with all its forms.
+
+The quotas together get at most 80% of `size` of `[cache]`. forebay scales them
+down where they are larger, and the log says so. When the disk runs short the
+objects within a quota go too, after all others.
+
 ## Run it as a service
 
 [examples/](examples) has the files that run forebay under systemd:
@@ -279,12 +300,12 @@ a service it gets the signal with
 systemctl reload forebay
 ```
 
-The upstreams, the routes and `[purge]` of the new file hold for every request
-from then on. What is in progress ends by the old ones, and a request that
-joins a fetch from before gets its response. An object keeps its
-`eviction_order` until the next request for it or the next start. Another
-`listen`, `[cache]` or `[metrics]` needs a restart: forebay refuses a file that
-has one, and all of it.
+The upstreams, the quotas, the routes and `[purge]` of the new file hold for
+every request from then on. What is in progress ends by the old ones, and a
+request that joins a fetch from before gets its response. An object keeps its
+quota, by the name of that, until the next request for it or the next start.
+Another `listen`, `[cache]` or `[metrics]` needs a restart: forebay refuses a
+file that has one, and all of it.
 
 Before the signal the unit checks the file:
 
@@ -354,8 +375,8 @@ curl http://127.0.0.1:6082/metrics
 ```
 
 They count the requests of each route by what the cache did, those to each
-address of an upstream, and what is in the store and in work. §10 of the design
-lists them all.
+address of an upstream, and what is in the store, in each quota and in work. §10
+of the design lists them all.
 
 They name the hosts of the routes and the upstreams with their addresses, and
 the listener asks for no token and has no TLS. So give it the loopback address

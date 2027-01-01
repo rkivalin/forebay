@@ -11,6 +11,7 @@ pub mod index;
 mod metrics;
 pub mod policy;
 mod probe;
+pub mod quota;
 mod resolver;
 pub mod room;
 pub mod route;

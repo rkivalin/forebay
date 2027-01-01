@@ -1,6 +1,7 @@
 use std::{fs, path::Path, time::Duration};
 
 use forebay::{
+    index::QuotaGroup,
     policy::{Coding, Key, ObjectId, Times},
     store::Head,
 };
@@ -52,7 +53,7 @@ async fn store_head(dir: &Path, clock: &TestClock, head: Head, body: &'static [u
     let id = ObjectId::without_names(Key::new("www.example.com", "/"));
     let mut writer = store.write(&id, head, Coding::Identity).await.unwrap();
     writer.write(body.into()).await.unwrap();
-    writer.end(now, || 0).await.unwrap();
+    writer.end(now, QuotaGroup::default).await.unwrap();
 }
 
 #[tokio::test]

@@ -77,7 +77,7 @@ mod tests {
             head_timeout: None,
             body_timeout: None,
             late_after: None,
-            eviction_order: 0,
+            quota: None,
         }
     }
 

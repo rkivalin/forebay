@@ -40,6 +40,7 @@ use crate::{
     handler::Handler,
     metrics,
     policy::Coding,
+    quota,
     room::{Disk, Room, SystemDisk},
     route,
     store::{Head, Store},
@@ -170,14 +171,16 @@ pub async fn start_on_disk(
     let purge_token = purge_token(&config)?;
     let now = clock();
     let of_start = OfStart::new(&config);
+    let quotas = quota::of_routes(&config);
     let cache = config.cache;
     let room = Room::new(cache.size, cache.min_free, clock.clone(), disk);
     let routes = config.routes.clone();
     let open = move || {
-        let order =
-            |key: &str| route::find_of_key(&routes, key).map(|at| routes[at].eviction_order);
+        let quota_of =
+            |key: &str| route::find_of_key(&routes, key).map(|at| routes[at].quota.as_deref());
         let coding = |head: &Head| Coding::of_body(&head.headers);
-        Store::open(&cache.dir, room, now, order, coding, forms::next_form)
+        let next_form = forms::next_form;
+        Store::open(&cache.dir, room, now, &quotas, quota_of, coding, next_form)
     };
     let (store, without_form) = spawn_blocking(open)
         .await
@@ -328,7 +331,8 @@ impl Server {
 
     /// Reads the configuration file at `path` and the token of a purge again,
     /// and answers every request that comes from then on by its routes and by
-    /// that token. What is in progress ends by the route that it began with, and
+    /// that token. Its quotas hold at once, for what is stored too, and nothing is
+    /// removed for that. What is in progress ends by the route that it began with, and
     /// a request that joins a fetch from before gets the response of that.
     ///
     /// An error says why nothing has changed: forebay cannot use the file or
@@ -349,7 +353,8 @@ impl Server {
                 )));
             }
         }
-        self.handler.change(config.routes, purge_token);
+        let quotas = quota::of_routes(&config);
+        self.handler.change(config.routes, &quotas, purge_token);
         Ok(())
     }
 
@@ -481,6 +486,7 @@ mod tests {
 
     use crate::{
         encoder::tests::start_thread,
+        index::QuotaGroup,
         policy::{Key, ObjectId, Times},
     };
 
@@ -542,7 +548,7 @@ mod tests {
         };
         let mut writer = store.write(&id(key), head, coding).await.unwrap();
         writer.write(body.to_vec().into()).await.unwrap();
-        writer.end(times.born, || 0).await.unwrap();
+        writer.end(times.born, QuotaGroup::default).await.unwrap();
     }
 
     fn gzip(body: &[u8]) -> Vec<u8> {
