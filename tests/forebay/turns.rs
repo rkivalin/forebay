@@ -14,10 +14,15 @@ use crate::{
     passed, send_all, start, whole,
 };
 
+/// An upstream with this name, which takes requests to these addresses in turn.
+fn in_turn(name: &str, addresses: &[SocketAddr]) -> String {
+    let addresses: Vec<_> = addresses.iter().map(SocketAddr::to_string).collect();
+    format!("[upstream.{name}]\naddress = {addresses:?}\norder = \"turns\"\n")
+}
+
 /// One route, which takes every request to these addresses in turn.
 fn route_in_turn(addresses: &[SocketAddr]) -> String {
-    let addresses: Vec<_> = addresses.iter().map(SocketAddr::to_string).collect();
-    format!("route = [{{ upstream = {addresses:?}, upstream_order = \"turns\" }}]")
+    in_turn("all", addresses) + "[[route]]\nupstream = \"all\"\n"
 }
 
 async fn start_in_turn<const N: usize>() -> ([Origin; N], Forebay) {
@@ -153,20 +158,46 @@ async fn a_request_that_is_sent_once_more_takes_one_turn() {
 }
 
 #[tokio::test]
-async fn the_turns_are_of_a_route() {
+async fn the_turns_are_of_an_upstream_and_shared_by_the_routes_that_name_it() {
     let mut origins = [Origin::start().await, Origin::start().await];
-    let addresses = origins
-        .each_ref()
-        .map(|origin| origin.address().to_string());
-    let route = format!("upstream = {addresses:?}\nupstream_order = \"turns\"\n");
-    let forebay = start(&format!(
-        "[[route]]\npath = \"/pub/\"\n{route}[[route]]\n{route}"
-    ))
+    let addresses = origins.each_ref().map(Origin::address);
+    let route = |path: &str, upstream: &str| {
+        format!("[[route]]\npath = \"{path}\"\nupstream = {upstream}\n")
+    };
+    let written_out = format!("{:?}", addresses.map(|address| address.to_string()));
+    let forebay = start(
+        &[
+            in_turn("shared", &addresses),
+            in_turn("other", &addresses),
+            route("/first", "\"shared\""),
+            route("/second", "\"shared\""),
+            route("/other", "\"other\""),
+            route("/written", &written_out),
+            route("/out", &written_out),
+        ]
+        .concat(),
+    )
     .await;
-    for (path, at) in [("/", 0), ("/pub/", 0), ("/pub/", 1), ("/", 1), ("/", 0)] {
+    for (path, at) in [
+        ("/first", 0),
+        ("/second", 1),
+        ("/second", 0),
+        ("/other", 0),
+        ("/written", 0),
+        ("/out", 0),
+        ("/first", 1),
+        ("/other", 1),
+        ("/written", 0),
+    ] {
         let response = send(&forebay, passed(path));
-        origins[at].request().await.answer(fresh(""));
-        assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+        let exchange = tokio::select! {
+            exchange = origins[at].request() => exchange,
+            _ = response => panic!("{path} does not go to the origin at {at}"),
+        };
+        exchange.answer(fresh(""));
+        for origin in &mut origins {
+            origin.got_nothing();
+        }
     }
 }
 

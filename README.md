@@ -5,7 +5,7 @@ terminates TLS, and the origins. It stores responses on disk as the
 origin's headers allow, serves them from there, and keeps them across a
 restart.
 
-It is a prototype and **not ready for use**. It has the sixteen milestones of
+It is a prototype and **not ready for use**. It has the seventeen milestones of
 [doc/design.md](doc/design.md):
 
 - It stores the response to a GET where the headers of the origin allow it
@@ -71,11 +71,13 @@ It is a prototype and **not ready for use**. It has the sixteen milestones of
   Objects whose key no route takes any more go before all of these from the
   next start on, also where no route has an `eviction_order`.
 - An upstream may have more than one address, and another answers when the
-  first is down. With `upstream_order = "turns"` the addresses share the
-  requests, and those of `upstream_backup` are asked only after all others.
-- A route may have a `probe`, a path that forebay asks each address for by
-  itself. An address that does not answer it well gets no requests of the route
-  until it does.
+  first is down. With `order = "turns"` the addresses share the requests, and
+  those of `backup` are asked only after all others.
+- An upstream may have a `probe`, a path that forebay asks each address for by
+  itself. An address that does not answer it well gets no requests to that
+  upstream until it does.
+- Several routes may share an upstream by its name, with its turns and its
+  probe.
 - A route may have a `lifetime`, for how long a 200 is fresh that does not say
   so itself. With `"0s"` such a response is stale at once. It is stored if it
   has an `ETag` or a `Last-Modified` or may be served stale, and unless it is
@@ -99,9 +101,9 @@ It is a prototype and **not ready for use**. It has the sixteen milestones of
   opening the connection are in it.
 - A route may take only the paths that end with a `suffix`, so that the files
   of a host that never change have another `lifetime` than the rest.
-- With `upstream_host = "address"` each address of an upstream gets its own
-  host as `Host`, with the port unless that is 80, and not that of the
-  request. It is for servers of others, each known by a name of its own.
+- With `host = "address"` each address of an upstream gets its own host as
+  `Host`, with the port unless that is 80, and not that of the request. It is
+  for servers of others, each known by a name of its own.
 - When a response is not stored, the requests like it that find no object are
   passed at once for 60 seconds, without waiting for one another: those for the
   same URL with the same values of the headers that its `Vary` names. After that
@@ -127,7 +129,7 @@ cargo build --release
 ```
 
 A configuration names the address to listen on, the directory of the cache
-with its size, and at least one route with its upstream:
+with its size, and at least one route with its upstream. This one has more:
 
 ```toml
 listen = "127.0.0.1:6081"
@@ -139,13 +141,23 @@ size = "5GB"
 [metrics]
 listen = "127.0.0.1:6082"
 
-[[route]]
-host = "www.example.com"
-upstream = ["192.0.2.10:8080", "192.0.2.20:8080"]
-upstream_order = "turns"
-upstream_backup = "192.0.2.30:8080"
+[upstream.www]
+address = ["192.0.2.10:8080", "192.0.2.20:8080"]
+order = "turns"
+backup = "192.0.2.30:8080"
 probe = "/health"
 probe_interval = "5s"
+probe_host = "www.example.com"
+
+[upstream.mirrors]
+address = ["mirror.example.net:80", "mirror.example.org:80"]
+host = "address"
+probe = "/health"
+probe_interval = "60s"
+
+[[route]]
+host = "www.example.com"
+upstream = "www"
 
 [[route]]
 host = "files.example.com"
@@ -155,15 +167,13 @@ upstream = "192.0.2.11:8080"
 [[route]]
 host = "mirror.example.com"
 suffix = [".tar.zst", ".tar.zst.sig"]
-upstream = ["mirror.example.net:80", "mirror.example.org:80"]
-upstream_host = "address"
+upstream = "mirrors"
 lifetime = "365d"
 eviction_order = -1
 
 [[route]]
 host = "mirror.example.com"
-upstream = ["mirror.example.net:80", "mirror.example.org:80"]
-upstream_host = "address"
+upstream = "mirrors"
 lifetime = "0s"
 stale_if_error = "1d"
 late_after = "8s"
@@ -195,34 +205,38 @@ start on the same directory.
 The first route that matches takes a request, and a request that no route
 takes gets a 404. §4 of the design has the rest.
 
-An upstream is one address or a list of them, for servers that give the same
-answers. A request goes to the first address of the list that is up, or with
-`upstream_order = "turns"` to the one after that of the last request. The
-requests of one client reach every address then, so leave the key out where a
-server keeps a session in its own memory. A request goes on to the next address
-when the connection does not open within 5 seconds, and a GET or a HEAD without
-a body also when the answer is a 502, 503 or 504. After the list it goes on to
-the addresses of `upstream_backup`, one or a list of them, in their order.
+The `upstream` of a route is the name of an `[upstream.NAME]`, which several
+routes may name, or an address or a list of them written out, for an upstream
+that needs nothing but that. A name has only ASCII letters, digits, `-` and `_`.
+
+The `address` of an upstream is one or a list of them, for servers that give
+the same answers. A request goes to the first address of the list that is up,
+or with `order = "turns"` to the one after that of the last request to the
+upstream. The requests of one client reach every address then, so leave the key
+out where a server keeps a session in its own memory. A request goes on to the
+next address when the connection does not open within 5 seconds, and a GET or a
+HEAD without a body also when the answer is a 502, 503 or 504. After the list
+it goes on to the addresses of `backup`, one or a list of them, in their order.
 
 An address is down once it refused a connection, could not be reached or left
 one without an answer for 5 seconds. It gets no requests until forebay can
 connect to it again, which it tries 2 seconds after each connection that
 failed.
 
-An address may be a name, which is looked up for each new connection, within
-the 5 seconds. When the resolver fails or takes more than 2 seconds, forebay
-connects to the addresses that the name had last. The log says when a name
-cannot be looked up and when it can be again.
+An address may have a host name, which is looked up for each new connection,
+within the 5 seconds. When the resolver fails or takes more than 2 seconds,
+forebay connects to the IP addresses that the name had last. The log says when
+a name cannot be looked up and when it can be again.
 
 A server may take connections and no longer answer them well. With a `probe`
-forebay sends a GET for that path to every address of the route, every 10
+forebay sends a GET for that path to every address of the upstream, every 10
 seconds or as often as `probe_interval` says. After two in a row without a
-status from 200 to 399 within 5 seconds the route stops asking the address, and
-the first good one puts it back. Until then it gets one every 2 seconds, or
-sooner by a shorter `probe_interval`. The log says both. When no address is left, a
-request that needs one gets a 502 or a stale object. The probe has the `host` of
-the route as its `Host`, so a route without one needs
-`upstream_host = "address"`. §7 of the design has the rest.
+status from 200 to 399 within 5 seconds the address gets no requests to the
+upstream, and the first good one puts it back. Until then it gets one every 2
+seconds, or sooner by a shorter `probe_interval`. The log says both. When no
+address is left, a request that needs one gets a 502 or a stale object. The
+probe needs a `probe_host`, which it has as its `Host`, unless the upstream has
+`host = "address"`. §7 of the design has the rest.
 
 With that in `forebay.toml`, and an origin of yours as the upstream:
 
@@ -265,11 +279,12 @@ a service it gets the signal with
 systemctl reload forebay
 ```
 
-The routes and `[purge]` of the new file hold for every request from then on.
-What is in progress ends by the old ones, and a request that joins a fetch
-from before gets its response. An object keeps its `eviction_order` until the
-next request for it or the next start. Another `listen`, `[cache]` or
-`[metrics]` needs a restart: forebay refuses a file that has one, and all of it.
+The upstreams, the routes and `[purge]` of the new file hold for every request
+from then on. What is in progress ends by the old ones, and a request that
+joins a fetch from before gets its response. An object keeps its
+`eviction_order` until the next request for it or the next start. Another
+`listen`, `[cache]` or `[metrics]` needs a restart: forebay refuses a file that
+has one, and all of it.
 
 Before the signal the unit checks the file:
 
@@ -342,9 +357,9 @@ They count the requests of each route by what the cache did, those to each
 address of an upstream, and what is in the store and in work. §10 of the design
 lists them all.
 
-They name the hosts of the routes and the addresses of the upstreams, and the
-listener asks for no token and has no TLS. So give it the loopback address or
-that of a private network, and not one that the front proxy passes on.
+They name the hosts of the routes and the upstreams with their addresses, and
+the listener asks for no token and has no TLS. So give it the loopback address
+or that of a private network, and not one that the front proxy passes on.
 
 ## Purge
 

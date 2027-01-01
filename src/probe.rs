@@ -28,7 +28,7 @@ use tokio::{
 
 use crate::upstream::Address;
 
-/// How often a probe is sent where the route does not say.
+/// How often a probe is sent where the upstream does not say.
 pub const INTERVAL: Duration = Duration::from_secs(10);
 
 /// How often a probe is sent while the address fails it, where the interval is not
@@ -41,14 +41,6 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many probes in a row that are not good make an address fail.
 const IN_A_ROW: u32 = 2;
-
-/// What a route says of its probe.
-pub struct RouteProbe<'a> {
-    pub target: &'a PathAndQuery,
-    /// What every address gets as `Host`, or `None` where each gets its own.
-    pub host: Option<HeaderValue>,
-    pub interval: Duration,
-}
 
 /// What makes two probes the same one.
 #[derive(PartialEq, Eq, Hash)]
@@ -291,23 +283,17 @@ mod tests {
     use tokio::net::TcpListener;
 
     use crate::{
-        config::UpstreamOrder,
+        config::Upstream,
         resolver::script::{FAILS, HANGS, Script, gives, is_about, silent},
-        upstream::{RouteAddresses, Upstreams},
+        upstream::Upstreams,
     };
 
     use super::*;
 
     /// A probe of this address, which nothing sends.
     fn probe_of(address: &str, script: &Script) -> Probe {
-        let address = [address.parse().unwrap()];
-        let route = RouteAddresses {
-            upstream: &address,
-            order: UpstreamOrder::List,
-            backup: &[],
-            probe: None,
-        };
-        let upstreams = Upstreams::new([route], &Upstreams::with_resolver(script.resolver()));
+        let upstream = Upstream::of_addresses(vec![address.parse().unwrap()]);
+        let upstreams = Upstreams::new([&upstream], &Upstreams::with_resolver(script.resolver()));
         let listed = upstreams.of_route(0).for_request().next();
         let address = listed.unwrap().address.clone();
         let target = PathAndQuery::from_static("/health");

@@ -29,9 +29,10 @@ use tokio::{
 use tower_service::Service;
 
 use crate::{
-    config::UpstreamOrder,
+    config::{self, UpstreamOrder},
+    fetch::LONGEST,
     metrics::AddressCounts,
-    probe::{Probe, ProbeId, Probing, RouteProbe},
+    probe::{INTERVAL, Probe, ProbeId, Probing},
     resolver::{Found, Name, Resolver},
 };
 
@@ -55,12 +56,14 @@ const FAULTS: [io::ErrorKind; 5] = [
     io::ErrorKind::TimedOut,
 ];
 
-/// The addresses that the requests of a route go to. A clone shares them, and
-/// their turns.
+/// The addresses that the requests of one route or of several go to. A clone
+/// shares them, and their turns.
 #[derive(Clone)]
 pub struct Upstream(Arc<Lists>);
 
 struct Lists {
+    /// `None` where a route has the addresses for itself.
+    name: Option<String>,
     /// There is at least one.
     addresses: Vec<Listed>,
     /// Those that a request asks after the others. They have no turns.
@@ -76,17 +79,7 @@ impl Lists {
     }
 }
 
-/// What a route says of its addresses.
-pub struct RouteAddresses<'a> {
-    /// There is at least one.
-    pub upstream: &'a [Authority],
-    pub order: UpstreamOrder,
-    pub backup: &'a [Authority],
-    /// What probes each address of the two lists, if anything does.
-    pub probe: Option<RouteProbe<'a>>,
-}
-
-/// An address as the list of a route has it.
+/// An address as the list of an upstream has it.
 pub struct Listed {
     pub address: Arc<Address>,
     /// What the address gets as `Host` where that is to be its own: its name as
@@ -96,8 +89,8 @@ pub struct Listed {
 }
 
 impl Listed {
-    /// Whether the address is up for the route: it is not down, and does not fail
-    /// the probe of the route.
+    /// Whether the address is up for the upstream: it is not down, and does not
+    /// fail the probe of the upstream.
     fn is_up(&self) -> bool {
         self.address.period().is_some_and(|period| {
             let probe = self.probe.as_ref();
@@ -110,7 +103,7 @@ impl Listed {
 /// until this is dropped.
 #[derive(Default)]
 pub struct Upstreams {
-    /// In the order of the routes.
+    /// In the order of the routes. Those that name the same one share it.
     of_routes: Vec<Upstream>,
     probing: HashMap<ProbeId, Arc<Probing>>,
     resolver: Resolver,
@@ -127,27 +120,28 @@ impl Upstreams {
         }
     }
 
-    /// An upstream for each of `routes`, whose turns begin at the first address.
-    /// An address is the same one in each route that names it, and the one that
-    /// `known` has, if that does. Any other is up. Likewise for a probe: one of
-    /// `known` goes on, also when that is dropped, and the first of any other goes
-    /// out at once. A probe has the shortest of the intervals that its routes give.
-    pub fn new<'a>(routes: impl IntoIterator<Item = RouteAddresses<'a>>, known: &Self) -> Self {
-        let mut named = Named::new(known);
-        let of_routes = routes.into_iter().map(|route| {
-            let last_turn = match route.order {
-                UpstreamOrder::List => None,
-                UpstreamOrder::Turns => Some(Mutex::new(route.upstream.len() - 1)),
+    /// The upstreams of the routes, in the order of the routes. Those with the same
+    /// name are one, and one without a name is of its route alone. The turns begin
+    /// at the first address. An address is the same one in each upstream that has
+    /// it, and the one that `known` has, if that does. Any other is up. Likewise for
+    /// a probe: one of `known` goes on, also when that is dropped, and the first of
+    /// any other goes out at once. A probe has the shortest of the intervals that
+    /// its upstreams give.
+    pub fn new<'a>(
+        of_routes: impl IntoIterator<Item = &'a config::Upstream>,
+        known: &Self,
+    ) -> Self {
+        let mut shared = Shared::new(known);
+        let mut by_name = HashMap::new();
+        let of_routes = of_routes.into_iter().map(|upstream| {
+            let Some(name) = &upstream.name else {
+                return shared.upstream(upstream);
             };
-            let probe = route.probe.as_ref();
-            Upstream(Arc::new(Lists {
-                addresses: named.list(route.upstream, probe),
-                backups: named.list(route.backup, probe),
-                last_turn,
-            }))
+            let named = by_name.entry(name);
+            named.or_insert_with(|| shared.upstream(upstream)).clone()
         });
         let of_routes = of_routes.collect();
-        let probing = named.probes.into_iter().map(|(id, (probe, interval))| {
+        let probing = shared.probes.into_iter().map(|(id, (probe, interval))| {
             probe.set_interval(interval);
             let known = known.probing.get(&id).cloned();
             (id, known.unwrap_or_else(|| Arc::new(probe.start())))
@@ -164,26 +158,31 @@ impl Upstreams {
         &self.of_routes[at]
     }
 
-    /// The addresses of all routes. One is there as often as they name it.
+    /// The addresses of the upstreams of all routes. One may be there more than
+    /// once.
     pub fn addresses(&self) -> impl Iterator<Item = &Address> {
         let listed = self.of_routes.iter().flat_map(|upstream| upstream.0.all());
         listed.map(|listed| &*listed.address)
     }
 
-    /// The addresses of those routes that have a probe, each with the place of the
-    /// route and with whether the address is up for it.
-    pub fn probes(&self) -> impl Iterator<Item = (usize, &Address, bool)> {
-        let routes = self.of_routes.iter().enumerate();
-        let listed = routes.flat_map(|(at, upstream)| {
-            let listed = upstream.0.all().filter(|listed| listed.probe.is_some());
-            listed.map(move |listed| (at, listed))
+    /// The addresses of the named upstreams that have a probe, each with the name
+    /// of the upstream and with whether the address is up for it. An upstream is
+    /// there for each of its routes.
+    pub fn probes(&self) -> impl Iterator<Item = (&Address, &str, bool)> {
+        let named = self.of_routes.iter().filter_map(|upstream| {
+            let name = upstream.0.name.as_deref()?;
+            Some((name, &upstream.0))
         });
-        listed.map(|(at, listed)| (at, &*listed.address, listed.is_up()))
+        named.flat_map(|(name, lists)| {
+            let probed = lists.all().filter(|listed| listed.probe.is_some());
+            probed.map(move |listed| (&*listed.address, name, listed.is_up()))
+        })
     }
 }
 
-/// The addresses and the probes that the routes name, each once.
-struct Named<'a> {
+/// What the upstreams have in common: their addresses and their probes, each
+/// once.
+struct Shared<'a> {
     known: &'a Upstreams,
     /// Those of `known` too.
     addresses: HashMap<Authority, Arc<Address>>,
@@ -191,7 +190,7 @@ struct Named<'a> {
     probes: HashMap<ProbeId, (Arc<Probe>, Duration)>,
 }
 
-impl<'a> Named<'a> {
+impl<'a> Shared<'a> {
     fn new(known: &'a Upstreams) -> Self {
         let listed = known.of_routes.iter().flat_map(|upstream| upstream.0.all());
         let addresses = listed.map(|listed| listed.address.clone());
@@ -204,14 +203,27 @@ impl<'a> Named<'a> {
         }
     }
 
-    fn list(&mut self, addresses: &[Authority], of_route: Option<&RouteProbe<'_>>) -> Vec<Listed> {
+    fn upstream(&mut self, upstream: &config::Upstream) -> Upstream {
+        let probe = upstream.probe.as_ref();
+        Upstream(Arc::new(Lists {
+            name: upstream.name.clone(),
+            addresses: self.list(&upstream.addresses, probe),
+            backups: self.list(&upstream.backups, probe),
+            last_turn: match upstream.order {
+                UpstreamOrder::List => None,
+                UpstreamOrder::Turns => Some(Mutex::new(upstream.addresses.len() - 1)),
+            },
+        }))
+    }
+
+    fn list(&mut self, addresses: &[Authority], probe: Option<&config::Probe>) -> Vec<Listed> {
         let listed = |authority: &Authority| {
             let known = self.addresses.entry(authority.clone());
             let resolver = &self.known.resolver;
             let address =
                 known.or_insert_with(|| Arc::new(Address::new(authority.clone(), resolver)));
             let (address, host) = (address.clone(), own_host(authority));
-            let probe = of_route.map(|of_route| self.probe(&address, &host, of_route));
+            let probe = probe.map(|probe| self.probe(&address, &host, probe));
             Listed {
                 address,
                 host,
@@ -225,18 +237,19 @@ impl<'a> Named<'a> {
         &mut self,
         address: &Arc<Address>,
         own_host: &HeaderValue,
-        of_route: &RouteProbe<'_>,
+        config: &config::Probe,
     ) -> Arc<Probe> {
-        let host = of_route.host.as_ref().unwrap_or(own_host);
-        let id = ProbeId::new(&address.authority, host, of_route.target);
+        let host = config.host.as_ref().unwrap_or(own_host);
+        let interval = config.interval.unwrap_or(INTERVAL).min(LONGEST);
+        let id = ProbeId::new(&address.authority, host, &config.target);
         let (probe, shortest) = self.probes.entry(id).or_insert_with_key(|id| {
             let probe = match self.known.probing.get(id) {
                 Some(probing) => probing.probe().clone(),
-                None => Arc::new(Probe::new(address.clone(), host, of_route.target)),
+                None => Arc::new(Probe::new(address.clone(), host, &config.target)),
             };
-            (probe, of_route.interval)
+            (probe, interval)
         });
-        *shortest = of_route.interval.min(*shortest);
+        *shortest = interval.min(*shortest);
         probe.clone()
     }
 }
@@ -604,32 +617,28 @@ mod tests {
         }
     }
 
-    /// The addresses of a route, their order and its backups.
-    type Route = (
+    /// The addresses of an upstream, their order and its backups.
+    type Given = (
         &'static [&'static str],
         UpstreamOrder,
         &'static [&'static str],
     );
 
-    fn upstreams<const N: usize>(routes: [Route; N], known: &[Upstream]) -> [Upstream; N] {
+    fn upstreams<const N: usize>(given: [Given; N], known: &[Upstream]) -> [Upstream; N] {
         let list = |names: &[&'static str]| -> Vec<_> {
             let names = names.iter().map(|&name| Authority::from_static(name));
             names.collect()
         };
-        let routes = routes.map(|(upstream, order, backup)| (list(upstream), order, list(backup)));
-        let routes = routes
-            .iter()
-            .map(|(upstream, order, backup)| RouteAddresses {
-                upstream,
-                order: *order,
-                backup,
-                probe: None,
-            });
+        let given = given.map(|(addresses, order, backups)| config::Upstream {
+            order,
+            backups: list(backups),
+            ..config::Upstream::of_addresses(list(addresses))
+        });
         let known = Upstreams {
             of_routes: known.to_vec(),
             ..Upstreams::default()
         };
-        let upstreams = Upstreams::new(routes, &known);
+        let upstreams = Upstreams::new(&given, &known);
         upstreams.of_routes.try_into().ok().unwrap()
     }
 
@@ -733,11 +742,11 @@ mod tests {
     #[test]
     fn backups_come_after_the_others_and_in_their_order() {
         let backups = &["y:80", "x:80"];
-        let routes = [
+        let given = [
             (THREE, UpstreamOrder::List, &backups[..]),
             (THREE, UpstreamOrder::Turns, backups),
         ];
-        let [by_list, in_turn] = upstreams(routes, &[]);
+        let [by_list, in_turn] = upstreams(given, &[]);
         for expected in [["a", "b", "c"], ["b", "c", "a"], ["c", "a", "b"]] {
             assert_eq!(next(&by_list), ["a", "b", "c", "y", "x"]);
             assert_eq!(next(&in_turn), [&expected[..], &["y", "x"]].concat());
@@ -757,11 +766,11 @@ mod tests {
 
     #[test]
     fn a_backup_is_the_same_address_wherever_it_is_named() {
-        let routes: [Route; 2] = [
+        let given: [Given; 2] = [
             (&["a:80"], UpstreamOrder::List, &["b:80"]),
             (&["b:80"], UpstreamOrder::List, &["a:80"]),
         ];
-        let known = upstreams(routes, &[]);
+        let known = upstreams(given, &[]);
         set_down(&known[0], "b", true);
         assert_eq!(next(&known[1]), ["a"]);
         let [upstream] = upstreams([(&["a:80", "b:80"], UpstreamOrder::List, &[])], &known[..1]);
@@ -782,35 +791,29 @@ mod tests {
         }
     }
 
-    /// What a route with this probe says of the addresses `a` and `b`, and of the
-    /// backup `c`.
-    fn with_probe<'a>(
-        lists: &'a [Vec<Authority>; 2],
+    /// An upstream with the addresses `a` and `b`, the backup `c` and this probe.
+    fn with_probe(
+        name: &str,
         order: UpstreamOrder,
-        target: &'a PathAndQuery,
+        target: &'static str,
         host: Option<&'static str>,
         seconds: u64,
-    ) -> RouteAddresses<'a> {
-        RouteAddresses {
-            upstream: &lists[0],
+    ) -> config::Upstream {
+        let addresses = ["a:80", "b:80"].map(Authority::from_static);
+        config::Upstream {
+            name: Some(name.to_owned()),
             order,
-            backup: &lists[1],
-            probe: Some(RouteProbe {
-                target,
+            backups: vec![Authority::from_static("c:80")],
+            probe: Some(config::Probe {
+                target: PathAndQuery::from_static(target),
                 host: host.map(HeaderValue::from_static),
-                interval: Duration::from_secs(seconds),
+                interval: Some(Duration::from_secs(seconds)),
             }),
+            ..config::Upstream::of_addresses(addresses.into())
         }
     }
 
-    fn lists() -> [Vec<Authority>; 2] {
-        [&["a:80", "b:80"][..], &["c:80"]].map(|names| {
-            let names = names.iter().map(|&name| Authority::from_static(name));
-            names.collect()
-        })
-    }
-
-    /// The probe that the route has for its address with this host.
+    /// The probe that the upstream has for its address with this host.
     fn probe_of<'a>(upstream: &'a Upstream, host: &str) -> &'a Arc<Probe> {
         let mut listed = upstream.0.addresses.iter().chain(&upstream.0.backups);
         let listed = listed.find(|listed| listed.host == host).unwrap();
@@ -820,25 +823,18 @@ mod tests {
     // None of the probes below is sent, as the test never waits.
 
     #[tokio::test]
-    async fn an_address_that_fails_the_probe_of_a_route_is_not_up_for_it() {
-        let lists = lists();
-        let (health, other) = (
-            PathAndQuery::from_static("/health"),
-            PathAndQuery::from_static("/other"),
-        );
+    async fn an_address_that_fails_the_probe_of_an_upstream_is_not_up_for_it() {
         let host = Some("www.example.com");
         for order in [UpstreamOrder::List, UpstreamOrder::Turns] {
-            let of_other = with_probe(&lists, order, &other, host, 10);
-            let without = RouteAddresses {
-                probe: None,
-                ..with_probe(&lists, order, &other, host, 10)
-            };
-            let routes = [
-                with_probe(&lists, order, &health, host, 10),
-                of_other,
-                without,
+            let given = [
+                with_probe("health", order, "/health", host, 10),
+                with_probe("other", order, "/other", host, 10),
+                config::Upstream {
+                    probe: None,
+                    ..with_probe("without", order, "/health", host, 10)
+                },
             ];
-            let upstreams = Upstreams::new(routes, &Upstreams::default());
+            let upstreams = Upstreams::new(&given, &Upstreams::default());
             let [upstream, others @ ..] = &upstreams.of_routes[..] else {
                 unreachable!()
             };
@@ -860,10 +856,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_address_that_was_down_needs_a_good_probe_of_that_time() {
-        let lists = lists();
-        let health = PathAndQuery::from_static("/health");
-        let route = || with_probe(&lists, UpstreamOrder::List, &health, None, 10);
-        let upstreams = Upstreams::new([route()], &Upstreams::default());
+        let of_health = with_probe("a", UpstreamOrder::List, "/health", None, 10);
+        let upstreams = Upstreams::new([&of_health], &Upstreams::default());
         let upstream = upstreams.of_route(0);
         let [before, probe] = ["b", "a"].map(|host| probe_of(upstream, host));
         assert!(before.is_passed_in(1));
@@ -879,9 +873,8 @@ mod tests {
 
         // A probe that is new while the address is down needs a good one too.
         set_down(upstream, "b", true);
-        let other = PathAndQuery::from_static("/other");
-        let of_other = with_probe(&lists, UpstreamOrder::List, &other, None, 10);
-        let upstreams = Upstreams::new([of_other], &upstreams);
+        let of_other = with_probe("a", UpstreamOrder::List, "/other", None, 10);
+        let upstreams = Upstreams::new([&of_other], &upstreams);
         let upstream = upstreams.of_route(0);
         assert_eq!(next(upstream), ["a", "c"]);
         set_down(upstream, "b", false);
@@ -889,21 +882,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn routes_share_a_probe_with_the_same_address_host_and_path() {
-        let lists = lists();
-        let health = PathAndQuery::from_static("/health");
-        let with_query = PathAndQuery::from_static("/health?all");
+    async fn upstreams_share_a_probe_with_the_same_address_host_and_path() {
         let order = UpstreamOrder::List;
-        let host = Some("www.example.com");
-        let routes = [
-            with_probe(&lists, order, &health, host, 30),
-            with_probe(&lists, order, &health, Some("WWW.example.com"), 20),
-            with_probe(&lists, order, &health, host, 40),
-            with_probe(&lists, order, &health, Some("files.example.com"), 10),
-            with_probe(&lists, order, &with_query, host, 10),
-            with_probe(&lists, order, &health, None, 10),
+        let (host, files) = (Some("www.example.com"), Some("files.example.com"));
+        let given = [
+            with_probe("first", order, "/health", host, 30),
+            with_probe("upper", order, "/health", Some("WWW.example.com"), 20),
+            with_probe("slow", order, "/health", host, 40),
+            with_probe("files", order, "/health", files, 10),
+            with_probe("query", order, "/health?all", host, 10),
+            with_probe("own", order, "/health", None, 10),
         ];
-        let known = Upstreams::new(routes, &Upstreams::default());
+        let known = Upstreams::new(&given, &Upstreams::default());
         assert_eq!(known.probing.len(), 4 * 3);
         let probe = |upstreams: &Upstreams, at| probe_of(upstreams.of_route(at), "a").clone();
         let first = probe(&known, 0);
@@ -914,11 +904,11 @@ mod tests {
 
         // The next configuration keeps it, and what it found.
         first.fail();
-        let routes = [
-            with_probe(&lists, order, &with_query, Some("files.example.com"), 10),
-            with_probe(&lists, order, &health, host, 60),
+        let given = [
+            with_probe("first", order, "/health?all", files, 10),
+            with_probe("other", order, "/health", host, 60),
         ];
-        let upstreams = Upstreams::new(routes, &known);
+        let upstreams = Upstreams::new(&given, &known);
         assert_eq!(upstreams.probing.len(), 2 * 3);
         assert!(Arc::ptr_eq(&probe(&upstreams, 1), &first));
         assert_eq!(first.interval(), Duration::from_secs(60));
@@ -927,26 +917,51 @@ mod tests {
     }
 
     #[test]
-    fn the_turns_are_of_a_route_and_begin_anew_with_its_upstream() {
-        let routes: [Route; 2] = [(THREE, UpstreamOrder::Turns, &[]); 2];
-        let known = upstreams(routes, &[]);
+    fn routes_share_an_upstream_by_its_name_and_none_without_one() {
+        let of_addresses = || {
+            let addresses = THREE.iter().map(|&name| Authority::from_static(name));
+            config::Upstream {
+                order: UpstreamOrder::Turns,
+                ..config::Upstream::of_addresses(addresses.collect())
+            }
+        };
+        let named = |name: &str| config::Upstream {
+            name: Some(name.to_owned()),
+            ..of_addresses()
+        };
+        let given = [
+            named("a"),
+            named("b"),
+            of_addresses(),
+            named("a"),
+            of_addresses(),
+        ];
+        let upstreams = Upstreams::new(&given, &Upstreams::default());
+        let begins = [0, 3, 0, 1, 2, 4].map(|at| next(upstreams.of_route(at))[0]);
+        assert_eq!(begins, ["a", "b", "c", "a", "a", "a"]);
+    }
+
+    #[test]
+    fn the_turns_begin_anew_with_the_upstream_of_a_route() {
+        let given: [Given; 2] = [(THREE, UpstreamOrder::Turns, &[]); 2];
+        let known = upstreams(given, &[]);
         assert_eq!(next(&known[0]), ["a", "b", "c"]);
         assert_eq!(next(&known[0].clone()), ["b", "c", "a"]);
         assert_eq!(next(&known[1]), ["a", "b", "c"]);
         set_down(&known[1], "c", true);
         assert_eq!(next(&known[0]), ["a", "b"]);
-        let [upstream, _] = upstreams(routes, &known);
+        let [upstream, _] = upstreams(given, &known);
         assert_eq!(next(&upstream), ["a", "b"]);
         assert_eq!(next(&known[0]), ["b", "a"]);
     }
 
     #[test]
     fn an_address_that_two_lists_write_otherwise_is_one_with_a_host_for_each() {
-        let routes: [Route; 2] = [
+        let given: [Given; 2] = [
             (&["mirror.example.net:80"], UpstreamOrder::List, &[]),
             (&["Mirror.Example.net:80"], UpstreamOrder::List, &[]),
         ];
-        let upstreams = upstreams(routes, &[]);
+        let upstreams = upstreams(given, &[]);
         let [first, second] = [0, 1].map(|at| upstreams[at].for_request().next().unwrap());
         assert!(Arc::ptr_eq(&first.address, &second.address));
         assert_eq!(first.host, "mirror.example.net");
@@ -1154,14 +1169,9 @@ mod tests {
             &["a.example.com:80"][..],
             &["a.example.com:80", "b.example.com:80"],
         ] {
-            let named: Vec<_> = names.iter().map(|&a| Authority::from_static(a)).collect();
-            let route = RouteAddresses {
-                upstream: &named,
-                order: UpstreamOrder::List,
-                backup: &[],
-                probe: None,
-            };
-            known = Upstreams::new([route], &known);
+            let named = names.iter().map(|&a| Authority::from_static(a)).collect();
+            let upstream = config::Upstream::of_addresses(named);
+            known = Upstreams::new([&upstream], &known);
             for address_of_route in known.addresses() {
                 let Host::Name(name) = &address_of_route.host else {
                     unreachable!()

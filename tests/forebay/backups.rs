@@ -15,12 +15,26 @@ use crate::{
     passed, start, whole,
 };
 
-/// One route, which takes every request to an upstream with these addresses and
-/// these backups. It has `keys` after them.
-fn route(upstream: &[SocketAddr], backup: &[SocketAddr], keys: &str) -> String {
-    let [upstream, backup] = [upstream, backup]
+/// An upstream with this name, these addresses and these backups, and a route for
+/// every request below `path` that names it. The upstream has `keys` after them.
+fn named(
+    name: &str,
+    addresses: &[SocketAddr],
+    backup: &[SocketAddr],
+    keys: &str,
+    path: &str,
+) -> String {
+    let [addresses, backup] = [addresses, backup]
         .map(|list| -> Vec<_> { list.iter().map(SocketAddr::to_string).collect() });
-    format!("[[route]]\nupstream = {upstream:?}\nupstream_backup = {backup:?}\n{keys}\n")
+    format!(
+        "[upstream.{name}]\naddress = {addresses:?}\nbackup = {backup:?}\n{keys}\n\
+         [[route]]\npath = \"{path}\"\nupstream = \"{name}\"\n"
+    )
+}
+
+/// The same with a route for every request.
+fn route(addresses: &[SocketAddr], backup: &[SocketAddr], keys: &str) -> String {
+    named("all", addresses, backup, keys, "/")
 }
 
 async fn start_with(upstream: &[SocketAddr], backup: &[SocketAddr]) -> Forebay {
@@ -58,7 +72,7 @@ async fn backups_are_asked_in_their_order_after_every_address() {
                 Origin::start().await,
             ];
             let [first, second, third, fourth] = origins.each_ref().map(Origin::address);
-            let keys = format!("upstream_order = \"{order}\"");
+            let keys = format!("order = \"{order}\"");
             let routes = route(&[first, second], &[third, fourth], &keys);
             let forebay = start(&routes).await;
             let method = request.method().clone();
@@ -118,7 +132,7 @@ async fn a_backup_is_down_as_any_address_is() {
     let (socket, refused) = no_upstream();
     let mut first = Origin::start().await;
     let mut third = Origin::start().await;
-    let of_backup = route(&[refused], &[third.address()], "path = \"/pub/\"");
+    let of_backup = named("pub", &[refused], &[third.address()], "", "/pub/");
     let routes = route(&[first.address()], &[refused, third.address()], "");
     let forebay = start(&(of_backup + &routes)).await;
     let response = send(&forebay, passed("/pub/"));

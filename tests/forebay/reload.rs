@@ -75,6 +75,49 @@ async fn a_reload_adds_changes_and_removes_routes() {
 }
 
 #[tokio::test]
+async fn a_reload_changes_an_upstream_for_every_route_that_names_it() {
+    let mut first = Origin::start().await;
+    let mut second = Origin::start().await;
+    let (socket, refused) = no_upstream();
+    let with_block = |addresses: &[SocketAddr], keys: &str| {
+        let addresses: Vec<_> = addresses.iter().map(SocketAddr::to_string).collect();
+        format!(
+            r#"
+            [upstream.shared]
+            address = {addresses:?}
+            {keys}
+            [[route]]
+            path = "/a"
+            upstream = "shared"
+            [[route]]
+            path = "/b"
+            upstream = "shared"
+            "#
+        )
+    };
+    let forebay = start(&with_block(&[refused, first.address()], "")).await;
+    for uri in ["/a", "/b"] {
+        check_goes_to(&forebay, uri, &mut first).await;
+    }
+
+    // The address that is down stays so.
+    let mut opened = open(socket);
+    let both = [second.address(), refused, first.address()];
+    forebay.reload(&with_block(&both, "order = \"turns\""));
+    check_goes_to(&forebay, "/a", &mut second).await;
+    check_goes_to(&forebay, "/b", &mut first).await;
+    check_goes_to(&forebay, "/a", &mut second).await;
+    opened.got_nothing();
+    first.got_nothing();
+
+    forebay.reload(&with_block(&[first.address()], ""));
+    for uri in ["/a", "/b"] {
+        check_goes_to(&forebay, uri, &mut first).await;
+    }
+    second.got_nothing();
+}
+
+#[tokio::test]
 async fn an_object_stays_as_it_was_stored_when_its_route_changes() {
     let mut first = Origin::start().await;
     let mut second = Origin::start().await;

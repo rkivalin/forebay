@@ -63,19 +63,14 @@ mod tests {
     use hyper::http::uri::Authority;
 
     use super::*;
-    use crate::config::{UpstreamHost, UpstreamOrder};
+    use crate::config::Upstream;
 
     fn route(host: Option<&str>, path: Option<&str>, upstream: &'static str) -> Route {
         Route {
             host: host.map(str::to_owned),
             path: path.map(str::to_owned),
             suffix: None,
-            upstream: vec![Authority::from_static(upstream)],
-            upstream_order: UpstreamOrder::List,
-            upstream_backup: Vec::new(),
-            upstream_host: UpstreamHost::Request,
-            probe: None,
-            probe_interval: None,
+            upstream: Upstream::of_addresses(vec![Authority::from_static(upstream)]),
             lifetime: None,
             stale_while_revalidate: None,
             stale_if_error: None,
@@ -102,7 +97,7 @@ mod tests {
             let found = find(routes, host, &uri);
             let key = Key::of_request(host, &uri);
             assert_eq!(find_of_key(routes, key.as_str()), found, "{key:?}");
-            let found = found.map(|at| routes[at].upstream[0].as_str());
+            let found = found.map(|at| routes[at].upstream.addresses[0].as_str());
             assert_eq!(found, expected, "{host:?} {uri:?}");
         }
     }

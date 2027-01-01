@@ -2024,10 +2024,10 @@ mod tests {
     };
 
     use crate::{
-        config::UpstreamOrder,
+        config::Upstream,
         resolver::script::{FAILS, HANGS, Script, gives, is_about},
         store::Addition,
-        upstream::{RouteAddresses, Upstreams},
+        upstream::Upstreams,
     };
 
     use super::*;
@@ -2931,14 +2931,8 @@ mod tests {
 
     /// Where a request goes whose route has this `eviction_order`.
     fn to_with(eviction_order: i32) -> Destination {
-        let address = Authority::from_static("127.0.0.1:1");
-        let addresses = RouteAddresses {
-            upstream: &[address],
-            order: UpstreamOrder::List,
-            backup: &[],
-            probe: None,
-        };
-        let upstreams = Upstreams::new([addresses], &Upstreams::default());
+        let upstream = Upstream::of_addresses(vec![Authority::from_static("127.0.0.1:1")]);
+        let upstreams = Upstreams::new([&upstream], &Upstreams::default());
         Destination::new(
             None,
             upstreams.of_route(0).clone(),
@@ -2972,14 +2966,9 @@ mod tests {
         script: &Script,
         expected: &[(u64, Result<&'static str, NoResponse>)],
     ) {
-        let addresses: Vec<Authority> = addresses.iter().map(|a| a.parse().unwrap()).collect();
-        let route = RouteAddresses {
-            upstream: &addresses,
-            order: UpstreamOrder::List,
-            backup: &[],
-            probe: None,
-        };
-        let upstreams = Upstreams::new([route], &Upstreams::with_resolver(script.resolver()));
+        let addresses = addresses.iter().map(|a| a.parse().unwrap()).collect();
+        let upstream = Upstream::of_addresses(addresses);
+        let upstreams = Upstreams::new([&upstream], &Upstreams::with_resolver(script.resolver()));
         let to = Destination::new(
             None,
             upstreams.of_route(0).clone(),

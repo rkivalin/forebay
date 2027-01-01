@@ -22,14 +22,26 @@ use crate::{
     whole,
 };
 
-/// A route for `www.example.com`, with these addresses and these keys.
-fn route(upstream: &[SocketAddr], keys: &str) -> String {
-    let upstream: Vec<_> = upstream.iter().map(SocketAddr::to_string).collect();
-    format!("[[route]]\nhost = \"www.example.com\"\nupstream = {upstream:?}\n{keys}\n")
+/// An upstream with this name, these addresses and these keys, and a route for
+/// every request below `path` that names it.
+fn named(name: &str, addresses: &[SocketAddr], keys: &str, path: &str) -> String {
+    let addresses: Vec<_> = addresses.iter().map(SocketAddr::to_string).collect();
+    format!(
+        "[upstream.{name}]\naddress = {addresses:?}\n{keys}\n\
+         [[route]]\npath = \"{path}\"\nupstream = \"{name}\"\n"
+    )
+}
+
+/// The same with a route for every request.
+fn route(addresses: &[SocketAddr], keys: &str) -> String {
+    named("www", addresses, keys, "/")
 }
 
 /// The log names it without its query.
-const PROBE: &str = "probe = \"/health?secret\"\n";
+const PROBE: &str = "probe = \"/health?secret\"\nprobe_host = \"www.example.com\"\n";
+
+/// Another probe of the same host.
+const OTHER_PROBE: &str = "probe = \"/other\"\nprobe_host = \"www.example.com\"\n";
 
 /// A route that sends this probe to each address.
 fn route_with_probe(upstream: &[SocketAddr]) -> String {
@@ -114,17 +126,17 @@ async fn is_logged(end: &str) {
 }
 
 #[tokio::test]
-async fn every_address_gets_a_probe_with_the_host_of_a_request() {
-    let own = "upstream_host = \"address\"\n";
-    let host = "host = \"www.example.com\"\n";
-    for (host, keys) in [(host, ""), ("", own), (host, own)] {
+async fn every_address_gets_a_probe_with_the_host_of_probes_or_its_own() {
+    let of_probes = "probe_host = \"Probe.example.com\"";
+    for keys in [of_probes, "host = \"address\""] {
         let mut first = Origin::start().await;
         let mut backup = Origin::start().await;
         let first_host = format!("localhost:{}", first.address().port());
         let backup_host = backup.address().to_string();
         let _forebay = start(&format!(
-            "[[route]]\n{host}upstream = \"{first_host}\"\nupstream_backup = \"{backup_host}\"\n\
-             probe = \"/health?of=all\"\n{keys}",
+            "[upstream.www]\naddress = \"{first_host}\"\nbackup = \"{backup_host}\"\n\
+             probe = \"/health?of=all\"\n{keys}\n\
+             [[route]]\nhost = \"www.example.com\"\nupstream = \"www\"\n"
         ))
         .await;
         for (origin, own_host) in [(&mut first, &first_host), (&mut backup, &backup_host)] {
@@ -132,8 +144,8 @@ async fn every_address_gets_a_probe_with_the_host_of_a_request() {
             assert_eq!(exchange.request.method, "GET");
             assert_eq!(exchange.request.uri, "/health?of=all");
             let headers = &exchange.request.headers;
-            let of_route = keys.is_empty().then_some("www.example.com");
-            assert_eq!(headers[HOST], of_route.unwrap_or(own_host));
+            let of_probes = (keys == of_probes).then_some("Probe.example.com");
+            assert_eq!(headers[HOST], of_probes.unwrap_or(own_host));
             assert_eq!(headers["user-agent"], "forebay");
             assert_eq!(headers["connection"], "close");
             assert_eq!(headers.len(), 3, "{headers:?}");
@@ -148,7 +160,7 @@ async fn an_address_fails_after_two_probes_and_is_back_with_a_good_one() {
         let mut first = RawOrigin::start().await;
         let mut second = RawOrigin::start().await;
         let addresses = [first.address(), second.address()];
-        let keys = format!("upstream_order = \"{order}\"\n{PROBE}");
+        let keys = format!("order = \"{order}\"\n{PROBE}");
         let forebay = start(&route(&addresses, &keys)).await;
         for (at, (status, is_up)) in [
             (BAD, true),
@@ -251,19 +263,18 @@ async fn a_probe_that_forebay_cannot_send_says_nothing_about_the_address() {
 }
 
 #[tokio::test]
-async fn an_address_fails_only_for_the_routes_with_that_probe() {
+async fn an_address_fails_only_for_the_upstreams_with_that_probe() {
     let mut shared = RawOrigin::start().await;
     let mut second = RawOrigin::start().await;
     let addresses = [shared.address(), second.address()];
     // Of the two that share a probe, the shorter interval holds.
-    let with =
-        |path: &str, keys: &str| route(&addresses[..], &format!("path = \"{path}\"\n{keys}"));
+    let with = |name: &str, keys: &str| named(name, &addresses, keys, &format!("/{name}"));
     let forebay = start(
         &[
-            with("/a", "probe = \"/health?secret\"\nprobe_interval = \"30s\""),
-            with("/b", "probe = \"/health?secret\"\nprobe_interval = \"10s\""),
-            with("/c", "probe = \"/other\"\nprobe_interval = \"1h\""),
-            with("/d", ""),
+            with("a", &format!("{PROBE}probe_interval = \"30s\"")),
+            with("b", &format!("{PROBE}probe_interval = \"10s\"")),
+            with("c", &format!("{OTHER_PROBE}probe_interval = \"1h\"")),
+            with("d", ""),
         ]
         .concat(),
     )
@@ -291,7 +302,7 @@ async fn an_address_fails_only_for_the_routes_with_that_probe() {
 async fn a_request_is_answered_at_once_when_every_address_fails() {
     let mut first = RawOrigin::start().await;
     let mut backup = RawOrigin::start().await;
-    let backup_key = format!("upstream_backup = \"{}\"\n{PROBE}", backup.address());
+    let backup_key = format!("backup = \"{}\"\n{PROBE}", backup.address());
     let forebay = start(&route(&[first.address()], &backup_key)).await;
     // An object that may be served when a fetch fails.
     answer(probe(&mut first).await, GOOD).await;
@@ -326,8 +337,7 @@ async fn a_request_is_answered_at_once_when_every_address_fails() {
 /// has none.
 fn probed_and_plain(first: SocketAddr, second: SocketAddr) -> String {
     let addresses = [first, second];
-    let probed = format!("path = \"/probed\"\n{PROBE}");
-    route(&addresses, &probed) + &route(&addresses, "path = \"/plain\"")
+    named("probed", &addresses, PROBE, "/probed") + &named("plain", &addresses, "", "/plain")
 }
 
 #[tokio::test]
@@ -604,16 +614,33 @@ async fn a_probe_that_is_new_at_a_reload_goes_out_at_once_and_fails_no_address_b
     let forebay = start(&route_with_probe(&[first.address()])).await;
     fail(&mut first).await;
 
-    let other = "probe = \"/other\"";
-    forebay.reload(&route(&[second.address(), first.address()], other));
+    forebay.reload(&route(&[second.address(), first.address()], OTHER_PROBE));
     for origin in [&mut first, &mut second] {
         let exchange = origin.request().await;
         assert_eq!(exchange.line, "GET /other HTTP/1.1");
         answer(exchange, BAD).await;
     }
     check_goes_to(&forebay, "/", &mut second).await;
-    forebay.reload(&route(&[first.address()], other));
+    forebay.reload(&route(&[first.address()], OTHER_PROBE));
     check_goes_to(&forebay, "/", &mut first).await;
+}
+
+#[tokio::test]
+async fn an_upstream_that_no_route_names_gets_no_probe() {
+    let mut used = RawOrigin::start().await;
+    let mut unused = RawOrigin::start().await;
+    let addresses = [unused.address().to_string()];
+    let block = format!("[upstream.unused]\naddress = {addresses:?}\n{PROBE}\n");
+    let forebay = start(&(block.clone() + &route_with_probe(&[used.address()]))).await;
+    answer(probe(&mut used).await, GOOD).await;
+    answer(next_probe(&mut used).await, GOOD).await;
+    unused.got_nothing();
+
+    // It gets one as soon as a route names it.
+    forebay.reload(&(block + "[[route]]\nupstream = \"unused\"\n"));
+    answer(probe(&mut unused).await, GOOD).await;
+    check_goes_to(&forebay, "/", &mut unused).await;
+    used.got_nothing();
 }
 
 #[tokio::test]

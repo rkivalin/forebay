@@ -184,11 +184,6 @@ impl Routes {
         found.map(|(_, counts)| counts.clone())
     }
 
-    /// The label of the route at this place.
-    fn label(&self, at: usize) -> &str {
-        &self.0[at].0
-    }
-
     /// What is counted of the route at this place.
     pub fn counts(&self, at: usize) -> &Arc<RouteCounts> {
         &self.0[at].1
@@ -321,9 +316,8 @@ impl Text {
         self
     }
 
-    /// The addresses of the upstreams, which are those of `routes`, and what is
-    /// found out about them.
-    pub fn addresses(mut self, upstreams: &Upstreams, routes: &Routes) -> Self {
+    /// The addresses of the upstreams, and what is found out about them.
+    pub fn addresses(mut self, upstreams: &Upstreams) -> Self {
         let addresses = upstreams.addresses();
         let addresses: BTreeMap<_, _> = addresses
             .map(|address| (address.authority().as_str(), address))
@@ -356,18 +350,19 @@ impl Text {
             family.sample(&[("address", name)], u8::from(is_up));
         }
 
-        let mut probes = BTreeMap::new();
-        for (at, address, is_passed) in upstreams.probes() {
-            let labels = (address.authority().as_str(), routes.label(at));
-            *probes.entry(labels).or_insert(true) &= is_passed;
-        }
+        let probes = upstreams.probes();
+        let probes: BTreeMap<_, _> = probes
+            .map(|(address, upstream, is_passed)| {
+                ((address.authority().as_str(), upstream), is_passed)
+            })
+            .collect();
         let mut family = self.family(
             "forebay_probe_passed",
             "gauge",
-            "Whether the probe of a route lets it ask an address.",
+            "Whether the probe of an upstream lets its routes ask an address.",
         );
-        for ((address, route), is_passed) in probes {
-            let labels = [("address", address), ("route", route)];
+        for ((address, upstream), is_passed) in probes {
+            let labels = [("address", address), ("upstream", upstream)];
             family.sample(&labels, u8::from(is_passed));
         }
         self

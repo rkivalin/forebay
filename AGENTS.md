@@ -30,7 +30,8 @@ from them, it says so, and the design holds.
   program compress for another forebay. For that it bounds the freed memory
   that glibc keeps, too. `src/lib.rs` is the library, which holds everything
   else, and the type of the clock and the version.
-- `src/config.rs` reads the configuration file.
+- `src/config.rs` reads the configuration file, and gives each route the
+  upstream that it names.
 - `src/server.rs` has the listener, on an address or on a socket that systemd
   hands over, that of the metrics, the connections of clients and the
   shutdown. It starts the jobs of `forms` with what the store found, and stops
@@ -81,13 +82,14 @@ from them, it says so, and the design holds.
   It keeps what a full disk has refused, for which `store` evicts. It logs when
   storing stops for that and when it goes on. It has what the store asks of the
   disk, and its `script` is the disk that a unit test scripts.
-- `src/upstream.rs` has the addresses of the upstreams. It says in which order a
-  request asks those of its route, by the list or in turn and then the backups,
-  without those that fail the probe of the route. It keeps which of them are
-  down, and tries to connect to those until it can. It says which routes share a
-  probe, and what a reload keeps of the addresses and the probes. An address has
-  what is counted of the requests to it. It opens the connections, those of the
-  clients in `fetch` too, within the time that they have with the lookup.
+- `src/upstream.rs` has the upstreams and their addresses. It says which
+  routes share an upstream, and in which order a request asks the addresses of
+  one, by the list or in turn and then the backups, without those that fail
+  its probe. It keeps which of them are down, and tries to connect to those
+  until it can. It says which upstreams share a probe, and what a reload keeps
+  of the addresses and the probes. An address has what is counted of the
+  requests to it. It opens the connections, those of the clients in `fetch`
+  too, within the time that they have with the lookup.
 - `src/resolver.rs` looks the name of an address up, once for all who need it at
   the same time, and keeps the addresses that it had last for when a lookup fails
   or is late. It leaves a name alone for a while that has none, and logs when a

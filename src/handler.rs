@@ -25,8 +25,8 @@ use crate::{
     Clock, VERSION,
     config::{Route, UpstreamHost},
     fetch::{
-        Answer, Answering, Destination, Fetched, Fetcher, Followed, Joined, LONGEST, NO_ROOM,
-        NoResponse, NotStored, Timeouts, UpstreamBody, add_date, ask_for, has_unknown_coding,
+        Answer, Answering, Destination, Fetched, Fetcher, Followed, Joined, NO_ROOM, NoResponse,
+        NotStored, Timeouts, UpstreamBody, add_date, ask_for, has_unknown_coding,
     },
     forms::Queue,
     metrics::{CacheResult, RouteCounts, Routes, Text},
@@ -35,13 +35,12 @@ use crate::{
         ObjectState, Part, PartDecision, PassReason, RequestDecision, RouteTimes, StaleReason,
         UnansweredDecision,
     },
-    probe::{self, RouteProbe},
     route,
     store::{Reader, Store},
     token::Token,
     trouble::Trouble,
     unstored::Recalled,
-    upstream::{RouteAddresses, Upstreams},
+    upstream::Upstreams,
     websocket::WebSockets,
 };
 
@@ -134,14 +133,9 @@ impl Rules {
     /// An address, a probe or a label of a route that `known` has too goes on with
     /// what is known of it.
     fn new(routes: Vec<Route>, purge_token: Option<Token>, known: &Self) -> Self {
-        let addresses = routes.iter().map(|route| RouteAddresses {
-            upstream: &route.upstream,
-            order: route.upstream_order,
-            backup: &route.upstream_backup,
-            probe: probe(route),
-        });
+        let of_routes = routes.iter().map(|route| &route.upstream);
         Self {
-            upstreams: Upstreams::new(addresses, &known.upstreams),
+            upstreams: Upstreams::new(of_routes, &known.upstreams),
             counts: Routes::new(routes.iter().map(route::label), &known.counts),
             routes,
             purge_token,
@@ -153,7 +147,10 @@ impl Rules {
     fn destination(&self, host: &str, uri: &Uri) -> Option<(Destination, Arc<RouteCounts>)> {
         let at = route::find(&self.routes, host, uri)?;
         let route = &self.routes[at];
-        let host_for_all = host_for_all(route, Some(host));
+        let host_for_all = match route.upstream.host {
+            UpstreamHost::Request => Some(host),
+            UpstreamHost::Address => None,
+        };
         let times = RouteTimes {
             lifetime: route.lifetime,
             stale_while_revalidate: route.stale_while_revalidate,
@@ -180,24 +177,6 @@ impl Rules {
         let token = self.purge_token.as_ref().ok_or(NO_PURGE)?;
         token.is_in(headers).then_some(()).ok_or(WRONG_TOKEN)
     }
-}
-
-/// What a route sends as `Host` to every address for a request with this host, or
-/// `None` where each gets its own.
-fn host_for_all<'a>(route: &Route, of_request: Option<&'a str>) -> Option<&'a str> {
-    match route.upstream_host {
-        UpstreamHost::Request => of_request,
-        UpstreamHost::Address => None,
-    }
-}
-
-fn probe(route: &Route) -> Option<RouteProbe<'_>> {
-    let host = host_for_all(route, route.host.as_deref());
-    Some(RouteProbe {
-        target: route.probe.as_ref()?,
-        host: host.map(|host| HeaderValue::from_str(host).expect("a host is visible ASCII")),
-        interval: route.probe_interval.unwrap_or(probe::INTERVAL).min(LONGEST),
-    })
 }
 
 /// Answers requests.
@@ -248,7 +227,7 @@ impl Handler {
         let rules = self.rules().clone();
         Text::default()
             .requests(&rules.counts, &self.unrouted)
-            .addresses(&rules.upstreams, &rules.counts)
+            .addresses(&rules.upstreams)
             .store(&self.store)
             .in_work(&self.fetcher, &self.websockets)
             .forms(&self.forms)

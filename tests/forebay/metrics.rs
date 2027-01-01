@@ -693,30 +693,42 @@ async fn a_body_that_the_client_does_not_send_is_no_failure_of_the_address() {
 }
 
 #[tokio::test]
-async fn a_probe_is_told_for_each_address_and_route_and_is_no_request() {
+async fn a_probe_is_told_for_each_address_and_upstream_and_is_no_request() {
     let mut first = RawOrigin::start().await;
     let (_socket, refused) = no_upstream();
-    // The first two routes read the same, and count as one that passes both of their
-    // probes. The last has none, and the first address is not in it.
     let address = first.address();
-    let route = |host: &str, probe: &str| {
+    let upstream = |name: &str, address: &str| {
         format!(
-            "[[route]]\nhost = \"{host}\"\nupstream = \"{address}\"\n\
-             upstream_backup = \"{refused}\"\n{probe}\n"
+            "[upstream.{name}]\naddress = \"{address}\"\nbackup = \"{refused}\"\n\
+             probe = \"/{name}\"\nprobe_host = \"www.example.com\"\n"
         )
     };
+    let route = |path: &str, upstream: &str| {
+        format!("[[route]]\npath = \"{path}\"\nupstream = \"{upstream}\"\n")
+    };
+    // Two routes share an upstream, and those of the last two have no probe. No
+    // route names `unused`.
     let routes = [
-        route("www.example.com", "probe = \"/other\""),
-        route("www.example.com", "probe = \"/health\""),
-        format!("[[route]]\nhost = \"files.example.com\"\nupstream = \"{refused}\"\n"),
+        upstream("health", &address.to_string()),
+        upstream("other", &address.to_string()),
+        upstream("unused", "192.0.2.10:8080"),
+        format!("[upstream.plain]\naddress = \"{refused}\"\n"),
+        route("/a", "health"),
+        route("/b", "health"),
+        route("/c", "other"),
+        route("/d", "plain"),
+        route("/e", &refused.to_string()),
     ];
     let routes = with_metrics(&routes.concat());
     let forebay = start(&routes).await;
-    let passes = |address: SocketAddr| {
-        format!("probe_passed{{address=\"{address}\",route=\"www.example.com\"}}")
+    let passes = |address: SocketAddr, upstream: &str| {
+        format!("probe_passed{{address=\"{address}\",upstream=\"{upstream}\"}}")
     };
-    is_told(&forebay, &passes(refused), 0.0).await;
-    check(&forebay, &[(&passes(address), 1.0)]).await;
+    let of_first = ["health", "other"].map(|upstream| passes(address, upstream));
+    for upstream in ["health", "other"] {
+        is_told(&forebay, &passes(refused, upstream), 0.0).await;
+    }
+    check(&forebay, &[(&of_first[0], 1.0), (&of_first[1], 1.0)]).await;
     for _ in 0..2 {
         for _ in 0..2 {
             let probe = first.request().await;
@@ -730,11 +742,14 @@ async fn a_probe_is_told_for_each_address_and_route_and_is_no_request() {
         }
         move_time(10).await;
     }
-    is_told(&forebay, &passes(address), 0.0).await;
+    is_told(&forebay, &of_first[1], 0.0).await;
     let metrics = metrics(&forebay).await;
+    assert_eq!(metrics.get(&of_first[0]), Some(1.0));
     let up = format!("address_up{{address=\"{address}\"}}");
     assert_eq!(metrics.get(&up), Some(1.0));
-    assert_eq!(metrics.series(|name| name.contains("probe")).len(), 2);
+    assert_eq!(metrics.series(|name| name.contains("probe")).len(), 4);
+    let of_unused = metrics.series(|name| name.contains("unused") || name.contains("192.0.2.10"));
+    assert!(of_unused.is_empty(), "{of_unused:?}");
     let requests = |series: &&str| series.starts_with("forebay_upstream_requests_total");
     let of_requests = metrics
         .0

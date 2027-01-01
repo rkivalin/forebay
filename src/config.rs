@@ -1,6 +1,7 @@
 //! The configuration, which is one TOML file.
 
 use std::{
+    collections::BTreeMap,
     fmt, fs, io,
     net::{Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -8,10 +9,13 @@ use std::{
     time::Duration,
 };
 
-use hyper::http::uri::{Authority, PathAndQuery};
+use hyper::{
+    header::HeaderValue,
+    http::uri::{Authority, PathAndQuery},
+};
 use serde::{
     Deserialize, Deserializer,
-    de::{self, SeqAccess, Visitor},
+    de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
 };
 
 use crate::upstream::CONNECT_TIMEOUT;
@@ -19,9 +23,11 @@ use crate::upstream::CONNECT_TIMEOUT;
 /// What is left free on the disk where the file does not say: 500 MB.
 const MIN_FREE: u64 = 500_000_000;
 
+/// What an error says to one who has left the port out.
+const NEEDS_PORT: &str = "an address needs a port, as in \"192.0.2.10:8080\"";
+
 /// What the configuration file says. Its `FromStr` reads the text of one.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /// The address that forebay listens on. `None` where systemd hands it a
     /// socket.
@@ -32,8 +38,22 @@ pub struct Config {
     /// Without it forebay tells no metrics.
     pub metrics: Option<Metrics>,
     /// The routes in the order of the file. There is at least one.
-    #[serde(rename = "route", deserialize_with = "routes")]
     pub routes: Vec<Route>,
+}
+
+/// The file as it is written. A route may name an upstream there that the file
+/// does not have.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    listen: Option<SocketAddr>,
+    cache: Cache,
+    purge: Option<Purge>,
+    metrics: Option<Metrics>,
+    #[serde(default, rename = "upstream", deserialize_with = "upstreams")]
+    upstreams: BTreeMap<String, Upstream>,
+    #[serde(rename = "route", deserialize_with = "routes")]
+    routes: Vec<Route<UpstreamOfRoute>>,
 }
 
 /// Where objects are stored, and how much of them.
@@ -69,10 +89,10 @@ pub struct Metrics {
     pub listen: SocketAddr,
 }
 
-/// Which requests go to an upstream.
+/// Which requests go to an upstream, and by what rules.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct Route {
+pub struct Route<U = Upstream> {
     /// The host that a request must be for, without a port. `None` takes
     /// every host.
     #[serde(default, deserialize_with = "host")]
@@ -84,27 +104,7 @@ pub struct Route {
     /// least one. `None` takes every path.
     #[serde(default, deserialize_with = "suffix")]
     pub suffix: Option<Vec<String>>,
-    /// The addresses of the origin, each a host and a port. There is at least
-    /// one, and none is there twice.
-    #[serde(deserialize_with = "upstream")]
-    pub upstream: Vec<Authority>,
-    #[serde(default, deserialize_with = "upstream_order")]
-    pub upstream_order: UpstreamOrder,
-    /// The addresses that are asked after those of `upstream`, in their order,
-    /// if there are any. None is there twice or in `upstream` too.
-    #[serde(default, deserialize_with = "upstream_backup")]
-    pub upstream_backup: Vec<Authority>,
-    #[serde(default, deserialize_with = "upstream_host")]
-    pub upstream_host: UpstreamHost,
-    /// What forebay asks each address for by itself, to learn whether it is well.
-    /// `None` has it ask nothing. A route with one has a `host` too, unless each
-    /// address gets its own as `Host`.
-    #[serde(default, deserialize_with = "probe")]
-    pub probe: Option<PathAndQuery>,
-    /// How often it does so, if not as often as by default. It is above zero, and
-    /// there only with a `probe`.
-    #[serde(default, deserialize_with = "probe_interval")]
-    pub probe_interval: Option<Duration>,
+    pub upstream: U,
     /// How long a 200 is fresh that does not say so itself. `None` leaves such
     /// a response out of the cache.
     #[serde(default, deserialize_with = "lifetime")]
@@ -135,6 +135,63 @@ pub struct Route {
     pub eviction_order: i32,
 }
 
+impl<U> Route<U> {
+    /// The same route with another upstream.
+    fn with_upstream<V>(self, upstream: V) -> Route<V> {
+        Route {
+            host: self.host,
+            path: self.path,
+            suffix: self.suffix,
+            upstream,
+            lifetime: self.lifetime,
+            stale_while_revalidate: self.stale_while_revalidate,
+            stale_if_error: self.stale_if_error,
+            head_timeout: self.head_timeout,
+            body_timeout: self.body_timeout,
+            late_after: self.late_after,
+            eviction_order: self.eviction_order,
+        }
+    }
+}
+
+/// What a route says of its upstream.
+enum UpstreamOfRoute {
+    /// The name of an `[upstream.NAME]`.
+    Name(String),
+    /// At least one, and none twice.
+    Addresses(Vec<Authority>),
+}
+
+/// The addresses that a route sends its requests to, and how it does so.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Upstream {
+    /// The routes whose upstreams have the same name share one upstream. `None`
+    /// where the route has its addresses written out: it shares it with no other.
+    pub name: Option<String>,
+    /// The addresses of the origin, each a host and a port. There is at least
+    /// one, and none is there twice.
+    pub addresses: Vec<Authority>,
+    pub order: UpstreamOrder,
+    /// The addresses that are asked after the others, in their order, if there are
+    /// any. None is there twice or in `addresses` too.
+    pub backups: Vec<Authority>,
+    pub host: UpstreamHost,
+    /// What forebay asks each address for by itself, to learn whether it is well.
+    /// `None` has it ask nothing.
+    pub probe: Option<Probe>,
+}
+
+/// What forebay asks an address for by itself, and how often.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Probe {
+    pub target: PathAndQuery,
+    /// What every address gets as `Host`. `None` where each gets its own, for a
+    /// probe as for a request.
+    pub host: Option<HeaderValue>,
+    /// How often it is sent, if not as often as by default. It is above zero.
+    pub interval: Option<Duration>,
+}
+
 /// At which address of its upstream a request begins. It goes on by the list
 /// from there.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -156,6 +213,94 @@ pub enum UpstreamHost {
     Address,
 }
 
+impl Upstream {
+    /// One that a route has for itself, with these addresses and the default of
+    /// everything else.
+    pub fn of_addresses(addresses: Vec<Authority>) -> Self {
+        Self {
+            name: None,
+            addresses,
+            order: UpstreamOrder::default(),
+            backups: Vec::new(),
+            host: UpstreamHost::default(),
+            probe: None,
+        }
+    }
+}
+
+/// An `[upstream.NAME]` as it is written.
+#[derive(Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "a table with a name, as in `[upstream.NAME]`"
+)]
+struct UpstreamBlock {
+    #[serde(deserialize_with = "address")]
+    address: Vec<Authority>,
+    #[serde(default, deserialize_with = "order")]
+    order: UpstreamOrder,
+    #[serde(default, deserialize_with = "backup")]
+    backup: Vec<Authority>,
+    #[serde(default, deserialize_with = "upstream_host")]
+    host: UpstreamHost,
+    #[serde(default, deserialize_with = "probe")]
+    probe: Option<PathAndQuery>,
+    #[serde(default, deserialize_with = "probe_interval")]
+    probe_interval: Option<Duration>,
+    #[serde(default, deserialize_with = "probe_host")]
+    probe_host: Option<HeaderValue>,
+}
+
+impl UpstreamBlock {
+    /// The upstream that it describes, or what is wrong with the keys together.
+    fn named(self, name: &str) -> Result<Upstream, String> {
+        let mut backups = self.backup.iter();
+        if let Some(address) = backups.find(|address| self.address.contains(address)) {
+            return Err(format!(
+                "`backup` of the upstream {name:?} names \"{address}\", which its \
+                 `address` names too: an address may be there once"
+            ));
+        }
+        for (key, is_there) in [
+            ("probe_interval", self.probe_interval.is_some()),
+            ("probe_host", self.probe_host.is_some()),
+        ] {
+            if is_there && self.probe.is_none() {
+                return Err(format!(
+                    "the upstream {name:?} has a `{key}` and no `probe`"
+                ));
+            }
+        }
+        match (self.host, &self.probe_host) {
+            (UpstreamHost::Address, Some(_)) => {
+                return Err(format!(
+                    "the upstream {name:?} has a `probe_host` and `host = \"address\"`, by \
+                     which a probe gets the host of each address: only one of them may be there"
+                ));
+            }
+            (UpstreamHost::Request, None) if self.probe.is_some() => {
+                return Err(format!(
+                    "the upstream {name:?} has a `probe` and no `probe_host` to send with it: \
+                     it needs one, or `host = \"address\"`"
+                ));
+            }
+            _ => {}
+        }
+        Ok(Upstream {
+            name: Some(name.to_owned()),
+            addresses: self.address,
+            order: self.order,
+            backups: self.backup,
+            host: self.host,
+            probe: self.probe.map(|target| Probe {
+                target,
+                host: self.probe_host,
+                interval: self.probe_interval,
+            }),
+        })
+    }
+}
+
 impl Config {
     /// Reads the configuration file at `path`.
     pub fn load(path: &Path) -> Result<Self, Error> {
@@ -173,17 +318,41 @@ impl FromStr for Config {
     type Err = toml::de::Error;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let config: Self = toml::from_str(text)?;
-        if let Some(Metrics { listen }) = config.metrics
+        let file: File = toml::from_str(text)?;
+        if let Some(Metrics { listen }) = file.metrics
             && listen.port() != 0
-            && config.listen == Some(listen)
+            && file.listen == Some(listen)
         {
             return Err(de::Error::custom(format!(
                 "`listen` of `[metrics]` is {listen}, which is `listen` of the requests \
                  too: each needs an address of its own"
             )));
         }
-        Ok(config)
+        let mut routes = Vec::new();
+        for route in file.routes {
+            let upstream = match &route.upstream {
+                UpstreamOfRoute::Addresses(addresses) => Upstream::of_addresses(addresses.clone()),
+                UpstreamOfRoute::Name(name) => {
+                    let named = file.upstreams.get(name).cloned();
+                    named.ok_or_else(|| {
+                        de::Error::custom(format!(
+                            "`upstream` of route {} is {name:?}, and the file has no \
+                             `[upstream.{name}]`: a text without a colon is the name of an \
+                             upstream, and {NEEDS_PORT}",
+                            routes.len() + 1
+                        ))
+                    })?
+                }
+            };
+            routes.push(route.with_upstream(upstream));
+        }
+        Ok(Self {
+            listen: file.listen,
+            cache: file.cache,
+            purge: file.purge,
+            metrics: file.metrics,
+            routes,
+        })
     }
 }
 
@@ -213,38 +382,68 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-fn routes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Route>, D::Error> {
-    let routes: Vec<Route> = Vec::deserialize(deserializer)?;
+fn routes<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Route<UpstreamOfRoute>>, D::Error> {
+    let routes = Vec::deserialize(deserializer)?;
     if routes.is_empty() {
         return Err(de::Error::custom(
             "`route` is empty: at least one is needed",
         ));
     }
-    for (at, route) in routes.iter().enumerate() {
-        let mut backups = route.upstream_backup.iter();
-        if let Some(address) = backups.find(|address| route.upstream.contains(address)) {
-            return Err(de::Error::custom(format!(
-                "`upstream_backup` of route {} names \"{address}\", which its \
-                 `upstream` names too: an address may be there once",
-                at + 1
-            )));
-        }
-        if route.probe.is_none() && route.probe_interval.is_some() {
-            return Err(de::Error::custom(format!(
-                "route {} has a `probe_interval` and no `probe`",
-                at + 1
-            )));
-        }
-        let has_host = route.host.is_some() || route.upstream_host == UpstreamHost::Address;
-        if route.probe.is_some() && !has_host {
-            return Err(de::Error::custom(format!(
-                "route {} has a `probe` and no `host` to send with it: it needs one, \
-                 or `upstream_host = \"address\"`",
-                at + 1
-            )));
-        }
-    }
     Ok(routes)
+}
+
+fn upstreams<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Upstream>, D::Error> {
+    deserializer.deserialize_map(Upstreams)
+}
+
+struct Upstreams;
+
+impl<'de> Visitor<'de> for Upstreams {
+    type Value = BTreeMap<String, Upstream>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a table for each upstream, as in `[upstream.NAME]`")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut blocks: A) -> Result<Self::Value, A::Error> {
+        let mut upstreams = BTreeMap::new();
+        while let Some(name) = blocks.next_key::<String>()? {
+            let upstream = blocks.next_value_seed(UpstreamNamed(&name))?;
+            upstreams.insert(name, upstream);
+        }
+        Ok(upstreams)
+    }
+}
+
+/// Reads the upstream that has this name, so that an error is one of its block.
+struct UpstreamNamed<'a>(&'a str);
+
+impl<'de> DeserializeSeed<'de> for UpstreamNamed<'_> {
+    type Value = Upstream;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Upstream, D::Error> {
+        let Self(name) = self;
+        if !is_upstream_name(name) {
+            return Err(de::Error::custom(format!(
+                "{name:?} is no name of an upstream: {NAME_HAS}"
+            )));
+        }
+        let block = UpstreamBlock::deserialize(deserializer)?;
+        block.named(name).map_err(de::Error::custom)
+    }
+}
+
+/// What an error says that the name of an upstream has.
+const NAME_HAS: &str = "a name has one or more ASCII letters, digits, \"-\" and \"_\", \
+                        and nothing else";
+
+fn is_upstream_name(name: &str) -> bool {
+    let is_in_name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    !name.is_empty() && name.bytes().all(is_in_name)
 }
 
 fn dir<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
@@ -391,13 +590,20 @@ fn number_and_unit(text: &str) -> Option<(u64, &str)> {
 }
 
 fn host<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    host_without_port("host", deserializer).map(Some)
+}
+
+fn host_without_port<'de, D: Deserializer<'de>>(
+    key: &str,
+    deserializer: D,
+) -> Result<String, D::Error> {
     let host = String::deserialize(deserializer)?;
     if !is_host(&host) {
         return Err(de::Error::custom(format!(
-            "`host` is {host:?}: it must be one name or address, without a port"
+            "`{key}` is {host:?}: it must be one name or address, without a port"
         )));
     }
-    Ok(Some(host))
+    Ok(host)
 }
 
 fn path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
@@ -434,34 +640,76 @@ fn is_in_no_path(c: char) -> bool {
     c == '?' || c == '#' || c.is_whitespace()
 }
 
-fn upstream<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Authority>, D::Error> {
-    addresses("upstream", deserializer)
+impl<'de> Deserialize<'de> for UpstreamOfRoute {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(NameOrAddresses)
+    }
 }
 
-fn upstream_backup<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Authority>, D::Error> {
-    addresses("upstream_backup", deserializer)
+struct NameOrAddresses;
+
+impl<'de> Visitor<'de> for NameOrAddresses {
+    type Value = UpstreamOfRoute;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the name of an upstream, an address or a list of addresses")
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
+        if text.contains(':') {
+            return addresses("upstream", vec![text.to_owned()]).map(UpstreamOfRoute::Addresses);
+        }
+        if !is_upstream_name(text) {
+            return Err(E::custom(format!(
+                "`upstream` is {text:?}: a text without a colon is the name of an upstream, \
+                 but {NAME_HAS}; {NEEDS_PORT}"
+            )));
+        }
+        Ok(UpstreamOfRoute::Name(text.to_owned()))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, list: A) -> Result<Self::Value, A::Error> {
+        let list = OneOrList("a list of addresses").visit_seq(list)?;
+        if let Some(text) = list.iter().find(|text| !text.contains(':')) {
+            return Err(de::Error::custom(format!(
+                "`upstream` is a list that has {text:?}: a list has addresses and no name of \
+                 an upstream, and {NEEDS_PORT}"
+            )));
+        }
+        addresses("upstream", list).map(UpstreamOfRoute::Addresses)
+    }
 }
 
-fn addresses<'de, D: Deserializer<'de>>(
-    key: &str,
+fn address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Authority>, D::Error> {
+    addresses("address", one_or_list_of_addresses(deserializer)?)
+}
+
+fn backup<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Authority>, D::Error> {
+    addresses("backup", one_or_list_of_addresses(deserializer)?)
+}
+
+fn one_or_list_of_addresses<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Vec<Authority>, D::Error> {
-    let list = deserializer.deserialize_any(OneOrList("an address or a list of addresses"))?;
+) -> Result<Vec<String>, D::Error> {
+    deserializer.deserialize_any(OneOrList("an address or a list of addresses"))
+}
+
+fn addresses<E: de::Error>(key: &str, list: Vec<String>) -> Result<Vec<Authority>, E> {
     if list.is_empty() {
-        return Err(de::Error::custom(format!(
+        return Err(E::custom(format!(
             "`{key}` is empty: at least one address is needed"
         )));
     }
     let mut addresses = Vec::new();
     for text in list {
         let address = parse_address(&text).ok_or_else(|| {
-            de::Error::custom(format!(
+            E::custom(format!(
                 "`{key}` is {text:?}: it must be a name or an address with a \
                  port, as in \"192.0.2.10:8080\""
             ))
         })?;
         if addresses.contains(&address) {
-            return Err(de::Error::custom(format!(
+            return Err(E::custom(format!(
                 "`{key}` names {text:?} twice: an address may be there once"
             )));
         }
@@ -470,13 +718,13 @@ fn addresses<'de, D: Deserializer<'de>>(
     Ok(addresses)
 }
 
-fn upstream_order<'de, D: Deserializer<'de>>(deserializer: D) -> Result<UpstreamOrder, D::Error> {
+fn order<'de, D: Deserializer<'de>>(deserializer: D) -> Result<UpstreamOrder, D::Error> {
     let order = String::deserialize(deserializer)?;
     match order.as_str() {
         "list" => Ok(UpstreamOrder::List),
         "turns" => Ok(UpstreamOrder::Turns),
         _ => Err(de::Error::custom(format!(
-            "`upstream_order` is {order:?}: it must be \"list\" or \"turns\""
+            "`order` is {order:?}: it must be \"list\" or \"turns\""
         ))),
     }
 }
@@ -487,7 +735,7 @@ fn upstream_host<'de, D: Deserializer<'de>>(deserializer: D) -> Result<UpstreamH
         "request" => Ok(UpstreamHost::Request),
         "address" => Ok(UpstreamHost::Address),
         _ => Err(de::Error::custom(format!(
-            "`upstream_host` is {host:?}: it must be \"request\" or \"address\""
+            "`host` is {host:?}: it must be \"request\" or \"address\""
         ))),
     }
 }
@@ -514,6 +762,12 @@ fn probe_interval<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Duration>, D::Error> {
     duration_above_zero("probe_interval", deserializer)
+}
+
+fn probe_host<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<HeaderValue>, D::Error> {
+    let host = host_without_port("probe_host", deserializer)?;
+    let host = HeaderValue::from_str(&host).expect("a host is visible ASCII");
+    Ok(Some(host))
 }
 
 fn eviction_order<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
@@ -607,13 +861,23 @@ token_file = "/etc/forebay/purge-token"
 [metrics]
 listen = "127.0.0.1:6082"
 
-[[route]]
-host = "www.example.com"
-upstream = ["192.0.2.10:8080", "192.0.2.20:8080"]
-upstream_order = "turns"
-upstream_backup = "192.0.2.30:8080"
+[upstream.www]
+address = ["192.0.2.10:8080", "192.0.2.20:8080"]
+order = "turns"
+backup = "192.0.2.30:8080"
 probe = "/health"
 probe_interval = "5s"
+probe_host = "www.example.com"
+
+[upstream.mirrors]
+address = ["mirror.example.net:80", "mirror.example.org:80"]
+host = "address"
+probe = "/health"
+probe_interval = "60s"
+
+[[route]]
+host = "www.example.com"
+upstream = "www"
 
 [[route]]
 host = "files.example.com"
@@ -623,15 +887,13 @@ upstream = "192.0.2.11:8080"
 [[route]]
 host = "mirror.example.com"
 suffix = [".tar.zst", ".tar.zst.sig"]
-upstream = ["mirror.example.net:80", "mirror.example.org:80"]
-upstream_host = "address"
+upstream = "mirrors"
 lifetime = "365d"
 eviction_order = -1
 
 [[route]]
 host = "mirror.example.com"
-upstream = ["mirror.example.net:80", "mirror.example.org:80"]
-upstream_host = "address"
+upstream = "mirrors"
 lifetime = "0s"
 stale_if_error = "1d"
 late_after = "8s"
@@ -640,11 +902,20 @@ late_after = "8s"
     #[test]
     fn the_example_of_the_design_is_read() {
         let config: Config = EXAMPLE.parse().unwrap();
-        let mirrors = || {
-            vec![
+        let mirrors = || Upstream {
+            name: Some("mirrors".to_owned()),
+            addresses: vec![
                 Authority::from_static("mirror.example.net:80"),
                 Authority::from_static("mirror.example.org:80"),
-            ]
+            ],
+            order: UpstreamOrder::List,
+            backups: Vec::new(),
+            host: UpstreamHost::Address,
+            probe: Some(Probe {
+                target: PathAndQuery::from_static("/health"),
+                host: None,
+                interval: Some(Duration::from_secs(60)),
+            }),
         };
         assert_eq!(
             config,
@@ -666,15 +937,21 @@ late_after = "8s"
                         host: Some("www.example.com".to_owned()),
                         path: None,
                         suffix: None,
-                        upstream: vec![
-                            Authority::from_static("192.0.2.10:8080"),
-                            Authority::from_static("192.0.2.20:8080"),
-                        ],
-                        upstream_order: UpstreamOrder::Turns,
-                        upstream_backup: vec![Authority::from_static("192.0.2.30:8080")],
-                        upstream_host: UpstreamHost::Request,
-                        probe: Some(PathAndQuery::from_static("/health")),
-                        probe_interval: Some(Duration::from_secs(5)),
+                        upstream: Upstream {
+                            name: Some("www".to_owned()),
+                            addresses: vec![
+                                Authority::from_static("192.0.2.10:8080"),
+                                Authority::from_static("192.0.2.20:8080"),
+                            ],
+                            order: UpstreamOrder::Turns,
+                            backups: vec![Authority::from_static("192.0.2.30:8080")],
+                            host: UpstreamHost::Request,
+                            probe: Some(Probe {
+                                target: PathAndQuery::from_static("/health"),
+                                host: Some(HeaderValue::from_static("www.example.com")),
+                                interval: Some(Duration::from_secs(5)),
+                            }),
+                        },
                         lifetime: None,
                         stale_while_revalidate: None,
                         stale_if_error: None,
@@ -687,12 +964,14 @@ late_after = "8s"
                         host: Some("files.example.com".to_owned()),
                         path: Some("/pub/".to_owned()),
                         suffix: None,
-                        upstream: vec![Authority::from_static("192.0.2.11:8080")],
-                        upstream_order: UpstreamOrder::List,
-                        upstream_backup: Vec::new(),
-                        upstream_host: UpstreamHost::Request,
-                        probe: None,
-                        probe_interval: None,
+                        upstream: Upstream {
+                            name: None,
+                            addresses: vec![Authority::from_static("192.0.2.11:8080")],
+                            order: UpstreamOrder::List,
+                            backups: Vec::new(),
+                            host: UpstreamHost::Request,
+                            probe: None,
+                        },
                         lifetime: None,
                         stale_while_revalidate: None,
                         stale_if_error: None,
@@ -706,11 +985,6 @@ late_after = "8s"
                         path: None,
                         suffix: Some(vec![".tar.zst".to_owned(), ".tar.zst.sig".to_owned()]),
                         upstream: mirrors(),
-                        upstream_order: UpstreamOrder::List,
-                        upstream_backup: Vec::new(),
-                        upstream_host: UpstreamHost::Address,
-                        probe: None,
-                        probe_interval: None,
                         lifetime: Some(Duration::from_secs(31_536_000)),
                         stale_while_revalidate: None,
                         stale_if_error: None,
@@ -724,11 +998,6 @@ late_after = "8s"
                         path: None,
                         suffix: None,
                         upstream: mirrors(),
-                        upstream_order: UpstreamOrder::List,
-                        upstream_backup: Vec::new(),
-                        upstream_host: UpstreamHost::Address,
-                        probe: None,
-                        probe_interval: None,
                         lifetime: Some(Duration::ZERO),
                         stale_while_revalidate: None,
                         stale_if_error: Some(Duration::from_secs(86_400)),
@@ -756,11 +1025,6 @@ late_after = "8s"
         assert_eq!(config.routes[0].host, None);
         assert_eq!(config.routes[0].path, None);
         assert_eq!(config.routes[0].suffix, None);
-        assert_eq!(config.routes[0].upstream_order, UpstreamOrder::List);
-        assert_eq!(config.routes[0].upstream_backup, [""; 0]);
-        assert_eq!(config.routes[0].upstream_host, UpstreamHost::Request);
-        assert_eq!(config.routes[0].probe, None);
-        assert_eq!(config.routes[0].probe_interval, None);
         assert_eq!(config.routes[0].lifetime, None);
         assert_eq!(config.routes[0].stale_while_revalidate, None);
         assert_eq!(config.routes[0].stale_if_error, None);
@@ -963,61 +1227,104 @@ late_after = "8s"
         }
     }
 
+    /// The upstream of a route that names an `[upstream.www]` with these keys.
+    fn named(keys: &str) -> Result<Upstream, toml::de::Error> {
+        let text = format!(
+            "cache = {{ dir = \"/a\", size = \"1GB\" }}\n[upstream.www]\n{keys}\n\
+             [[route]]\nupstream = \"www\""
+        );
+        let config = text.parse::<Config>();
+        config.map(|config| config.routes[0].upstream.clone())
+    }
+
+    /// The same with an address before the keys.
+    fn named_with(keys: &str) -> Result<Upstream, toml::de::Error> {
+        named(&format!("address = \"192.0.2.11:8080\"\n{keys}"))
+    }
+
+    #[track_caller]
+    fn check_refused<T: fmt::Debug>(result: Result<T, toml::de::Error>, expected: &str) {
+        let error = result.expect_err(expected).to_string();
+        assert!(error.contains(expected), "{expected:?} is not in: {error}");
+    }
+
     #[test]
-    fn an_upstream_order_is_the_list_or_turns() {
+    fn an_upstream_needs_only_an_address() {
+        let expected = Upstream {
+            name: Some("www".to_owned()),
+            addresses: vec![Authority::from_static("192.0.2.11:8080")],
+            order: UpstreamOrder::List,
+            backups: Vec::new(),
+            host: UpstreamHost::Request,
+            probe: None,
+        };
+        assert_eq!(named_with(""), Ok(expected));
+        check_refused(named("order = \"turns\""), "missing field `address`");
+        check_refused(
+            named_with("upstream = \"192.0.2.10:8080\""),
+            "unknown field `upstream`",
+        );
+    }
+
+    #[test]
+    fn an_order_is_the_list_or_turns() {
         for (value, expected) in [
             ("list", UpstreamOrder::List),
             ("turns", UpstreamOrder::Turns),
         ] {
-            let config = with_key(&format!("upstream_order = {value:?}")).unwrap();
-            assert_eq!(config.routes[1].upstream_order, expected);
+            let upstream = named_with(&format!("order = {value:?}")).unwrap();
+            assert_eq!(upstream.order, expected);
         }
         for (value, expected) in [
             (
                 r#""Turns""#,
-                "`upstream_order` is \"Turns\": it must be \"list\" or \"turns\"",
+                "`order` is \"Turns\": it must be \"list\" or \"turns\"",
             ),
-            (r#""""#, "`upstream_order` is \"\": it must be"),
+            (r#""""#, "`order` is \"\": it must be"),
             ("true", "invalid type: boolean `true`, expected a string"),
             (r#"["turns"]"#, "invalid type: sequence, expected a string"),
         ] {
-            let error = with_key(&format!("upstream_order = {value}"));
-            let error = error.unwrap_err().to_string();
-            assert!(error.contains(expected), "{expected:?} is not in: {error}");
+            check_refused(named_with(&format!("order = {value}")), expected);
         }
     }
 
     #[test]
-    fn an_upstream_host_is_that_of_the_request_or_of_the_address() {
+    fn the_host_of_an_upstream_is_that_of_the_request_or_of_the_address() {
         for (value, expected) in [
             ("request", UpstreamHost::Request),
             ("address", UpstreamHost::Address),
         ] {
-            let config = with_key(&format!("upstream_host = {value:?}")).unwrap();
-            assert_eq!(config.routes[1].upstream_host, expected);
+            let upstream = named_with(&format!("host = {value:?}")).unwrap();
+            assert_eq!(upstream.host, expected);
         }
         for (value, expected) in [
             (
                 r#""Address""#,
-                "`upstream_host` is \"Address\": it must be \"request\" or \"address\"",
+                "`host` is \"Address\": it must be \"request\" or \"address\"",
             ),
-            (r#""""#, "`upstream_host` is \"\": it must be"),
+            (r#""""#, "`host` is \"\": it must be"),
             ("true", "invalid type: boolean `true`, expected a string"),
             ("{ address = {} }", "invalid type: map, expected a string"),
         ] {
-            let error = with_key(&format!("upstream_host = {value}"));
-            let error = error.unwrap_err().to_string();
-            assert!(error.contains(expected), "{expected:?} is not in: {error}");
+            check_refused(named_with(&format!("host = {value}")), expected);
         }
+    }
+
+    /// The upstream with `host = "address"` and these keys.
+    fn with_own_host(keys: &str) -> Result<Upstream, toml::de::Error> {
+        named_with(&format!("host = \"address\"\n{keys}"))
     }
 
     #[test]
     fn a_probe_is_a_path_with_a_query_if_it_needs_one() {
         for probe in ["/", "/health", "/health?of=all&b", "//a/%20/b"] {
-            let config = with_key(&format!("probe = {probe:?}")).unwrap();
-            let route = &config.routes[1];
-            assert_eq!(route.probe.as_ref().unwrap().as_str(), probe);
-            assert_eq!(route.probe_interval, None);
+            let upstream = with_own_host(&format!("probe = {probe:?}")).unwrap();
+            let expected = Probe {
+                target: PathAndQuery::from_static(probe),
+                host: None,
+                interval: None,
+            };
+            assert_eq!(upstream.probe, Some(expected));
         }
         for probe in [
             "",
@@ -1031,23 +1338,19 @@ late_after = "8s"
             "/ä",
             "/a<b",
         ] {
-            let error = with_key(&format!("probe = {probe:?}")).unwrap_err();
-            let error = error.to_string();
             let expected = format!("`probe` is {probe:?}: it must be a path that begins with");
-            assert!(error.contains(&expected), "{expected:?} is not in: {error}");
+            check_refused(with_own_host(&format!("probe = {probe:?}")), &expected);
         }
-        let error = with_key("probe = 5").unwrap_err().to_string();
         let expected = "invalid type: integer `5`, expected a string";
-        assert!(error.contains(expected), "{expected:?} is not in: {error}");
+        check_refused(with_own_host("probe = 5"), expected);
     }
 
     #[test]
     fn a_probe_has_an_interval_of_a_second_or_more() {
         for (interval, seconds) in [("1s", 1), ("2m", 120), ("18446744073709551615s", u64::MAX)] {
             let keys = format!("probe = \"/\"\nprobe_interval = {interval:?}");
-            let config = with_key(&keys).unwrap();
-            let expected = Some(Duration::from_secs(seconds));
-            assert_eq!(config.routes[1].probe_interval, expected);
+            let probe = with_own_host(&keys).unwrap().probe.unwrap();
+            assert_eq!(probe.interval, Some(Duration::from_secs(seconds)));
         }
         for (keys, expected) in [
             (
@@ -1060,28 +1363,44 @@ late_after = "8s"
             ),
             (
                 "probe_interval = \"10s\"",
-                "route 2 has a `probe_interval` and no `probe`",
+                "the upstream \"www\" has a `probe_interval` and no `probe`",
             ),
         ] {
-            let error = with_key(keys).unwrap_err().to_string();
-            assert!(error.contains(expected), "{expected:?} is not in: {error}");
+            check_refused(with_own_host(keys), expected);
         }
     }
 
     #[test]
-    fn a_probe_needs_a_host_to_send() {
-        let with_probe = |keys: &str| {
-            let route = format!("{{ upstream = \"192.0.2.10:8080\", probe = \"/\"{keys} }}");
-            let text = format!("cache = {{ dir = \"/a\", size = \"1GB\" }}\nroute = [{route}]");
-            text.parse::<Config>()
-        };
-        with_probe(", host = \"www.example.com\"").unwrap();
-        with_probe(", upstream_host = \"address\"").unwrap();
-        for keys in ["", ", upstream_host = \"request\"", ", path = \"/a\""] {
-            let error = with_probe(keys).unwrap_err().to_string();
-            let expected = "route 1 has a `probe` and no `host` to send with it: it needs one, \
-                            or `upstream_host = \"address\"`";
-            assert!(error.contains(expected), "{expected:?} is not in: {error}");
+    fn a_probe_has_a_host_unless_it_gets_that_of_each_address() {
+        for host in ["www.example.com", "192.0.2.10", "[2001:db8::10]"] {
+            let keys = format!("probe = \"/\"\nprobe_host = {host:?}");
+            let probe = named_with(&keys).unwrap().probe.unwrap();
+            assert_eq!(probe.host.unwrap(), host);
+        }
+        let needs_one = "the upstream \"www\" has a `probe` and no `probe_host` to send with \
+                         it: it needs one, or `host = \"address\"`";
+        let without_probe = "the upstream \"www\" has a `probe_host` and no `probe`";
+        let with_both = "the upstream \"www\" has a `probe_host` and `host = \"address\"`, by \
+                         which a probe gets the host of each address";
+        for (keys, expected) in [
+            ("probe = \"/\"", needs_one),
+            ("probe = \"/\"\nhost = \"request\"", needs_one),
+            ("probe_host = \"a\"", without_probe),
+            ("probe_host = \"a\"\nhost = \"address\"", without_probe),
+            (
+                "probe = \"/\"\nprobe_host = \"a\"\nhost = \"address\"",
+                with_both,
+            ),
+            (
+                "probe = \"/\"\nprobe_host = \"a:80\"",
+                "`probe_host` is \"a:80\": it must be one name or address, without a port",
+            ),
+            (
+                "probe = \"/\"\nprobe_host = \"\"",
+                "`probe_host` is \"\": it must be one name or address, without a port",
+            ),
+        ] {
+            check_refused(named_with(keys), expected);
         }
     }
 
@@ -1106,95 +1425,175 @@ late_after = "8s"
         }
     }
 
-    /// The configuration of the example with this as its first `upstream`.
-    fn with_upstream(upstream: &str) -> Result<Config, toml::de::Error> {
-        let list = r#"["192.0.2.10:8080", "192.0.2.20:8080"]"#;
-        assert!(EXAMPLE.contains(list));
-        EXAMPLE.replacen(list, upstream, 1).parse()
+    /// The upstream of a route that has this as its `upstream`, in a file that has
+    /// an `[upstream.www]` and an `[upstream.Www_2-a]`.
+    fn with_upstream(upstream: &str) -> Result<Upstream, toml::de::Error> {
+        let text = format!(
+            r#"
+            cache = {{ dir = "/a", size = "1GB" }}
+            upstream.www = {{ address = "192.0.2.1:80" }}
+            upstream.Www_2-a = {{ address = "192.0.2.2:80" }}
+            route = [{{ upstream = "192.0.2.3:80" }}, {{ upstream = {upstream} }}]
+            "#
+        );
+        let config = text.parse::<Config>();
+        config.map(|config| config.routes[1].upstream.clone())
     }
 
     #[test]
-    fn an_upstream_is_an_address_or_a_list_of_them() {
-        for (upstream, expected) in [
-            (r#""192.0.2.10:8080""#, &["192.0.2.10:8080"][..]),
-            (r#"["192.0.2.10:8080"]"#, &["192.0.2.10:8080"]),
+    fn a_route_names_an_upstream_or_has_an_address_or_a_list_of_them() {
+        for (upstream, name, expected) in [
+            (r#""www""#, Some("www"), &["192.0.2.1:80"][..]),
+            (r#""Www_2-a""#, Some("Www_2-a"), &["192.0.2.2:80"]),
+            (r#""www:80""#, None, &["www:80"]),
+            (r#""192.0.2.10:8080""#, None, &["192.0.2.10:8080"]),
+            (r#"["192.0.2.10:8080"]"#, None, &["192.0.2.10:8080"]),
             (
                 r#"["b.example.com:80", "a.example.com:80", "b.example.com:81"]"#,
+                None,
                 &["b.example.com:80", "a.example.com:80", "b.example.com:81"],
             ),
         ] {
-            let config = with_upstream(upstream).unwrap();
-            assert_eq!(config.routes[0].upstream, expected, "{upstream}");
+            let addresses = expected.iter().map(|&a| Authority::from_static(a));
+            let expected = Upstream {
+                name: name.map(str::to_owned),
+                ..Upstream::of_addresses(addresses.collect())
+            };
+            assert_eq!(with_upstream(upstream), Ok(expected), "{upstream}");
         }
+    }
+
+    #[test]
+    fn a_route_that_names_no_upstream_of_the_file_is_refused() {
+        for name in ["mirrors", "WWW", "localhost"] {
+            let expected = format!(
+                "`upstream` of route 2 is {name:?}, and the file has no `[upstream.{name}]`: a \
+                 text without a colon is the name of an upstream, and an address needs a port, \
+                 as in \"192.0.2.10:8080\""
+            );
+            check_refused(with_upstream(&format!("{name:?}")), &expected);
+        }
+        for text in ["", "192.0.2.10", "a b", "ä"] {
+            let expected = format!(
+                "`upstream` is {text:?}: a text without a colon is the name of an upstream, but \
+                 a name has one or more ASCII letters, digits, \"-\" and \"_\", and nothing \
+                 else; an address needs a port"
+            );
+            check_refused(with_upstream(&format!("{text:?}")), &expected);
+        }
+        for list in [r#"["www"]"#, r#"["192.0.2.10:8080", "www"]"#] {
+            let expected = "`upstream` is a list that has \"www\": a list has addresses and no \
+                            name of an upstream, and an address needs a port";
+            check_refused(with_upstream(list), expected);
+        }
+    }
+
+    #[test]
+    fn an_upstream_is_checked_also_when_no_route_names_it() {
+        let with_block = |name: &str, keys: &str| {
+            let text = format!("{EXAMPLE}\n[upstream.{name}]\n{keys}");
+            text.parse::<Config>()
+        };
+        let address = "address = \"192.0.2.40:8080\"";
+        let example: Config = EXAMPLE.parse().unwrap();
+        for name in ["other", "0", "-", "_", "a-B_9"] {
+            assert_eq!(with_block(name, address).as_ref(), Ok(&example), "{name}");
+        }
+        for (name, text) in [
+            (r#""""#, r#""""#),
+            (r#""a.b""#, r#""a.b""#),
+            (r#""a:80""#, r#""a:80""#),
+            (r#""a b""#, r#""a b""#),
+            (r#""ä""#, r#""ä""#),
+        ] {
+            let expected = format!("{text} is no name of an upstream: a name has one or more");
+            check_refused(with_block(name, address), &expected);
+        }
+        let probe = format!("{address}\nprobe = \"/\"");
+        check_refused(
+            with_block("other", &probe),
+            "the upstream \"other\" has a `probe` and no `probe_host`",
+        );
+        check_refused(with_block("other", ""), "missing field `address`");
+        check_refused(
+            format!("{EXAMPLE}\n[upstream]\n{address}").parse::<Config>(),
+            "expected a table with a name, as in `[upstream.NAME]`",
+        );
+    }
+
+    #[test]
+    fn an_error_of_an_upstream_is_at_its_block() {
+        let text =
+            format!("{EXAMPLE}\n[upstream.other]\naddress = \"192.0.2.40:8080\"\nprobe = \"/\"");
+        check_refused(text.parse::<Config>(), "| [upstream.other]\n");
     }
 
     #[test]
     fn a_list_that_is_empty_or_names_an_address_twice_is_refused() {
-        for (upstream, expected) in [
-            ("[]", "`upstream` is empty: at least one address is needed"),
+        for (list, expected) in [
+            ("[]", "is empty: at least one address is needed"),
             (
                 r#"["192.0.2.10:8080", "192.0.2.20:8080", "192.0.2.10:8080"]"#,
-                "`upstream` names \"192.0.2.10:8080\" twice",
+                "names \"192.0.2.10:8080\" twice",
             ),
             (
                 r#"["origin.example.com:80", "Origin.Example.com:80"]"#,
-                "`upstream` names \"Origin.Example.com:80\" twice",
+                "names \"Origin.Example.com:80\" twice",
             ),
             (
                 r#"["192.0.2.10:80", "192.0.2.10:080"]"#,
-                "`upstream` names \"192.0.2.10:080\" twice",
+                "names \"192.0.2.10:080\" twice",
             ),
             (
                 r#"["[2001:db8::a]:80", "[2001:DB8:0::A]:80"]"#,
-                "`upstream` names \"[2001:DB8:0::A]:80\" twice",
+                "names \"[2001:DB8:0::A]:80\" twice",
             ),
             (
-                r#"["192.0.2.10:8080", "192.0.2.20"]"#,
-                "`upstream` is \"192.0.2.20\": it must be a name or an address",
+                r#"["192.0.2.10:8080", "192.0.2.20:"]"#,
+                "is \"192.0.2.20:\": it must be a name or an address",
             ),
-            ("8080", "expected an address or a list of addresses"),
         ] {
-            let error = with_upstream(upstream).unwrap_err().to_string();
-            assert!(error.contains(expected), "{expected:?} is not in: {error}");
+            check_refused(with_upstream(list), &format!("`upstream` {expected}"));
+            let in_block = named(&format!("address = {list}"));
+            check_refused(in_block, &format!("`address` {expected}"));
+            let as_backup = named_with(&format!("backup = {list}"));
+            check_refused(as_backup, &format!("`backup` {expected}"));
         }
+        let expected = "expected the name of an upstream, an address or a list of addresses";
+        check_refused(with_upstream("8080"), expected);
+        let expected = "expected an address or a list of addresses";
+        check_refused(named("address = 8080"), expected);
+        check_refused(named_with("backup = 8080"), expected);
     }
 
     #[test]
-    fn a_backup_is_an_address_or_a_list_of_them_that_the_upstream_has_not() {
-        for (backup, expected) in [
+    fn the_address_and_the_backup_of_an_upstream_are_one_or_a_list() {
+        for (list, expected) in [
             (r#""192.0.2.10:8080""#, &["192.0.2.10:8080"][..]),
             (
                 r#"["b.example.com:80", "a.example.com:80", "192.0.2.11:80"]"#,
                 &["b.example.com:80", "a.example.com:80", "192.0.2.11:80"],
             ),
         ] {
-            let config = with_key(&format!("upstream_backup = {backup}")).unwrap();
-            assert_eq!(config.routes[1].upstream_backup, expected, "{backup}");
+            let upstream = named(&format!("address = {list}")).unwrap();
+            assert_eq!(upstream.addresses, expected, "{list}");
+            let upstream = named_with(&format!("backup = {list}")).unwrap();
+            assert_eq!(upstream.backups, expected, "{list}");
         }
-        for (backup, expected) in [
-            (
-                "[]",
-                "`upstream_backup` is empty: at least one address is needed",
-            ),
-            (
-                r#"["origin.example.com:80", "Origin.Example.com:080"]"#,
-                "`upstream_backup` names \"Origin.Example.com:080\" twice",
-            ),
-            (
-                r#""192.0.2.10""#,
-                "`upstream_backup` is \"192.0.2.10\": it must be a name or an address",
-            ),
-            (
-                r#"["192.0.2.10:8080", "192.0.2.11:08080"]"#,
-                "`upstream_backup` of route 2 names \"192.0.2.11:8080\", which its \
-                 `upstream` names too",
-            ),
-            ("8080", "expected an address or a list of addresses"),
-        ] {
-            let error = with_key(&format!("upstream_backup = {backup}"));
-            let error = error.unwrap_err().to_string();
-            assert!(error.contains(expected), "{expected:?} is not in: {error}");
+        for key in ["address", "backup"] {
+            let keys = format!("{key} = \"192.0.2.10\"");
+            let result = match key {
+                "address" => named(&keys),
+                _ => named_with(&keys),
+            };
+            let expected = format!("`{key}` is \"192.0.2.10\": it must be a name or an address");
+            check_refused(result, &expected);
         }
+        check_refused(
+            named_with(r#"backup = ["192.0.2.10:8080", "192.0.2.11:08080"]"#),
+            "`backup` of the upstream \"www\" names \"192.0.2.11:8080\", which its `address` \
+             names too",
+        );
     }
 
     /// The configuration of the example with this in place of the `path` of its
@@ -1280,13 +1679,13 @@ late_after = "8s"
             ("5GB", "5", "`size` is \"5\": it must be a whole number"),
             ("\"5GB\"", "5", "size = 5"),
             (
-                "www.example.com",
-                "www.example.com:80",
+                "host = \"www.example.com\"\nupstream",
+                "host = \"www.example.com:80\"\nupstream",
                 "`host` is \"www.example.com:80\": it must be one name",
             ),
             (
-                "www.example.com",
-                "*.example.com",
+                "host = \"www.example.com\"\nupstream",
+                "host = \"*.example.com\"\nupstream",
                 "`host` is \"*.example.com\": it must be one name",
             ),
             (
@@ -1317,7 +1716,7 @@ late_after = "8s"
             (
                 "192.0.2.11:8080",
                 "192.0.2.11",
-                "`upstream` is \"192.0.2.11\": it must be a name or an address",
+                "`upstream` is \"192.0.2.11\": a text without a colon is the name",
             ),
         ] {
             assert!(EXAMPLE.contains(from), "{from:?} is not in the example");
@@ -1327,6 +1726,21 @@ late_after = "8s"
                 .expect_err(expected)
                 .to_string();
             assert!(error.contains(expected), "{expected:?} is not in: {error}");
+        }
+    }
+
+    #[test]
+    fn what_is_of_an_upstream_is_no_key_of_a_route() {
+        for (key, value) in [
+            ("upstream_order", "turns"),
+            ("upstream_backup", "192.0.2.10:8080"),
+            ("upstream_host", "address"),
+            ("probe", "/health"),
+            ("probe_interval", "5s"),
+            ("probe_host", "www.example.com"),
+        ] {
+            let result = with_key(&format!("{key} = {value:?}"));
+            check_refused(result, &format!("unknown field `{key}`"));
         }
     }
 

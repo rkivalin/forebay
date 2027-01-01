@@ -16,8 +16,8 @@ use crate::{
     passed, start, whole,
 };
 
-/// Two origins, and forebay with one route to both of them, which has `keys`
-/// after its upstream. The route writes the first as `localhost` and the second
+/// Two origins, and forebay with one route to an upstream of both of them, which has
+/// `keys` after its addresses. It writes the first as `localhost` and the second
 /// as `127.0.0.1`.
 async fn start_two(keys: &str) -> (Origin, Origin, Forebay) {
     let first = Origin::start().await;
@@ -26,11 +26,16 @@ async fn start_two(keys: &str) -> (Origin, Origin, Forebay) {
         own_host(&first, "localhost"),
         own_host(&second, "127.0.0.1"),
     ];
-    let forebay = start(&format!("route = [{{ upstream = {upstream:?}{keys} }}]")).await;
+    let forebay = start(&format!(
+        "upstream.all = {{ address = {upstream:?}{keys} }}\n{ROUTE}"
+    ))
+    .await;
     (first, second, forebay)
 }
 
-const OWN: &str = r#", upstream_host = "address""#;
+const ROUTE: &str = r#"route = [{ upstream = "all" }]"#;
+
+const OWN: &str = r#", host = "address""#;
 
 fn own_host(origin: &Origin, name: &str) -> String {
     format!("{name}:{}", origin.address().port())
@@ -126,7 +131,9 @@ async fn an_address_that_a_pass_asks_gets_its_own_host() {
 
     let (_socket, refused) = no_upstream();
     let upstream = [refused.to_string(), second_host.clone()];
-    forebay.reload(&format!("route = [{{ upstream = {upstream:?}{OWN} }}]"));
+    forebay.reload(&format!(
+        "upstream.all = {{ address = {upstream:?}{OWN} }}\n{ROUTE}"
+    ));
     let response = send(&forebay, post("some text"));
     let mut exchange = request_with(&mut second, &second_host).await;
     assert_eq!(exchange.rest().await, "some text");
@@ -141,7 +148,7 @@ async fn a_backup_gets_its_own_host() {
     let backup_host = own_host(&backup, "localhost");
     let route = |keys| {
         format!(
-            r#"route = [{{ upstream = "{refused}", upstream_backup = "{backup_host}"{keys} }}]"#
+            "upstream.all = {{ address = \"{refused}\", backup = \"{backup_host}\"{keys} }}\n{ROUTE}"
         )
     };
     let forebay = start(&route(OWN)).await;
@@ -158,7 +165,7 @@ async fn a_backup_gets_its_own_host() {
 
 #[tokio::test]
 async fn otherwise_every_address_gets_the_host_of_the_request() {
-    for keys in ["", r#", upstream_host = "request""#] {
+    for keys in ["", r#", host = "request""#] {
         let (mut first, mut second, forebay) = start_two(keys).await;
         for request in [get("/"), passed("/")] {
             let response = send(&forebay, request);

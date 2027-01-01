@@ -110,7 +110,8 @@ fn the_check_says_what_a_start_says_and_opens_nothing() {
 
     let no_token = format!("cannot use the token file {}: ", missing.display());
     let no_route = format!("{}: TOML parse error at line 1, ", file.display());
-    let of_probe = "route = [{ upstream = \"192.0.2.10:8080\", probe = \"/health\" }]";
+    let of_probe =
+        format!("upstream.www = {{ address = \"192.0.2.10:8080\", probe = \"/health\" }}\n{ROUTE}");
     let no_host = format!("{}: TOML parse error at line 3, ", file.display());
     let metrics = format!("metrics = {{ listen = \"{listen}\" }}\n{ROUTE}");
     let one_address = format!(
@@ -122,7 +123,7 @@ fn the_check_says_what_a_start_says_and_opens_nothing() {
         (config(listen, &path("new"), ROUTE), None),
         (config(listen, &dir, &with_token(&missing)), Some(no_token)),
         (config(listen, &dir, ""), Some(no_route)),
-        (config(listen, &dir, of_probe), Some(no_host)),
+        (config(listen, &dir, &of_probe), Some(no_host)),
         (config(listen, &dir, &metrics), Some(one_address)),
     ] {
         fs::write(&file, &config).unwrap();
